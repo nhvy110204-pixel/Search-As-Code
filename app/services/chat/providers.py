@@ -33,10 +33,17 @@ class OpenAIChatCompletionProvider:
         if "openai" in user_api_keys and user_api_keys["openai"]:
             api_key = user_api_keys["openai"]
             base_url = None
-        # 2. Proxy Path (Default): Use platform LiteLLM Proxy
-        else:
+        # 2. Direct Platform OpenAI Key
+        elif settings.OPENAI_API_KEY and settings.OPENAI_API_KEY.startswith("sk-"):
+            api_key = settings.OPENAI_API_KEY
+            base_url = None
+        # 3. Proxy Path: Use platform LiteLLM Proxy if configured
+        elif settings.LITELLM_PROXY_URL and settings.LITELLM_PROXY_KEY:
             api_key = settings.LITELLM_PROXY_KEY
             base_url = settings.LITELLM_PROXY_URL
+        else:
+            api_key = settings.OPENAI_API_KEY
+            base_url = None
 
         if not api_key:
             raise RuntimeError("API key is not configured")

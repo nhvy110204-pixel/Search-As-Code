@@ -1,13 +1,29 @@
+"""Low-level retrieval SDK module for Qdrant and knowledge search."""
+
+import asyncio
+import json
+import logging
 import os
+import sys
 import time
 import uuid
-import asyncio
-from typing import List, Dict, Any, Optional
 from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+
+from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.core.qdrant import qdrant_manager
+from app.core.unit_of_work import UnitOfWork
 from app.models.sdk_operation import SDKOperation
+from app.rag.embeddings.manager import EmbeddingManager
 from app.sdk.types import SearchHit
+from app.sdk.utils import flatten, unique
+
+logger = logging.getLogger(__name__)
+
 
 def log_sdk_operation(
     operation_type: str,
@@ -16,8 +32,6 @@ def log_sdk_operation(
     duration_ms: Optional[int],
     cost_usd: Optional[float] = None
 ):
-    import sys
-    from app.config.settings import settings
     if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
         return
 
@@ -49,11 +63,11 @@ def log_sdk_operation(
         db.add(op)
         db.commit()
     except Exception as e:
-        import sys
-        print(f"Error logging SDK operation to database: {e}", file=sys.stderr)
+        logger.error("Error logging SDK operation to database: %s", e)
         db.rollback()
     finally:
         db.close()
+
 
 async def retrieve(
     query: str,
@@ -69,14 +83,9 @@ async def retrieve(
         # If source is "web", redirect it to "index" for document-only search.
         effective_source = source
         if source == "web":
-            # Web search is temporarily commented out for post-MVP. We default to index search.
             effective_source = "index"
 
         if effective_source in {"index", "embedding_store"}:
-            from app.rag.embeddings.manager import EmbeddingManager
-            from app.core.qdrant import qdrant_manager
-            from app.config.settings import settings
-
             # Generate query embedding
             provider = EmbeddingManager.get_provider(async_mode=False)
             query_vector = provider.embed_text(query)
@@ -85,7 +94,6 @@ async def retrieve(
             project_id_str = os.environ.get("PROJECT_ID")
             query_filter = None
             if project_id_str:
-                from qdrant_client.http.models import Filter, FieldCondition, MatchValue
                 query_filter = Filter(
                     must=[
                         FieldCondition(
@@ -104,66 +112,42 @@ async def retrieve(
                 query_filter=query_filter
             )
 
+            # Query document title / file_name map for rich citation metadata via UnitOfWork
+            doc_id_to_name = {}
+            if project_id_str:
+                db = SessionLocal()
+                try:
+                    with UnitOfWork(db, read_only=True) as uow:
+                        docs = uow.documents.get_multi(
+                            filters={"project_id": uuid.UUID(project_id_str), "is_deleted": False},
+                            limit=500
+                        )
+                        doc_id_to_name = {str(d.id): d.file_name for d in docs}
+                except Exception as db_err:
+                    logger.debug("Failed to query document names in retrieve via UOW: %s", db_err)
+                finally:
+                    db.close()
+
             for res in results:
                 payload = res.get("payload", {})
+                doc_id = str(payload.get("document_id") or "")
+                file_name = doc_id_to_name.get(doc_id) or payload.get("title") or f"Tài liệu (Chunk {payload.get('chunk_index', 0)})"
+                page_num = payload.get("page_number") or (payload.get("chunk_index", 0) + 1)
+
                 hits.append(SearchHit(
-                    id=str(res.get("embedding_id")),
-                    title=payload.get("title", f"Chunk {payload.get('chunk_index', 0)}"),
+                    id=str(res.get("embedding_id") or doc_id),
+                    title=file_name,
                     content=payload.get("content", ""),
                     url=payload.get("url", None),
-                    score=res.get("score", 1.0),
+                    score=float(res.get("score", 1.0)),
                     metadata={
-                        "document_id": payload.get("document_id"),
+                        "document_id": doc_id,
                         "project_id": payload.get("project_id"),
-                        "chunk_index": payload.get("chunk_index")
+                        "chunk_index": payload.get("chunk_index"),
+                        "page_number": page_num,
+                        "file_name": file_name,
                     }
                 ))
-
-        else:
-            # Simulated Web Search results commented out for post-MVP.
-            pass
-            # query_lower = query.lower()
-            # if "cve-2023-38606" in query_lower or ("apple" in query_lower and "kernel" in query_lower):
-            #     hits = [
-            #         SearchHit(
-            #             id="web-cve-2023-38606-1",
-            #             title="Apple Security Advisory: CVE-2023-38606 Exploit Patch",
-            #             content="Apple has released security updates for iOS, iPadOS, macOS, and watchOS to address CVE-2023-38606, an actively exploited zero-day vulnerability in the kernel. This state-corruption flaw in the kernel allows a malicious application to modify sensitive kernel variables and bypass code signing checks.",
-            #             url="https://support.apple.com/en-us/HT213841",
-            #             score=0.98,
-            #             metadata={"vendor": "apple", "severity": "critical"}
-            #         ),
-            #         SearchHit(
-            #             id="web-cve-2023-38606-2",
-            #             title="NVD CVE-2023-38606 Detail",
-            #             content="NVD description: A validation issue was addressed with improved input sanitization. This issue is fixed in iOS 16.6 and iPadOS 16.6, macOS Ventura 13.5. An app may be able to modify sensitive kernel state. Apple is aware of a report that this issue may have been actively exploited.",
-            #             url="https://nvd.nist.gov/vuln/detail/CVE-2023-38606",
-            #             score=0.95,
-            #             metadata={"vendor": "nvd", "severity": "high"}
-            #         )
-            #     ]
-            # elif "cve" in query_lower:
-            #     hits = [
-            #         SearchHit(
-            #             id="web-generic-cve",
-            #             title="CVE Vulnerability database reference",
-            #             content="Generic vulnerability reference. Common Vulnerabilities and Exposures (CVE) is a dictionary of common names for publicly known cybersecurity vulnerabilities.",
-            #             url="https://cve.mitre.org",
-            #             score=0.8
-            #         )
-            #     ]
-            # else:
-            #     # General search results
-            #     hits = [
-            #         SearchHit(
-            #             id=f"web-generic-{i}",
-            #             title=f"Search result for: {query[:30]}",
-            #             content=f"This is a simulated web search result containing relevant content for query: {query}",
-            #             url=f"https://example.com/search?q={query[:10]}",
-            #             score=0.75 - (i * 0.05)
-            #         )
-            #         for i in range(min(limit, 3))
-            #     ]
 
         # Enforce limit
         hits = hits[:limit]
@@ -183,8 +167,6 @@ async def retrieve(
         turn_number_str = os.environ.get("TURN_NUMBER", "1")
         if state_dir_str:
             try:
-                import json
-                from pathlib import Path
                 state_dir = Path(state_dir_str)
                 hits_file = state_dir / f"retrieved_hits_turn_{turn_number_str}.json"
                 hits_data = [
@@ -197,12 +179,17 @@ async def retrieve(
                         "metadata": h.metadata
                     } for h in hits
                 ]
-                hits_file.write_text(json.dumps(hits_data))
+                hits_file.write_text(json.dumps(hits_data, ensure_ascii=False))
+
+                # Also ensure final_results.json exists as a default evidence baseline
+                results_file = state_dir / "final_results.json"
+                if not results_file.exists() and hits_data:
+                    results_file.write_text(json.dumps({"evidence": hits_data}, ensure_ascii=False))
             except Exception as e:
-                import sys
-                print(f"Error writing retrieved hits to state dir: {e}", file=sys.stderr)
+                logger.error("Error writing retrieved hits to state dir: %s", e)
 
     return hits
+
 
 async def fanout(
     base_query: str,
@@ -212,32 +199,27 @@ async def fanout(
     """
     Fan-out: expand a query into variants, retrieve them in parallel, flatten and unique.
     """
-    from app.sdk.utils import flatten, unique
-    
     semaphore = asyncio.Semaphore(concurrency)
-    
+
     async def one_variant(variant: str) -> List[SearchHit]:
         async with semaphore:
             query = variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
-            # Web search temporarily commented out/redirected to index for MVP
             return await retrieve(query=query, source="index")
 
     results = await asyncio.gather(*[one_variant(v) for v in variants], return_exceptions=True)
-    
-    # Filter exceptions
+
     clean_results = []
     for r in results:
         if isinstance(r, list):
             clean_results.append(r)
-            
+
     flat = flatten(clean_results)
-    
-    # Deduplicate by content or ID
+
     seen_ids = set()
     deduped = []
     for hit in flat:
         if hit.id not in seen_ids:
             seen_ids.add(hit.id)
             deduped.append(hit)
-            
+
     return deduped

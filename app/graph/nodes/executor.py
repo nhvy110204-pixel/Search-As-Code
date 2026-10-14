@@ -115,8 +115,11 @@ async def executor_node(state: AgentState) -> dict:
     )
 
     # Flush SDK operations logged during this turn to Langfuse
-    task_uuid = uuid.UUID(state["task_id"])
-    flush_sdk_operations_to_langfuse(task_uuid, turn_num)
+    try:
+        task_uuid = uuid.UUID(str(state["task_id"]))
+        flush_sdk_operations_to_langfuse(task_uuid, turn_num)
+    except Exception:
+        pass
 
     # Build observation message to feed back to REASONER
     obs_content = _build_observation(result, state_files, turn_num)

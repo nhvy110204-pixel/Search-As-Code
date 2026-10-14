@@ -102,7 +102,7 @@ class MemoryService:
         )
         
         try:
-            results = qdrant_manager.client.search(
+            results = qdrant_manager.search_vectors(
                 collection_name=settings.QDRANT_COLLECTION_MEMORIES,
                 query_vector=vector,
                 query_filter=query_filter,
@@ -113,8 +113,9 @@ class MemoryService:
             # Trả về nội dung được lưu trực tiếp trong vector payloads
             memories = []
             for hit in results:
-                if hit.payload and "content" in hit.payload:
-                    memories.append(hit.payload["content"])
+                payload = hit.get("payload", {})
+                if payload and "content" in payload:
+                    memories.append(payload["content"])
             return memories
         except Exception as e:
             logger.warning("Tìm kiếm bộ nhớ Qdrant thất bại, dự phòng vào truy vấn db: %s", str(e))

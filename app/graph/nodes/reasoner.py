@@ -43,7 +43,14 @@ def build_working_memory(state: AgentState) -> str:
         memory_lines.append("\nNo previous turns executed yet. This is Turn 1.")
 
     memory_lines.append(f"\nFiles currently in workspace (STATE_DIR): {state_files}")
-    memory_lines.append("To access the contents of these files, write Python code to load them (using pathlib and json).")
+    has_evidence = any(f.startswith("retrieved_hits") or f == "final_results.json" for f in state_files)
+    if has_evidence:
+        memory_lines.append(
+            "Search evidence has already been retrieved. If you have sufficient information to fulfill the user's directive, "
+            "do NOT write further python code; simply summarize your conclusion without code to finalize execution."
+        )
+    else:
+        memory_lines.append("To access the contents of these files, write Python code to load them (using pathlib and json).")
 
     if last_error:
         memory_lines.append(f"\n[WARNING] Last execution encountered an error:")
@@ -51,8 +58,7 @@ def build_working_memory(state: AgentState) -> str:
 
     memory_lines.append(
         "\nBased on this history, write the next Python code block to execute.\n"
-        "Remember to wrap your Python code in a ```python ... ``` block, "
-        "and serialize any new outputs/data into STATE_DIR."
+        "If you already have enough information, reply without code fences to finish."
     )
 
     return "\n".join(memory_lines)

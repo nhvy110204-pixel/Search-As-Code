@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 ALLOWED_IMPORTS = {
     "json", "re", "math", "datetime", "collections",
     "itertools", "functools", "pathlib", "typing",
-    "asyncio", "app.sdk",  # SDK entry point
+    "asyncio", "app", "app.sdk", "os",  # SDK entry point & safe OS environment access
 }
 
 # Blocked built-ins và call patterns — reject ngay nếu xuất hiện trong AST
@@ -23,6 +23,15 @@ BLOCKED_CALLS = {
     "eval", "exec", "compile", "__import__",
     "open",   # filesystem access phải qua STATE_DIR, không phải bare open()
     "breakpoint", "input",
+}
+
+# Blocked dangerous OS attributes/methods — ngăn chặn toàn bộ các lệnh can thiệp hệ điều hành
+BLOCKED_OS_ATTRIBUTES = {
+    "system", "popen", "Popen", "spawn", "spawnl", "spawnv", "spawnlp", "spawnvp",
+    "spawnle", "spawnve", "spawnlpe", "spawnvpe", "execl", "execv", "execle", "execve",
+    "execlp", "execvp", "execlpe", "execvpe", "create_subprocess_exec", "create_subprocess_shell",
+    "remove", "unlink", "rmdir", "removedirs", "rename", "replace", "chmod", "chown",
+    "kill", "killpg", "fork", "forkpty", "posix_spawn", "posix_spawnp",
 }
 
 @dataclass
@@ -39,16 +48,20 @@ class ASTValidator(ast.NodeVisitor):
     def __init__(self):
         self.errors: List[str] = []
 
+    def _is_allowed(self, module_name: str) -> bool:
+        if not module_name:
+            return False
+        top = module_name.split(".")[0]
+        return module_name in ALLOWED_IMPORTS or top in ALLOWED_IMPORTS or module_name.startswith("app.sdk")
+
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
-            top = alias.name.split(".")[0]
-            if top not in ALLOWED_IMPORTS:
+            if not self._is_allowed(alias.name):
                 self.errors.append(f"Blocked import: {alias.name}")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom):
-        top = (node.module or "").split(".")[0]
-        if top not in ALLOWED_IMPORTS:
+        if not self._is_allowed(node.module or ""):
             self.errors.append(f"Blocked import: {node.module}")
         self.generic_visit(node)
 
@@ -60,12 +73,8 @@ class ASTValidator(ast.NodeVisitor):
         if isinstance(node.func, ast.Attribute):
             full = f"{getattr(node.func.value, 'id', '?')}.{node.func.attr}"
             attr = node.func.attr
-            # Block system commands, shell execution, and subprocess spawns
-            if attr in {
-                "system", "popen", "Popen", "spawn", "spawnl", "spawnv", "spawnlp", "spawnvp",
-                "spawnle", "spawnve", "spawnlpe", "spawnvpe", "execl", "execv", "execle", "execve",
-                "execlp", "execvp", "execlpe", "execvpe", "create_subprocess_exec", "create_subprocess_shell"
-            }:
+            # Block dangerous OS and system operations
+            if attr in BLOCKED_OS_ATTRIBUTES:
                 self.errors.append(f"Blocked call: {full}()")
             # Block run and call specifically on subprocess-like prefix objects
             elif attr in {"run", "call"} and getattr(node.func.value, 'id', '?') in {"subprocess", "sp"}:

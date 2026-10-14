@@ -4,12 +4,15 @@ from pathlib import Path
 from app.guardrails.sandbox import validate_code, SandboxExecutor, ExecutionResult
 
 def test_ast_validation_allowed():
-    # Allowed imports and calls
+    # Allowed imports and calls including app.sdk and safe os access
     code = """
 import json
 import math
+import os
 from pathlib import Path
+from app.sdk import sdk
 
+state_dir = os.environ.get("STATE_DIR", "/tmp")
 data = {"value": math.sqrt(16)}
 print(json.dumps(data))
 """
@@ -27,8 +30,8 @@ def func(
 
 def test_ast_validation_blocked_imports():
     # Attempting to import unauthorized modules
-    code1 = "import os"
-    assert "Blocked import: os" in validate_code(code1)
+    code1 = "import socket"
+    assert "Blocked import: socket" in validate_code(code1)
 
     code2 = "from subprocess import run"
     assert "Blocked import: subprocess" in validate_code(code2)
@@ -67,7 +70,7 @@ async def test_sandbox_executor_validation_failure(tmp_path):
     code = "import os; os.system('clear')"
     res = await executor.execute(code)
     assert res.returncode == 2
-    assert "Blocked import: os" in res.stderr
+    assert "Blocked call: os.system" in res.stderr
     assert res.stdout == ""
 
 @pytest.mark.anyio

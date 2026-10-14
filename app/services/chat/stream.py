@@ -1,41 +1,50 @@
 """Main chat streaming service - orchestrates all components."""
 
+import json
 import logging
-import uuid
-import time
-import tempfile
 import shutil
+import tempfile
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
-from blake3 import blake3
 from pathlib import Path
+
+from blake3 import blake3
 from fastapi import HTTPException, status
+from langchain_core.messages import HumanMessage, SystemMessage
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.core.encryption import decrypt_api_keys
+from app.core.langfuse_tracing import get_langfuse_callback
+from app.core.llm_factory import get_llm_client
 from app.core.logger import service_boundary
+from app.core.qdrant import qdrant_manager
+from app.core.unit_of_work import UnitOfWork
+from app.graph.graphs.agent_graph import agent_graph
+from app.models.chat_session import ChatSession
 from app.models.chat_stream_run import ChatStreamRun
 from app.models.user import User
 from app.observability.metrics import record_chat_stream_started
-from app.core.langfuse_tracing import get_langfuse_callback
+from app.rag.embeddings.manager import EmbeddingManager
 from app.repositories.chat_message import ChatMessageRepository
+from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
 from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
+from app.services.chat.semantic_cache import semantic_cache
+from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
 from app.services.chat.validators import ChatStreamValidator
-from app.shared.enums import ChatStreamStatus
-from app.graph.graphs.agent_graph import agent_graph
-from app.models.chat_session import ChatSession
-from app.services.chat.stream_state import stream_state_manager
-
-from app.services.chat.semantic_cache import semantic_cache
-from app.tasks.chat_tasks import save_semantic_cache
 from app.services.core.redis_service import redis_cache_service
+from app.shared.enums import ChatStreamStatus
+from app.tasks.chat_tasks import save_semantic_cache
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,7 @@ class ChatStreamService:
 
         self.stream_run_repo = ChatStreamRunRepository(db)
         self.message_repo = ChatMessageRepository(db)
+        self.session_repo = ChatSessionRepository(db)
 
         self.validator = ChatStreamValidator(self.stream_run_repo)
         self.idempotency = ChatStreamIdempotencyHandler(self.stream_run_repo, self.message_repo)
@@ -90,8 +100,8 @@ class ChatStreamService:
 
         self.validator.enforce_rate_limits(user.id)
 
-        # Tải ChatSession để xác định project_id và kiểm tra quyền sở hữu
-        chat_session = self.db.query(ChatSession).filter(ChatSession.id == payload.session_id).first()
+        # Tải ChatSession qua repository để xác định project_id và kiểm tra quyền sở hữu
+        chat_session = self.session_repo.get(payload.session_id)
         if not chat_session:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -188,6 +198,7 @@ class ChatStreamService:
             query_hash=query_hash if lock_acquired else None
         )
 
+    @service_boundary("Stream Chat Events")
     async def stream_events(
         self,
         prepared: PreparedChatStream,
@@ -206,24 +217,23 @@ class ChatStreamService:
             )
             return
 
-        # Look up project_id and encrypted_custom_api_keys
+        # Look up project_id and encrypted_custom_api_keys via UnitOfWork
         project_id = None
         encrypted_keys = None
         db_session = self.session_factory()
         try:
-            session_obj = db_session.query(ChatSession).filter(ChatSession.id == prepared.session_id).first()
-            if session_obj:
-                project_id = str(session_obj.project_id)
-            user_obj = db_session.query(User).filter(User.id == prepared.user_id).first()
-            if user_obj:
-                encrypted_keys = user_obj.encrypted_custom_api_keys
+            with UnitOfWork(db_session, read_only=True) as uow:
+                session_obj = uow.chat_sessions.get(prepared.session_id)
+                if session_obj:
+                    project_id = str(session_obj.project_id)
+                user_obj = uow.users.get(prepared.user_id)
+                if user_obj:
+                    encrypted_keys = user_obj.encrypted_custom_api_keys
         except Exception as e:
-            logger.error(f"Failed to fetch chat session/user in stream_sac_events: {e}")
+            logger.error("Failed to fetch chat session/user via UnitOfWork in stream_sac_events: %s", e)
         finally:
             db_session.close()
 
-        from app.core.encryption import decrypt_api_keys
-        from app.models.user import User
         decrypted_keys = decrypt_api_keys(encrypted_keys)
 
         if not project_id:
@@ -482,20 +492,66 @@ class ChatStreamService:
             )
             final_answer = final_state.values.get("final_answer") or "".join(content_parts)
 
-            # Read citations if generated
+            # Read citations and emit retrieval events
             citations = []
             results_file = state_dir / "final_results.json"
             if results_file.exists():
                 try:
-                    import json
                     results_data = json.loads(results_file.read_text())
                     citations = results_data.get("evidence", [])
-                except Exception:
-                    pass
+                    for i, hit in enumerate(citations, 1):
+                        hit_title = hit.get("title") or hit.get("file_name") or f"Nguồn đối soát [{i}]"
+                        hit_page = hit.get("metadata", {}).get("page_number") or hit.get("page_number")
+                        hit_score = hit.get("score", 1.0)
+                        hit_snippet = hit.get("content", "")[:250]
+                        yield self.streamer._create_event(
+                            event_id,
+                            "agent.retrieval",
+                            {
+                                "id": str(hit.get("id") or i),
+                                "title": hit_title,
+                                "file_name": hit_title,
+                                "page_number": hit_page,
+                                "score": hit_score,
+                                "snippet": hit_snippet
+                            }
+                        )
+                        event_id += 1
+                except Exception as cit_err:
+                    logger.debug(f"Error reading citations from final_results.json: {cit_err}")
+
+            # Check for produced deliverable files in state_dir
+            produced_files = []
+            if state_dir.exists():
+                for p_file in state_dir.iterdir():
+                    # Exclude internal graph state files, scripts, and temporary search hits
+                    is_internal = (
+                        p_file.name in {"final_results.json", "completion_signal.json", "findings.json"}
+                        or p_file.name.startswith(("retrieved_hits", "script_", "temp_", "state_"))
+                        or p_file.name.endswith((".py", ".tmp"))
+                    )
+                    if p_file.is_file() and not is_internal:
+                        produced_files.append({
+                            "id": f"file-{p_file.name}",
+                            "name": p_file.name,
+                            "path": str(p_file),
+                            "size": f"{round(p_file.stat().st_size / 1024, 1)} KB"
+                        })
+            if produced_files:
+                yield self.streamer._create_event(
+                    event_id,
+                    "agent.produced_files",
+                    {"files": produced_files}
+                )
+                event_id += 1
 
             # Mark complete in database
+            elapsed_sec = time.perf_counter() - started_at
+            duration_ms = int(elapsed_sec * 1000)
             prompt_tokens = final_state.values.get("total_tokens", 0)
-            completion_tokens = 0
+            completion_tokens = max(1, len(final_answer.split()))
+            total_tokens = prompt_tokens + completion_tokens if prompt_tokens else completion_tokens * 2
+            tps = round(completion_tokens / (elapsed_sec or 1))
             first_delta_at = node_start_times.get("finalizer")
 
             self.outcome.mark_completed(
@@ -507,7 +563,7 @@ class ChatStreamService:
                 first_delta_at
             )
 
-            # Yield final message.done event
+            # Yield final message.done event with rich stats
             yield self.streamer._create_event(
                 event_id,
                 "message.done",
@@ -516,29 +572,162 @@ class ChatStreamService:
                     "content": final_answer,
                     "citations": citations,
                     "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "duration_ms": duration_ms,
+                    "tps": tps
                 }
             )
 
         except Exception as exc:
-            logger.exception("Error in stream_sac_events: %s", exc)
-            self.outcome.mark_failed(
-                prepared,
-                "".join(content_parts),
-                "agent_failure",
-                str(exc),
-                started_at,
-                None
-            )
-            yield self.streamer._create_event(
-                event_id,
-                "error",
-                {
-                    "message_id": str(prepared.assistant_message_id),
-                    "code": "agent_failure",
-                    "message": f"Agent failed while processing: {str(exc)}",
-                }
-            )
+            logger.exception("Error in stream_sac_events: %s. Attempting Direct RAG Fallback...", exc)
+            
+            # --- Direct RAG Fallback Mechanism ---
+            try:
+                yield self.streamer._create_event(
+                    event_id,
+                    "agent.plan",
+                    {"message_id": str(prepared.assistant_message_id), "status": "started", "plan": "Đang tra cứu trực tiếp tài liệu từ kho tri thức..."}
+                )
+                event_id += 1
+
+                # 1. Direct Qdrant Search
+                provider = EmbeddingManager.get_provider(async_mode=False)
+                query_vector = provider.embed_text(directive_text)
+                q_filter = Filter(must=[FieldCondition(key="project_id", match=MatchValue(value=str(project_id)))]) if project_id else None
+                
+                search_results = qdrant_manager.search_vectors(
+                    collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+                    query_vector=query_vector,
+                    limit=6,
+                    score_threshold=0.0,
+                    query_filter=q_filter
+                )
+
+                # Query document file_name map via UnitOfWork
+                doc_name_map = {}
+                db_lookup = self.session_factory()
+                try:
+                    with UnitOfWork(db_lookup, read_only=True) as uow:
+                        docs_found = uow.documents.get_multi(
+                            filters={"project_id": uuid.UUID(str(project_id)), "is_deleted": False},
+                            limit=500
+                        ) if project_id else []
+                        doc_name_map = {str(d.id): d.file_name for d in docs_found}
+                except Exception as doc_lookup_err:
+                    logger.debug("Failed to query documents via UOW in fallback: %s", doc_lookup_err)
+                finally:
+                    db_lookup.close()
+
+                fallback_citations = []
+                evidence_lines = []
+                for i, res in enumerate(search_results, 1):
+                    payload = res.get("payload", {})
+                    d_id = str(payload.get("document_id") or "")
+                    doc_title = doc_name_map.get(d_id) or payload.get("title") or f"Tài liệu {i}"
+                    p_num = payload.get("page_number") or (payload.get("chunk_index", 0) + 1)
+                    hit_score = float(res.get("score", 1.0))
+                    content_str = payload.get("content", "")
+
+                    fallback_citations.append({
+                        "id": str(res.get("embedding_id") or d_id or i),
+                        "document_id": d_id,
+                        "title": doc_title,
+                        "file_name": doc_title,
+                        "page_number": p_num,
+                        "score": hit_score,
+                        "content": content_str,
+                        "snippet": content_str[:250]
+                    })
+                    evidence_lines.append(f"[{i}] {doc_title} (Trang {p_num}):\n{content_str}")
+
+                    # Emit retrieval step event
+                    yield self.streamer._create_event(
+                        event_id,
+                        "agent.retrieval",
+                        {
+                            "id": str(i),
+                            "title": doc_title,
+                            "file_name": doc_title,
+                            "page_number": p_num,
+                            "score": hit_score,
+                            "snippet": content_str[:250]
+                        }
+                    )
+                    event_id += 1
+
+                # 2. Synthesize answer with LLM
+                llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys}}, streaming=True)
+                sys_prompt = (
+                    "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
+                    "dễ hiểu và có cấu trúc rõ ràng dựa trên các tài liệu được cung cấp dưới đây. "
+                    "Hãy đính kèm nhãn trích dẫn [1], [2] tương ứng với nguồn tài liệu."
+                )
+                evidence_block = "\n\n".join(evidence_lines) if evidence_lines else "(Không tìm thấy đoạn trích phù hợp)"
+                human_text = f"Câu hỏi của tôi: {directive_text}\n\nCác đoạn trích từ tài liệu dự án:\n{evidence_block}"
+
+                fb_parts = []
+                async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
+                    c_text = chunk.content if hasattr(chunk, "content") else str(chunk)
+                    if c_text:
+                        fb_parts.append(c_text)
+                        yield self.streamer._create_event(
+                            event_id,
+                            "message.delta",
+                            {"message_id": str(prepared.assistant_message_id), "content": c_text}
+                        )
+                        event_id += 1
+
+                final_fb_text = "".join(fb_parts)
+                elapsed_fb = time.perf_counter() - started_at
+                fb_duration_ms = int(elapsed_fb * 1000)
+                fb_tokens = max(1, len(final_fb_text.split())) * 2
+                fb_tps = round(fb_tokens / (elapsed_fb or 1))
+
+                self.outcome.mark_completed(
+                    prepared,
+                    final_fb_text,
+                    fb_tokens,
+                    fb_tokens,
+                    started_at,
+                    started_at
+                )
+
+                yield self.streamer._create_event(
+                    event_id,
+                    "message.done",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "content": final_fb_text,
+                        "citations": fallback_citations,
+                        "prompt_tokens": fb_tokens,
+                        "completion_tokens": fb_tokens,
+                        "total_tokens": fb_tokens,
+                        "duration_ms": fb_duration_ms,
+                        "tps": fb_tps
+                    }
+                )
+                return
+
+            except Exception as fb_err:
+                logger.exception("Direct RAG Fallback also failed: %s", fb_err)
+                self.outcome.mark_failed(
+                    prepared,
+                    "".join(content_parts),
+                    "agent_failure",
+                    str(exc),
+                    started_at,
+                    None
+                )
+                yield self.streamer._create_event(
+                    event_id,
+                    "error",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "code": "agent_failure",
+                        "message": f"Không thể xử lý câu trả lời: {str(exc) or repr(exc) or str(fb_err)}",
+                    }
+                )
 
         finally:
             # Clean up active run from Redis

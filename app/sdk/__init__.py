@@ -1,6 +1,7 @@
 from __future__ import annotations
 import os
 
+from app.config.settings import settings
 from app.sdk.high_level.search import SearchSDK
 from app.sdk.high_level.llm import LLMSDK
 from app.sdk.low_level.retrieval import retrieve, fanout
@@ -17,8 +18,6 @@ from app.sdk.utils import (
 
 class SDK:
     def __init__(self, config=None):
-        from app.config.settings import settings
-        
         # Initialize search configuration
         # For simplicity, default to settings variables or localhost API
         self.search = SearchSDK(

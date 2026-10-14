@@ -80,18 +80,28 @@ class QdrantManager:
         score_threshold: float = 0.5,
         query_filter: Optional[Filter] = None,
     ) -> List[dict]:
-        results = self.client.search(
-            collection_name=collection_name,
-            query_vector=query_vector,
-            limit=limit,
-            score_threshold=score_threshold,
-            query_filter=query_filter,
-        )
+        if hasattr(self.client, "query_points"):
+            response = self.client.query_points(
+                collection_name=collection_name,
+                query=query_vector,
+                limit=limit,
+                score_threshold=score_threshold,
+                query_filter=query_filter,
+            )
+            results = response.points
+        else:
+            results = self.client.search(
+                collection_name=collection_name,
+                query_vector=query_vector,
+                limit=limit,
+                score_threshold=score_threshold,
+                query_filter=query_filter,
+            )
         return [
             {
-                "embedding_id": uuid.UUID(hit.id),
+                "embedding_id": uuid.UUID(str(hit.id)) if hit.id else None,
                 "score": hit.score,
-                "payload": hit.payload,
+                "payload": hit.payload or {},
             }
             for hit in results
         ]

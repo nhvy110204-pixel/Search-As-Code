@@ -10,6 +10,7 @@ class ChatSessionBase(BaseModel):
 
 class ChatSessionCreate(ChatSessionBase):
     project_id: uuid.UUID = Field(..., description="ID của project")
+    user_id: Optional[uuid.UUID] = Field(None, description="ID của user sở hữu phiên hội thoại")
 
 
 class ChatSessionUpdate(ChatSessionBase):

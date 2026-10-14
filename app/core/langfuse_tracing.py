@@ -32,15 +32,21 @@ def get_langfuse_callback(
         return None
 
     try:
+        # Set environment variables for Langfuse client
+        if settings.LANGFUSE_PUBLIC_KEY:
+            os.environ["LANGFUSE_PUBLIC_KEY"] = settings.LANGFUSE_PUBLIC_KEY
+        if settings.LANGFUSE_SECRET_KEY:
+            os.environ["LANGFUSE_SECRET_KEY"] = settings.LANGFUSE_SECRET_KEY
+        if settings.LANGFUSE_HOST:
+            os.environ["LANGFUSE_HOST"] = settings.LANGFUSE_HOST
+
         # Initialize CallbackHandler
-        handler = CallbackHandler(
-            public_key=settings.LANGFUSE_PUBLIC_KEY,
-            secret_key=settings.LANGFUSE_SECRET_KEY,
-            host=settings.LANGFUSE_HOST,
-            user_id=str(user_id) if user_id else None,
-            session_id=str(session_id) if session_id else None,
-            trace_id=str(trace_id) if trace_id else None
-        )
+        try:
+            handler = CallbackHandler(
+                public_key=settings.LANGFUSE_PUBLIC_KEY,
+            )
+        except Exception:
+            handler = CallbackHandler()
         
         # Add metadata attributes
         if handler.trace:

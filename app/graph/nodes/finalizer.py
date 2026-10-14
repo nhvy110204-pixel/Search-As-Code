@@ -83,41 +83,38 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             finally:
                 db.close()
             
-    # 2. Check if we need to fail-fast with a refusal
-    refusal_reasons = {
-        StopReason.INSUFFICIENT_EVIDENCE,
-        StopReason.STAGNATED,
-        StopReason.REPEATED_TOOL_FAILURES,
-        StopReason.MAX_TURNS_REACHED,
-        StopReason.CITATION_VALIDATION_FAILED
-    }
-    
-    if stop_reason in refusal_reasons:
-        logger.info("Finalizer triggering proactive refusal due to stop_reason: %s", stop_reason)
-        refusal_msg = build_proactive_refusal(project_files)
-        return {
-            "final_answer": refusal_msg,
-            "results": [refusal_msg]
-        }
-        
-    # 3. Read final evidence
+    # 2. Read final evidence
     evidence_hits = []
     if state_dir:
-        results_file = Path(state_dir) / "final_results.json"
+        state_dir_path = Path(state_dir)
+        results_file = state_dir_path / "final_results.json"
         if results_file.exists():
             try:
                 results_data = json.loads(results_file.read_text())
                 evidence_hits = results_data.get("evidence", [])
             except Exception as e:
                 logger.error("Failed to read final_results.json: %s", e)
-                
-    if not evidence_hits:
-        logger.warning("No evidence found in final_results.json. Falling back to refusal.")
+        
+        # Fallback: if final_results.json has no hits, check for any retrieved_hits_turn_*.json
+        if not evidence_hits:
+            for h_file in state_dir_path.glob("retrieved_hits*.json"):
+                try:
+                    data = json.loads(h_file.read_text())
+                    if isinstance(data, list) and data:
+                        evidence_hits.extend(data)
+                    elif isinstance(data, dict) and "evidence" in data:
+                        evidence_hits.extend(data["evidence"])
+                except Exception as read_err:
+                    logger.debug("Failed reading fallback hits file %s: %s", h_file, read_err)
+
+    # 3. Check hard refusal conditions
+    if stop_reason == StopReason.CITATION_VALIDATION_FAILED or not evidence_hits:
+        logger.info("Finalizer triggering proactive refusal (stop_reason=%s, evidence_count=%d)", stop_reason, len(evidence_hits))
         refusal_msg = build_proactive_refusal(project_files)
         return {
             "final_answer": refusal_msg,
             "results": [refusal_msg],
-            "stop_reason": StopReason.INSUFFICIENT_EVIDENCE
+            "stop_reason": stop_reason or StopReason.INSUFFICIENT_EVIDENCE
         }
         
     # 4. Compile evidence string for LLM
