@@ -36,13 +36,30 @@ async def summary_handler(
     
     if not document.markdown_content:
         raise ValueError(f"Document {document_id} has no markdown content")
-    
+
+    parser_metadata = (document.processing_metadata or {}).get("parser", {})
+    if not isinstance(parser_metadata, dict):
+        parser_metadata = {}
+    summary_metadata = {
+        "status": "missing",
+        "source_digest": parser_metadata.get("source_hash"),
+        "parser_signature": parser_metadata.get("parser_signature"),
+    }
+
     if not settings.LITELLM_PROXY_KEY:
-        logger.warning("LiteLLM Proxy key not configured, using placeholder summary")
+        logger.warning("Summary generation skipped because the LLM proxy is not configured")
         content_length = len(document.markdown_content)
-        summary = f"Document with {content_length} characters (LiteLLM Proxy not configured)"
-        pipeline_state.global_summary = summary
-        return {"global_summary": summary}
+        summary_metadata.update(
+            status="placeholder",
+            reason="llm_not_configured",
+            character_count=content_length,
+        )
+        pipeline_state.global_summary = None
+        pipeline_state.summary_metadata = summary_metadata
+        return {
+            "global_summary": None,
+            "summary_metadata": summary_metadata,
+        }
     
     try:
         client = AsyncOpenAI(
@@ -74,7 +91,10 @@ async def summary_handler(
             temperature=0.3
         )
         
-        summary = response.choices[0].message.content.strip()
+        response_content = response.choices[0].message.content
+        summary = response_content.strip() if isinstance(response_content, str) else ""
+        if not summary:
+            raise ValueError("summarizer returned empty content")
         
         if response.usage:
             prompt_tokens = response.usage.prompt_tokens
@@ -88,13 +108,27 @@ async def summary_handler(
             track_cost("summarization", cost)
         
         pipeline_state.global_summary = summary
+        summary_metadata.update(
+            status="generated",
+            model=settings.CHAT_MODEL_NAME,
+        )
+        pipeline_state.summary_metadata = summary_metadata
         
         logger.info(f"Generated OpenAI summary for document {document_id}")
         
-    except Exception as e:
-        logger.error(f"OpenAI summarization failed for document {document_id}: {e}")
-        content_length = len(document.markdown_content)
-        summary = f"Document with {content_length} characters (OpenAI failed: {str(e)})"
-        pipeline_state.global_summary = summary
+    except Exception as exc:
+        logger.error(
+            "Document summary generation failed",
+            extra={"document_id": str(document_id), "error_type": type(exc).__name__},
+        )
+        pipeline_state.global_summary = None
+        summary_metadata.update(
+            status="failed",
+            reason="generation_failed",
+        )
+        pipeline_state.summary_metadata = summary_metadata
     
-    return {"global_summary": pipeline_state.global_summary}
+    return {
+        "global_summary": pipeline_state.global_summary,
+        "summary_metadata": pipeline_state.summary_metadata,
+    }

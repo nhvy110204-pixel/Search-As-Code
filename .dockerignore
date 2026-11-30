@@ -1,0 +1,12 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.test-parse-cache
+.env
+.env.*
+!.env.production.example
+storage
+tests
+docs

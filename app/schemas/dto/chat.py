@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -28,4 +28,4 @@ class PreparedChatStream:
     replay_prompt_tokens: int = 0
     replay_completion_tokens: int = 0
     query_hash: Optional[str] = None
-
+    conversation_history: list[dict[str, Any]] | None = None

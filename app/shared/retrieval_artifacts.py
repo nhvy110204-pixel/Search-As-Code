@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+RETRIEVAL_ARTIFACT_SCHEMA_VERSION = 1
+logger = logging.getLogger(__name__)
+
+
+class RetrievalArtifactWriteError(RuntimeError):
+    """Raised when a retrieval result cannot be persisted for graph validation."""
+
+
+def begin_retrieval_artifact(
+    state_dir: Path,
+    run_id: str,
+    turn_id: int,
+) -> tuple[Path, dict[str, Any]]:
+    sequence = time.time_ns()
+    retrieval_id = str(uuid.uuid4())
+    artifact = {
+        "schema_version": RETRIEVAL_ARTIFACT_SCHEMA_VERSION,
+        "run_id": run_id,
+        "turn_id": turn_id,
+        "retrieval_id": retrieval_id,
+        "sequence": sequence,
+        "status": "started",
+    }
+    path = state_dir / f"retrieval_turn_{turn_id}_{sequence}_{retrieval_id}.json"
+    write_retrieval_artifact(path, artifact)
+    return path, artifact
+
+
+def complete_retrieval_artifact(
+    path: Path,
+    artifact: dict[str, Any],
+    hits: list[Any],
+) -> None:
+    completed = {
+        **artifact,
+        "status": "completed",
+        "hits": hits,
+    }
+    write_retrieval_artifact(path, completed)
+
+
+def fail_retrieval_artifact(
+    path: Path,
+    artifact: dict[str, Any],
+    error_type: str,
+) -> None:
+    failed = {
+        **artifact,
+        "status": "failed",
+        "error_type": error_type,
+    }
+    write_retrieval_artifact(path, failed)
+
+
+def write_retrieval_artifact(path: Path, artifact: dict[str, Any]) -> None:
+    temporary_path: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(artifact, temporary_file, ensure_ascii=False)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(
+                    "Unable to clean temporary retrieval artifact",
+                    extra={"error_type": type(exc).__name__},
+                )
+        logger.error(
+            "Unable to persist retrieval artifact",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise RetrievalArtifactWriteError(
+            "Retrieval artifact could not be persisted."
+        ) from exc

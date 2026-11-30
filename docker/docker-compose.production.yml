@@ -1,0 +1,144 @@
+name: ragflash
+
+x-ragflash-app-environment: &ragflash-app-environment
+  APP_ENV: prod
+  APP_DEBUG: "false"
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  CELERY_INGESTION_QUEUE: ${CELERY_INGESTION_QUEUE:-ingestion}
+  CELERY_BROKER_URL: "amqp://${RABBITMQ_USER:?Set RABBITMQ_USER in .env.production}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env.production}@rabbitmq:5672//"
+  CELERY_RESULT_BACKEND: redis://redis:6379/0
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  QDRANT_URL: http://qdrant:6333
+  LITELLM_PROXY_URL: http://litellm:4000/v1
+  PARSE_CACHE_ROOT: /var/lib/ragflash/parse-cache
+
+x-ragflash-app: &ragflash-app
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  init: true
+  restart: unless-stopped
+  env_file:
+    - ../.env.production
+  environment: *ragflash-app-environment
+  volumes:
+    - parse_cache_data:/var/lib/ragflash/parse-cache
+  networks:
+    - ragflash-network
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:?Set DB_USER in .env.production}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env.production}
+      POSTGRES_DB: ${DB_NAME:?Set DB_NAME in .env.production}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ragflash-network
+
+  rabbitmq:
+    restart: unless-stopped
+    ports: !reset []
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env.production}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env.production}
+
+  redis:
+    restart: unless-stopped
+    ports: !reset []
+
+  qdrant:
+    restart: unless-stopped
+    ports: !reset []
+
+  litellm:
+    restart: unless-stopped
+    ports: !reset []
+    env_file: !reset []
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env.production}
+      LITELLM_MASTER_KEY: ${LITELLM_PROXY_KEY:?Set LITELLM_PROXY_KEY in .env.production}
+    volumes: !reset
+      - ./litellm-config.yaml:/app/config_dir/litellm-config.yaml:ro
+
+  migrate:
+    <<: *ragflash-app
+    restart: "no"
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    volumes: !reset []
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *ragflash-app
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      litellm:
+        condition: service_started
+
+  worker:
+    <<: *ragflash-app
+    command:
+      - celery
+      - -A
+      - app.tasks.celery_app
+      - worker
+      - --loglevel=INFO
+      - --queues=${CELERY_INGESTION_QUEUE:-ingestion}
+      - --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      litellm:
+        condition: service_started
+
+  beat:
+    <<: *ragflash-app
+    command: ["celery", "-A", "app.tasks.celery_app", "beat", "--loglevel=INFO"]
+    volumes: !reset []
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  parse_cache_data:

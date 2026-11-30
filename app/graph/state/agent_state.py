@@ -4,6 +4,7 @@ from langchain_core.messages import BaseMessage
 import operator
 from dataclasses import dataclass
 from app.shared.enums import StopReason
+from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 
 @dataclass
 class ErrorInfo:
@@ -40,6 +41,9 @@ class AgentState(TypedDict):
 
     # --- Lịch sử hội thoại ---
     messages: Annotated[List[BaseMessage], add_messages]
+    conversation_history: List[dict[str, Any]]
+    history_evidence: List[Any]
+    history_reuse_approved: bool
 
     # --- Trạng thái thực thi ---
     turns: Annotated[List[TurnRecord], operator.add]  # Chỉ thêm vào
@@ -49,6 +53,17 @@ class AgentState(TypedDict):
     # --- Trạng thái sandbox ---
     state_dir: str                          # Đường dẫn đến thư mục trạng thái filesystem
     state_files: List[str]                  # Các file trong state_dir
+    selected_evidence: List[Any]
+    selected_evidence_run_id: Optional[str]
+    selected_evidence_turn: Optional[int]
+    retrieval_artifact_status: Optional[str]
+    retrieval_artifact_error: Optional[str]
+    artifact_recovery_count: int
+    artifact_recovery_required: bool
+    artifact_recovery_attempted: bool
+    last_failed_code: Optional[str]
+    evidence_reuse_approved: bool
+    execution_status: Optional[str]
 
     # --- Bộ nhớ làm việc ---
     turn_summaries: List[TurnSummary]       # Các tóm tắt ngắn gọn từ EXECUTOR
@@ -66,6 +81,11 @@ class AgentState(TypedDict):
     # --- Kết quả ---
     results: Optional[List[Any]]            # Kết quả cuối cùng
     final_answer: Optional[str]
+    evidence: List[EvidenceRecord]
+    evidence_issues: List[dict]
+    validated_evidence: List[EvidenceRecord]
+    citation_validation_results: List[CitationValidationResult]
+    citation_overall_status: Optional[str]
     unverified_claims: Optional[List[str]]
     citation_retry_counter: int
     is_complete: bool

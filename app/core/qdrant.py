@@ -111,6 +111,20 @@ class QdrantManager:
             collection_name=collection_name,
             points_selector=PointIdsList(points=[str(embedding_id)]), # Sửa ở đây
         )
+
+    def delete_vectors(
+        self,
+        collection_name: str,
+        embedding_ids: List[uuid.UUID],
+    ) -> None:
+        if not embedding_ids:
+            return
+        self.client.delete(
+            collection_name=collection_name,
+            points_selector=PointIdsList(
+                points=[str(embedding_id) for embedding_id in embedding_ids]
+            ),
+        )
  
     def delete_vectors_by_filter(self, collection_name: str, filter_condition: Filter) -> None:
         self.client.delete(

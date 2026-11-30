@@ -5,6 +5,7 @@ from app.guardrails.sandbox import SandboxExecutor, validate_code
 from app.core.database import SessionLocal
 from app.core.langfuse_tracing import flush_sdk_operations_to_langfuse
 from app.models.sdk_operation import SDKOperation
+from app.shared.enums import StopReason
 from sqlalchemy import select, func
 from pathlib import Path
 import os
@@ -21,6 +22,7 @@ async def executor_node(state: AgentState) -> dict:
         # Pass through without incrementing current_turn.
         return {
             "is_complete": True,
+            "execution_status": "not_executed",
             "_pending_code": None
         }
         
@@ -31,6 +33,12 @@ async def executor_node(state: AgentState) -> dict:
     validation_errors = validate_code(code)
     if validation_errors:
         error_msg = "AST validation failed:\n" + "\n".join(validation_errors)
+        can_finalize_previous_evidence = (
+            bool(state.get("selected_evidence"))
+            and state.get("selected_evidence_run_id") == state.get("task_id")
+            and isinstance(state.get("selected_evidence_turn"), int)
+            and state["selected_evidence_turn"] < turn_num
+        )
         turn_summary = TurnSummary(
             turn=turn_num,
             action="(code rejected before execution)",
@@ -53,6 +61,14 @@ async def executor_node(state: AgentState) -> dict:
             "current_turn": turn_num,
             "turn_summaries": state.get("turn_summaries", []) + [turn_summary],
             "last_error": error_msg,
+            "execution_status": "sandbox_validation_error",
+            "evidence_reuse_approved": can_finalize_previous_evidence,
+            "is_complete": can_finalize_previous_evidence,
+            "stop_reason": (
+                StopReason.COMPLETED
+                if can_finalize_previous_evidence
+                else state.get("stop_reason")
+            ),
             "messages": [HumanMessage(content=f"=== TURN {turn_num}: VALIDATION ERROR ===\n{error_msg}\n\nFix the code and try again.")],
             "_pending_code": None,
         }
@@ -65,6 +81,21 @@ async def executor_node(state: AgentState) -> dict:
     )
     # Run execution with turn_number propagated
     result = await executor.execute(code, timeout=120, turn_number=turn_num)
+    if "RetrievalArtifactWriteError" in result.stderr:
+        execution_status = "artifact_write_error"
+        safe_stderr = "Retrieval artifact persistence failed."
+    elif "RetrievalProviderError" in result.stderr:
+        execution_status = "retrieval_provider_error"
+        safe_stderr = "The retrieval provider failed."
+    elif result.returncode == -1:
+        execution_status = "timeout"
+        safe_stderr = "Sandbox execution timed out."
+    elif result.returncode != 0:
+        execution_status = "sandbox_error"
+        safe_stderr = result.stderr
+    else:
+        execution_status = "completed"
+        safe_stderr = result.stderr
 
     # Query the database to get actual SDK call count logged during execution
     import sys
@@ -106,7 +137,7 @@ async def executor_node(state: AgentState) -> dict:
         turn_number=turn_num,
         generated_code=code,
         stdout=result.stdout,
-        stderr=result.stderr,
+        stderr=safe_stderr,
         returncode=result.returncode,
         sdk_calls=sdk_calls_count,
         state_files=state_files,
@@ -122,13 +153,25 @@ async def executor_node(state: AgentState) -> dict:
         pass
 
     # Build observation message to feed back to REASONER
-    obs_content = _build_observation(result, state_files, turn_num)
+    observation_result = result
+    if safe_stderr != result.stderr:
+        observation_result = type(result)(
+            stdout=result.stdout,
+            stderr=safe_stderr,
+            returncode=result.returncode,
+        )
+    obs_content = _build_observation(observation_result, state_files, turn_num)
     observation_msg = HumanMessage(content=obs_content)
 
-    last_error = result.stderr[:500] if result.returncode != 0 else None
+    last_error = safe_stderr[:500] if result.returncode != 0 else None
 
     return {
         **state,
+        "execution_status": execution_status,
+        "artifact_recovery_required": False,
+        "artifact_recovery_attempted": bool(
+            state.get("artifact_recovery_required")
+        ),
         "turns": state.get("turns", []) + [turn_record],
         "current_turn": turn_num,
         "state_files": state_files,

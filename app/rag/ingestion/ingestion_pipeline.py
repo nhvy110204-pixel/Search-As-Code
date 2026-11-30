@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 STEP_METADATA = {
     "virus_scan": (10.0, DocumentStatus.PARSING, IngestionTaskStatus.CHECKING_CACHE, "Đang kiểm tra bảo mật & MIME type...", 10.0, 800),
-    "parse": (40.0, DocumentStatus.PARSED, IngestionTaskStatus.PARSING, "Đang OCR & trích xuất văn bản Docling...", 40.0, 3000),
+    "parse": (40.0, DocumentStatus.PARSED, IngestionTaskStatus.PARSING, "Đang phân tích tài liệu...", 40.0, 3000),
     "summary_chunk": (55.0, DocumentStatus.CHUNKING, IngestionTaskStatus.CHUNKING, "Đang phân tích cấu trúc & cắt đoạn Chunks...", 55.0, 2000),
     "dedup": (65.0, DocumentStatus.DEDUPED, IngestionTaskStatus.DEDUPING, "Đang khử trùng lặp dữ liệu Blake3...", 65.0, 1000),
     "enrich": (75.0, DocumentStatus.ENRICHED, IngestionTaskStatus.ENRICHING, "Đang bổ sung ngữ cảnh tài liệu vào các đoạn...", 75.0, 1000),
@@ -485,20 +485,20 @@ class IngestionPipeline:
             pipeline_state.global_summary = handler_result["global_summary"]
         
         if "chunk_hashes" in handler_result:
-            pipeline_state.chunk_hashes.extend(handler_result["chunk_hashes"])
+            pipeline_state.chunk_hashes = list(handler_result["chunk_hashes"])
         
         if "new_chunk_ids" in handler_result:
-            pipeline_state.new_chunk_ids.extend(handler_result["new_chunk_ids"])
+            pipeline_state.new_chunk_ids = list(handler_result["new_chunk_ids"])
         
         if "existing_chunk_ids" in handler_result:
-            pipeline_state.existing_chunk_ids.extend(handler_result["existing_chunk_ids"])
+            pipeline_state.existing_chunk_ids = list(handler_result["existing_chunk_ids"])
         
         if "embedded_chunk_ids" in handler_result:
-            pipeline_state.embedded_chunk_ids.extend(handler_result["embedded_chunk_ids"])
+            pipeline_state.embedded_chunk_ids = list(handler_result["embedded_chunk_ids"])
         
         if "failed_chunk_ids" in handler_result:
-            pipeline_state.failed_chunk_ids.extend(handler_result["failed_chunk_ids"])
-            result["failed_chunk_ids"].extend(handler_result["failed_chunk_ids"])
+            pipeline_state.failed_chunk_ids = list(handler_result["failed_chunk_ids"])
+            result["failed_chunk_ids"] = list(handler_result["failed_chunk_ids"])
         
         if "chunk_count" in handler_result:
             result["chunk_count"] = handler_result["chunk_count"]

@@ -249,7 +249,7 @@ async def test_sandbox_executor_sets_project_id_env(mock_run):
 
 
 @pytest.mark.anyio
-@patch("app.core.qdrant.qdrant_manager")
+@patch("app.sdk.low_level.retrieval.qdrant_manager")
 @patch("app.rag.embeddings.manager.EmbeddingManager")
 @patch("app.sdk.low_level.retrieval.os.environ")
 async def test_sdk_retrieve_filters_by_project_id(mock_environ, mock_emb_manager, mock_qdrant):
@@ -266,7 +266,12 @@ async def test_sdk_retrieve_filters_by_project_id(mock_environ, mock_emb_manager
     mock_qdrant.search_vectors.return_value = []
     
     # Exec
-    await retrieve(query="test query")
+    with patch("app.sdk.low_level.retrieval.SessionLocal") as session_factory:
+        with patch("app.sdk.low_level.retrieval.UnitOfWork") as uow_factory:
+            session = MagicMock()
+            session_factory.return_value = session
+            uow_factory.return_value.__enter__.return_value.documents.get_multi.return_value = []
+            await retrieve(query="test query")
     
     # Assert Qdrant search_vectors was called with project filter
     mock_qdrant.search_vectors.assert_called_once()

@@ -14,11 +14,6 @@ for mod_name in [
     "qdrant_client.models",
     "qdrant_client.http.models",
     "pypdf",
-    "docling",
-    "docling.document_converter",
-    "docling.datamodel.base_models",
-    "docling.datamodel.pipeline_options",
-    "torch",
     "redis"
 ]:
     if mod_name not in sys.modules:

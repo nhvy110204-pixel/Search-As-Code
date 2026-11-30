@@ -1,12 +1,15 @@
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID
 
-from sqlalchemy import select, update, delete, func
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.document import DocumentChunk
+from app.models.document_chunk_link import DocumentChunkLink
 from app.schemas.dto.document_chunk import DocumentChunkCreate, DocumentChunkUpdate
+from app.schemas.dto.source import AssetType, SourceRefResponse
 
 from .base import BaseRepository
 
@@ -52,6 +55,91 @@ class DocumentChunkRepository(
 
         return self.db.execute(query).scalars().all()
 
+    def get_chunks_by_page(
+        self,
+        document_id: UUID,
+        *,
+        page_index: int | None = None,
+        page_number: int | None = None,
+    ) -> List[DocumentChunk]:
+        """Return chunks for one page, using zero-based ``page_index`` canonically."""
+        if page_index is None and page_number is None:
+            raise ValueError("Either page_index or page_number is required")
+        if page_index is not None and page_number is not None:
+            raise ValueError("Provide only one page locator")
+        if page_number is not None:
+            if page_number < 1:
+                raise ValueError("page_number must be at least 1")
+            page_index = page_number - 1
+        if page_index is None or page_index < 0:
+            raise ValueError("page_index must be non-negative")
+
+        query = (
+            self._get_query()
+            .where(
+                DocumentChunk.document_id == document_id,
+                DocumentChunk.page_index == page_index,
+            )
+            .order_by(DocumentChunk.chunk_index.asc())
+        )
+        return self.db.execute(query).scalars().all()
+
+    def get_visual_chunks(
+        self,
+        document_id: UUID,
+        asset_type: AssetType,
+    ) -> List[DocumentChunk]:
+        """Return visual/table chunks scoped to one document."""
+        query = (
+            self._get_query()
+            .where(
+                DocumentChunk.document_id == document_id,
+                DocumentChunk.asset_type == asset_type,
+            )
+            .order_by(DocumentChunk.chunk_index.asc())
+        )
+        return self.db.execute(query).scalars().all()
+
+    def get_chunks_for_citation(
+        self,
+        document_id: UUID,
+        *,
+        chunk_ids: Sequence[UUID] | None = None,
+        source_references: Sequence[SourceRefResponse] | None = None,
+    ) -> List[DocumentChunk]:
+        """Resolve citation references without crossing the document boundary."""
+        requested_ids = set(chunk_ids or ())
+        source_conditions: list[ColumnElement[bool]] = []
+        for reference in source_references or ():
+            if reference.document_id != document_id:
+                raise ValueError("Citation source reference belongs to another document")
+            if reference.chunk_id is not None:
+                requested_ids.add(reference.chunk_id)
+            else:
+                condition: list[ColumnElement[bool]] = [
+                    DocumentChunk.source_digest == reference.source_digest,
+                ]
+                if reference.page_index is not None:
+                    condition.append(DocumentChunk.page_index == reference.page_index)
+                source_conditions.append(and_(*condition))
+
+        if not requested_ids and not source_conditions:
+            return []
+
+        citation_conditions: list[ColumnElement[bool]] = []
+        if requested_ids:
+            citation_conditions.append(DocumentChunk.id.in_(requested_ids))
+        citation_conditions.extend(source_conditions)
+        query = (
+            self._get_query()
+            .where(
+                DocumentChunk.document_id == document_id,
+                or_(*citation_conditions),
+            )
+            .order_by(DocumentChunk.chunk_index.asc())
+        )
+        return self.db.execute(query).scalars().all()
+
     def get_chunk_count_by_document(
         self,
         document_id: UUID,
@@ -91,6 +179,39 @@ class DocumentChunkRepository(
 
         self.db.flush()
 
+        return result.rowcount or 0
+
+    def get_unlinked_chunks_by_document_except(
+        self,
+        document_id: UUID,
+        keep_chunk_ids: Sequence[UUID],
+    ) -> List[DocumentChunk]:
+        query = (
+            select(DocumentChunk)
+            .outerjoin(
+                DocumentChunkLink,
+                and_(
+                    DocumentChunkLink.chunk_id == DocumentChunk.id,
+                    DocumentChunkLink.is_deleted.is_(False),
+                ),
+            )
+            .where(
+                DocumentChunk.document_id == document_id,
+                DocumentChunk.is_deleted.is_(False),
+                DocumentChunkLink.id.is_(None),
+            )
+        )
+        if keep_chunk_ids:
+            query = query.where(DocumentChunk.id.not_in(keep_chunk_ids))
+        return list(self.db.execute(query).scalars().all())
+
+    def delete_by_ids(self, chunk_ids: Sequence[UUID]) -> int:
+        if not chunk_ids:
+            return 0
+        result = self.db.execute(
+            delete(DocumentChunk).where(DocumentChunk.id.in_(chunk_ids))
+        )
+        self.db.flush()
         return result.rowcount or 0
 
     def list_document_chunks(
@@ -151,7 +272,7 @@ class DocumentChunkRepository(
         ]
         
         results = []
-        chunk_hashes = {chunk["chunk_hash"] for chunk in chunks}
+        chunk_hashes = list(dict.fromkeys(chunk["chunk_hash"] for chunk in chunks))
         
         stmt = insert(DocumentChunk).values(sanitized_chunks)
         stmt = stmt.on_conflict_do_nothing(index_elements=["chunk_hash"])
@@ -163,9 +284,25 @@ class DocumentChunkRepository(
             if chunk:
                 original_chunk = next((c for c in chunks if c["chunk_hash"] == chunk_hash), None)
                 if original_chunk and str(chunk.document_id) == str(original_chunk.get("document_id")):
+                    for field in (
+                        "chunk_index",
+                        "token_count",
+                        "page_number",
+                        "page_index",
+                        "crop",
+                        "asset_type",
+                        "image_refs",
+                        "source_digest",
+                        "parser_signature",
+                        "source_schema_version",
+                        "meta_data",
+                    ):
+                        if field in original_chunk:
+                            setattr(chunk, field, original_chunk[field])
                     results.append((chunk, True))
                 else:
                     results.append((chunk, False))
+        self.db.flush()
         
         return results
 

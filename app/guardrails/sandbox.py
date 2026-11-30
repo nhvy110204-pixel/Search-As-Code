@@ -272,7 +272,7 @@ class SandboxExecutor:
             # Write to temp file (Windows requires delete=False during write because subprocess needs to open it)
             fd, script_path = tempfile.mkstemp(suffix='.py', text=True)
             try:
-                with os.fdopen(fd, 'w') as f:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     f.write(wrapped_code)
 
                 import sys

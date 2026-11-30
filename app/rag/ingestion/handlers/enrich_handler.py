@@ -26,7 +26,20 @@ async def enrich_handler(
         return {}
     
     title = document.file_name
-    summary = pipeline_state.global_summary or "No summary available"
+    summary_metadata = pipeline_state.summary_metadata or {}
+    parser_metadata = (document.processing_metadata or {}).get("parser", {})
+    current_source_digest = (
+        parser_metadata.get("source_hash")
+        if isinstance(parser_metadata, dict)
+        else None
+    )
+    summary = (
+        pipeline_state.global_summary
+        if summary_metadata.get("status") == "generated"
+        and summary_metadata.get("source_digest")
+        and summary_metadata.get("source_digest") == current_source_digest
+        else None
+    )
     
     enriched_count = 0
     for chunk_id_str in new_chunk_ids:
@@ -37,7 +50,11 @@ async def enrich_handler(
             logger.warning(f"Chunk {chunk_id} not found for enrichment")
             continue
         
-        enriched_content = f"# Document: {title}\n\n## Summary\n{summary}\n\n## Content\n{chunk.content}"
+        enriched_content = (
+            f"# Document: {title}\n\n## Summary\n{summary}\n\n## Content\n{chunk.content}"
+            if summary
+            else chunk.content
+        )
         
         uow.document_chunks.update_enriched_content(chunk_id, enriched_content)
         enriched_count += 1

@@ -17,7 +17,7 @@ def service_boundary(operation_name: str):
                     return result
                 except Exception as e:
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
-                    raise RuntimeError(f"Service error during {operation_name}: {str(e)}")
+                    raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
             return async_wrapper
         else:
             @functools.wraps(func)
@@ -29,6 +29,6 @@ def service_boundary(operation_name: str):
                     return result
                 except Exception as e:
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
-                    raise RuntimeError(f"Service error during {operation_name}: {str(e)}")
+                    raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
             return sync_wrapper
     return decorator

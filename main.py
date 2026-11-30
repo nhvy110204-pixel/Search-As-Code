@@ -1,5 +1,6 @@
 import logging
 import time
+import asyncio
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +11,7 @@ from app.api.routes import routers
 from app.config.settings import settings
 from app.observability.metrics import init_metrics
 from app.observability.tracing import init_tracing
+from app.services.rag.reranker import warmup_reranker
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,16 @@ async def _init_tracing_on_startup():
         init_tracing()
     except Exception:
         logger.exception("Failed to initialize tracing; continuing without tracing")
+
+
+@app.on_event("startup")
+async def _warmup_reranker_on_startup():
+    if not settings.RERANKER_PRELOAD:
+        return
+    try:
+        await asyncio.to_thread(warmup_reranker)
+    except Exception:
+        logger.exception("Failed to preload reranker; continuing with fallback mode")
 
 
 # --- CORS Configurations ---

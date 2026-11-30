@@ -38,6 +38,42 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 10  
 
 
+def _qdrant_payload(
+    document_id: UUID,
+    project_id: UUID,
+    chunk_id: UUID,
+    chunk_index: int,
+    content: str,
+    embedding_fingerprint: str,
+    chunk: Any,
+) -> dict[str, Any]:
+    chunk_metadata = getattr(chunk, "meta_data", None)
+    locator_status = (
+        chunk_metadata.get("page_locator_status")
+        if isinstance(chunk_metadata, dict)
+        else None
+    )
+    if locator_status not in {"located", "unlocated"}:
+        locator_status = "located" if chunk.page_index is not None else "unlocated"
+    return {
+        "document_id": str(document_id),
+        "project_id": str(project_id),
+        "chunk_id": str(chunk_id),
+        "chunk_index": chunk_index,
+        "content": content,
+        "page_index": chunk.page_index,
+        "page_number": chunk.page_number,
+        "page_locator_status": locator_status,
+        "crop": chunk.crop,
+        "asset_type": chunk.asset_type,
+        "image_refs": list(chunk.image_refs or []),
+        "source_digest": chunk.source_digest,
+        "parser_signature": chunk.parser_signature,
+        "source_schema_version": chunk.source_schema_version,
+        "embedding_fingerprint": embedding_fingerprint,
+    }
+
+
 @retry_with_backoff(max_retries=3, base_delay=1.0, timeout_seconds=20.0)
 async def _embed_batch_with_retry(embedding_service: EmbeddingService, texts: List[str]) -> List[List[float]]:
     return await embedding_service.embed_texts_async(texts)
@@ -49,7 +85,12 @@ async def _embed_single_with_retry(embedding_service: EmbeddingService, text: st
 
 
 @retry_with_backoff(max_retries=3, base_delay=0.5, timeout_seconds=15.0)
-def _upsert_qdrant_with_retry(collection_name: str, embedding_id: UUID, vector: List[float], payload: dict):
+async def _upsert_qdrant_with_retry(
+    collection_name: str,
+    embedding_id: UUID,
+    vector: List[float],
+    payload: dict,
+) -> None:
     qdrant_manager.upsert_vector(
         collection_name=collection_name,
         embedding_id=embedding_id,
@@ -103,7 +144,7 @@ async def embed_handler(
                 uow.document_chunks.update_embed_status(chunk_id, "failed")
                 continue
             
-            content = chunk.enriched_content if chunk.enriched_content else chunk.content
+            content = chunk.content
             
             if not content:
                 logger.warning(f"Chunk {chunk_id} has no content")
@@ -134,29 +175,31 @@ async def embed_handler(
                 chunk_id_str = item["chunk_id_str"]
                 
                 try:
-                    embedding_id = uuid4()
+                    chunk = batch_chunk_id_map[chunk_id_str]
+                    embedding_id = chunk.embedding_id or uuid4()
                     
                     # 4-tier Embedding Fingerprint: tracks model versioning and vector deterministic cache
                     hasher = blake3.blake3()
                     hasher.update(f"{chunk_id}:{settings.EMBEDDING_MODEL_NAME}:{DEFAULT_EMBEDDING_VERSION}".encode('utf-8'))
                     embedding_fingerprint = hasher.hexdigest()
                     
-                    _upsert_qdrant_with_retry(
+                    await _upsert_qdrant_with_retry(
                         collection_name=settings.QDRANT_COLLECTION_CHUNKS,
                         embedding_id=embedding_id,
                         vector=vector,
-                        payload={
-                            "document_id": str(document_id),
-                            "chunk_index": item["chunk_index"],
-                            "content": item["content"],
-                            "project_id": str(project_id),
-                            "embedding_fingerprint": embedding_fingerprint,
-                        },
+                        payload=_qdrant_payload(
+                            document_id,
+                            project_id,
+                            chunk_id,
+                            item["chunk_index"],
+                            item["content"],
+                            embedding_fingerprint,
+                            chunk,
+                        ),
                     )
                     
                     track_qdrant_upsert("success")
                     
-                    chunk = batch_chunk_id_map[chunk_id_str]
                     chunk.embedding_id = embedding_id
                     uow.document_chunks.update_embed_status(chunk_id, "done")
                     embedded_chunk_ids.append(chunk_id_str)
@@ -185,27 +228,29 @@ async def embed_handler(
                     cost = get_embedding_cost(tokens, settings.EMBEDDING_MODEL_NAME)
                     track_cost("embedding", cost)
                     
-                    embedding_id = uuid4()
+                    chunk = batch_chunk_id_map[chunk_id_str]
+                    embedding_id = chunk.embedding_id or uuid4()
                     hasher = blake3.blake3()
                     hasher.update(f"{chunk_id}:{settings.EMBEDDING_MODEL_NAME}:{DEFAULT_EMBEDDING_VERSION}".encode('utf-8'))
                     embedding_fingerprint = hasher.hexdigest()
 
-                    _upsert_qdrant_with_retry(
+                    await _upsert_qdrant_with_retry(
                         collection_name=settings.QDRANT_COLLECTION_CHUNKS,
                         embedding_id=embedding_id,
                         vector=vector,
-                        payload={
-                            "document_id": str(document_id),
-                            "chunk_index": item["chunk_index"],
-                            "content": item["content"],
-                            "project_id": str(project_id),
-                            "embedding_fingerprint": embedding_fingerprint,
-                        },
+                        payload=_qdrant_payload(
+                            document_id,
+                            project_id,
+                            chunk_id,
+                            item["chunk_index"],
+                            item["content"],
+                            embedding_fingerprint,
+                            chunk,
+                        ),
                     )
                     
                     track_qdrant_upsert("success")
                     
-                    chunk = batch_chunk_id_map[chunk_id_str]
                     chunk.embedding_id = embedding_id
                     uow.document_chunks.update_embed_status(chunk_id, "done")
                     embedded_chunk_ids.append(chunk_id_str)

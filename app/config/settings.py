@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     CELERY_BROKER_URL: str = "amqp://guest:guest@localhost:5672//"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/0"
     CELERY_INGESTION_QUEUE: str = "ingestion"
+    CELERY_TASK_ALWAYS_EAGER: bool = False
+    CELERY_TASK_EAGER_PROPAGATES: bool = True
 
     # Redis configuration
     REDIS_HOST: str = "localhost"
@@ -83,12 +85,21 @@ class Settings(BaseSettings):
 
     # Pipeline configuration
     CLEANUP_PIPELINE_STATE_ON_COMPLETION: bool = False  # Keep for debugging by default
+    PARSE_CACHE_ROOT: str = str(BASE_DIR / "storage" / "parse_cache")
 
     # Embedding provider configuration
     EMBEDDING_PROVIDER: str = "openai"
     EMBEDDING_MODEL_NAME: str = "text-embedding-3-small"
     EMBEDDING_DIMENSION: int = 1536
     OPENAI_API_KEY: Optional[str] = None
+
+    # Cross-encoder reranker
+    RERANKER_MODEL_NAME: Optional[str] = None
+    RERANKER_CACHE_DIR: str = str(BASE_DIR / "storage" / "huggingface")
+    RERANKER_PRELOAD: bool = False
+    RERANKER_MAX_CANDIDATES: int = 50
+    RERANKER_BATCH_SIZE: int = 16
+    RERANKER_CACHE_SIZE: int = 2
 
     # Chat streaming
     CHAT_MODEL_NAME: str = "gpt-4o-mini"
@@ -128,6 +139,12 @@ class Settings(BaseSettings):
     LITELLM_PROXY_URL: Optional[str] = None
     LITELLM_PROXY_KEY: Optional[str] = None
     ENCRYPTION_KEY: Optional[str] = None
+
+    # Optional cross-encoder reranking
+    RERANKER_MODEL_NAME: Optional[str] = None
+    RERANKER_MAX_CANDIDATES: int = 50
+    RERANKER_BATCH_SIZE: int = 16
+    RERANKER_CACHE_SIZE: int = 2
 
     @property
     def DATABASE_URL(self) -> str:

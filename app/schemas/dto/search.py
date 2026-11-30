@@ -1,5 +1,8 @@
 from typing import List, Optional, Dict, Any
+from uuid import UUID
 from pydantic import BaseModel, Field
+
+from app.schemas.dto.source import SourceRefResponse
 
 
 class SearchPayloadFilters(BaseModel):
@@ -31,6 +34,18 @@ class ChunkResultDTO(BaseModel):
     embedding_model: Optional[str] = None
     embedding_dimensions: Optional[int] = None
     index: Optional[int] = 0
+    document_id: Optional[UUID] = None
+    chunk_id: Optional[UUID] = None
+    source_digest: Optional[str] = None
+    page_index: Optional[int] = Field(default=None, ge=0)
+    page_number: Optional[int] = Field(default=None, ge=1)
+    crop: Optional[tuple[float, float, float, float]] = None
+    asset_type: str = "text"
+    image_refs: List[str] = Field(default_factory=list)
+    retrieval_score: Optional[float] = None
+    rerank_score: Optional[float] = None
+    citation_id: Optional[str] = None
+    source_ref: Optional[SourceRefResponse] = None
 
 
 class FacetBucketDTO(BaseModel):

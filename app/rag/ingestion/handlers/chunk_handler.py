@@ -1,6 +1,7 @@
 import uuid
 from uuid import UUID
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Sequence
+import math
 import re
 try:
     import blake3
@@ -26,6 +27,180 @@ from app.observability.metrics import track_step_duration
 from app.rag.embeddings.providers.async_openai_provider import AsyncOpenAIEmbeddingProvider
 
 logger = logging.getLogger(__name__)
+
+def _block_text(block: Dict[str, Any]) -> str:
+    values: list[str] = []
+    for key in ("text", "content", "table_body", "image_caption", "table_caption"):
+        value = block.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+        elif isinstance(value, list):
+            values.extend(str(item).strip() for item in value if str(item).strip())
+    return "\n".join(values)
+
+
+def _block_asset_type(block: Dict[str, Any]) -> str:
+    block_type = str(block.get("asset_type") or block.get("type") or "").lower()
+    if "table" in block_type:
+        return "table"
+    if block_type in {"image", "picture", "figure", "diagram", "diagram_image"}:
+        return "diagram_image"
+    return "text"
+
+
+def _normalized_crop(block: Dict[str, Any]) -> list[float] | None:
+    value = block.get("crop") or block.get("bounding_box")
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        coordinates = [float(item) for item in value]
+    except (TypeError, ValueError):
+        return None
+    x0, y0, x1, y1 = coordinates
+    if (
+        any(not math.isfinite(item) for item in coordinates)
+        or not (0 <= x0 < x1 <= 1)
+        or not (0 <= y0 < y1 <= 1)
+    ):
+        return None
+    return coordinates
+
+
+def _image_refs(block: Dict[str, Any]) -> list[str]:
+    values = block.get("image_refs") or block.get("image_ref") or block.get("asset_id")
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        return []
+    return [
+        value for value in values
+        if isinstance(value, str) and value and not value.startswith(("/", "\\"))
+        and ".." not in value.split("/")
+        and ".." not in value.split("\\")
+    ]
+
+
+def _page_metadata(
+    content: str,
+    blocks: Sequence[Dict[str, Any]],
+    parser_metadata: Dict[str, Any],
+    page_index: int | None = None,
+) -> Dict[str, Any]:
+    normalized_content = " ".join(re.findall(r"\w+", content.casefold()))
+    matched_blocks: list[Dict[str, Any]] = []
+    for block in blocks:
+        block_page = block.get("page_index", block.get("page_idx"))
+        if page_index is not None and block_page != page_index:
+            continue
+        block_text = _block_text(block)
+        normalized_block = " ".join(re.findall(r"\w+", block_text.casefold()))
+        if not normalized_block or not normalized_content:
+            continue
+        if normalized_block in normalized_content or normalized_content in normalized_block:
+            matched_blocks.append(block)
+    if page_index is not None and type(page_index) is int and page_index >= 0:
+        page_indexes = {page_index}
+    else:
+        exact_block_pages = set()
+        for block in blocks:
+            normalized_block = " ".join(
+                re.findall(r"\w+", _block_text(block).casefold())
+            )
+            block_page = block.get("page_index", block.get("page_idx"))
+            if (
+                normalized_block
+                and normalized_block == normalized_content
+                and type(block_page) is int
+                and block_page >= 0
+            ):
+                exact_block_pages.add(block_page)
+        page_indexes = {
+            next(iter(exact_block_pages))
+        } if len(exact_block_pages) == 1 else set()
+    metadata: Dict[str, Any] = {
+        "page_locator_status": "located" if len(page_indexes) == 1 else "unlocated",
+        "source_digest": parser_metadata.get("source_hash"),
+        "parser_signature": parser_metadata.get("parser_signature"),
+        "source_schema_version": parser_metadata.get("source_schema_version", 1),
+    }
+    if len(page_indexes) == 1:
+        page_index = next(iter(page_indexes))
+        metadata["page_index"] = page_index
+        metadata["page_number"] = page_index + 1
+
+    asset_types = {_block_asset_type(block) for block in matched_blocks}
+    if "table" in asset_types:
+        metadata["asset_type"] = "table"
+    elif "diagram_image" in asset_types:
+        metadata["asset_type"] = "diagram_image"
+    elif len(asset_types) == 1:
+        metadata["asset_type"] = next(iter(asset_types))
+    else:
+        metadata["asset_type"] = "text"
+
+    crop_blocks = matched_blocks
+    if "table" in asset_types:
+        crop_blocks = [
+            block for block in matched_blocks
+            if _block_asset_type(block) == "table"
+        ]
+    elif "diagram_image" in asset_types:
+        crop_blocks = [
+            block for block in matched_blocks
+            if _block_asset_type(block) == "diagram_image"
+        ]
+    crops = [_normalized_crop(block) for block in crop_blocks]
+    valid_crops = [crop for crop in crops if crop is not None]
+    if len(valid_crops) == 1:
+        metadata["crop"] = valid_crops[0]
+
+    refs = []
+    for block in matched_blocks:
+        refs.extend(_image_refs(block))
+    metadata["image_refs"] = list(dict.fromkeys(refs))
+    return metadata
+
+
+def _validated_page_texts(
+    raw_pages: Any,
+    markdown: str,
+) -> list[dict[str, Any]] | None:
+    if not isinstance(raw_pages, list) or not raw_pages:
+        return None
+
+    pages: list[dict[str, Any]] = []
+    for expected_index, page in enumerate(raw_pages):
+        if (
+            not isinstance(page, dict)
+            or type(page.get("page_index")) is not int
+            or page["page_index"] != expected_index
+        ):
+            return None
+
+        page_text = page.get("text")
+        start = page.get("start")
+        end = page.get("end")
+        if type(start) is int or type(end) is int:
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or start < 0
+                or end < start
+                or end > len(markdown)
+            ):
+                return None
+            ranged_text = markdown[start:end]
+            if isinstance(page_text, str) and page_text != ranged_text:
+                return None
+            page_text = ranged_text
+        elif not isinstance(page_text, str):
+            return None
+
+        pages.append({"page_index": expected_index, "text": page_text})
+
+    if "\n\n".join(page["text"] for page in pages) != markdown:
+        return None
+    return pages
 
 
 class SemanticChunker:
@@ -63,6 +238,21 @@ class SemanticChunker:
         chunks = self._apply_size_constraints(chunks)
         
         return chunks
+
+    async def chunk_pages(
+        self, pages: Sequence[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        page_chunks: List[Dict[str, Any]] = []
+        for page in pages:
+            page_index = page.get("page_index")
+            page_text = page.get("text")
+            if type(page_index) is not int or page_index < 0:
+                continue
+            if not isinstance(page_text, str) or not page_text.strip():
+                continue
+            for chunk in await self.chunk(page_text):
+                page_chunks.append({**chunk, "page_index": page_index})
+        return page_chunks
     
     def _split_into_sentences(self, text: str) -> List[str]:
 
@@ -166,24 +356,16 @@ class SemanticChunker:
     def _apply_size_constraints(self, chunks: List[Dict[str, str]]) -> List[Dict[str, str]]:
         if not chunks:
             return []
-        
-        valid_chunks = []
-        for chunk in chunks:
-            if len(chunk["content"]) >= self.min_chunk_size:
-                valid_chunks.append(chunk)
-        
-        if not valid_chunks and chunks:
+
+        if len(chunks) <= 1:
             return chunks
         
-        if len(valid_chunks) <= 1:
-            return valid_chunks
-        
         overlapped = []
-        for i, chunk in enumerate(valid_chunks):
+        for i, chunk in enumerate(chunks):
             content = chunk["content"]
             
             if i > 0 and self.chunk_overlap > 0: 
-                prev_content = valid_chunks[i - 1]["content"]
+                prev_content = chunks[i - 1]["content"]
                 words = prev_content.split()
                 overlap_words = words[-self.chunk_overlap:] if len(words) > self.chunk_overlap else words
                 overlap_text = " ".join(overlap_words)
@@ -221,7 +403,27 @@ async def chunk_handler(
         batch_size=100
     )
     
-    raw_chunks = await chunker.chunk(document.markdown_content)
+    parser_metadata = document.processing_metadata.get("parser", {})
+    if not isinstance(parser_metadata, dict):
+        parser_metadata = {}
+    else:
+        parser_metadata = dict(parser_metadata)
+    if not parser_metadata.get("source_digest") and document.blake3_hash:
+        parser_metadata["source_digest"] = document.blake3_hash
+    raw_blocks = pipeline_state.parse.metadata.get("blocks", [])
+    page_blocks = [
+        block for block in raw_blocks
+        if isinstance(block, dict)
+    ] if isinstance(raw_blocks, list) else []
+    pages = _validated_page_texts(
+        pipeline_state.parse.metadata.get("pages"),
+        document.markdown_content,
+    )
+    page_aware = pages is not None
+    if page_aware and any(page["text"].strip() for page in pages):
+        raw_chunks = await chunker.chunk_pages(pages)
+    else:
+        raw_chunks = await chunker.chunk(document.markdown_content)
     
     if not raw_chunks:
         logger.warning(f"No chunks generated for document {document_id}")
@@ -229,26 +431,33 @@ async def chunk_handler(
     
     chunk_data_list = []
     chunk_hashes = []
+    pages_by_chunk_hash: dict[str, set[int | None]] = {}
+    for raw_chunk in raw_chunks:
+        content = raw_chunk["content"]
+        hasher = blake3.blake3()
+        hasher.update(content.encode("utf-8"))
+        raw_page_index = raw_chunk.get("page_index")
+        page_index = raw_page_index if type(raw_page_index) is int else None
+        pages_by_chunk_hash.setdefault(hasher.hexdigest(), set()).add(page_index)
     
-    current_page_number: Optional[int] = 1
-
     for idx, raw_chunk in enumerate(raw_chunks):
         content = raw_chunk["content"]
-
-        # Extract or track page number if present in tag or header
-        page_num_match = re.search(r'<!--\s*page:\s*(\d+)(?:-\d+)?\s*-->|##\s*Trang\s*(\d+)|##\s*Page\s*(\d+)', content, re.IGNORECASE)
-        if page_num_match:
-            for g in page_num_match.groups():
-                if g:
-                    try:
-                        current_page_number = int(g)
-                        break
-                    except ValueError:
-                        pass
+        raw_page_index = raw_chunk.get("page_index") if page_aware else None
+        page_metadata = _page_metadata(
+            content,
+            page_blocks,
+            parser_metadata,
+            page_index=raw_page_index if type(raw_page_index) is int else None,
+        )
 
         hasher = blake3.blake3()
         hasher.update(content.encode('utf-8'))
         chunk_hash = hasher.hexdigest()
+        if len(pages_by_chunk_hash[chunk_hash]) > 1:
+            page_metadata["page_locator_status"] = "unlocated"
+            page_metadata.pop("page_index", None)
+            page_metadata.pop("page_number", None)
+            page_metadata.pop("crop", None)
         
         # 4-tier Chunk Fingerprint: guarantees deterministic uniqueness per document slot
         fingerprint_hasher = blake3.blake3()
@@ -266,12 +475,19 @@ async def chunk_handler(
             "chunk_hash": chunk_hash,
             "embedding_id": str(embedding_id),
             "token_count": token_count,
-            "page_number": current_page_number,
+            "page_index": page_metadata.get("page_index"),
+            "page_number": page_metadata.get("page_number"),
+            "crop": page_metadata.get("crop"),
+            "asset_type": page_metadata["asset_type"],
+            "image_refs": page_metadata["image_refs"],
+            "source_digest": page_metadata.get("source_digest"),
+            "parser_signature": page_metadata.get("parser_signature"),
+            "source_schema_version": page_metadata["source_schema_version"],
             "embed_status": "pending",
             "chunk_source": "auto",
             "meta_data": {
                 "chunk_fingerprint": chunk_fingerprint,
-                "page_number": current_page_number,
+                **page_metadata,
             },
         }
         

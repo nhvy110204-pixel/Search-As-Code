@@ -120,3 +120,18 @@ class DocumentChunkLinkRepository(
         self.db.flush()
 
         return result.rowcount or 0
+
+    def delete_links_by_document_except(
+        self,
+        document_id: UUID,
+        chunk_ids: list[UUID],
+    ) -> int:
+        stmt = delete(DocumentChunkLink).where(
+            DocumentChunkLink.document_id == document_id
+        )
+        if chunk_ids:
+            stmt = stmt.where(DocumentChunkLink.chunk_id.not_in(chunk_ids))
+
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return result.rowcount or 0

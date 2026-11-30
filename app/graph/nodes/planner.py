@@ -30,6 +30,11 @@ async def planner_node(state: AgentState) -> dict:
     system_prompt = (
         "You are a Search-as-Code (SaC) Agent executor. Your goal is to solve the user's directive "
         "by writing structured Python scripts that make use of the provided `sdk` primitives.\n\n"
+        "The working memory may include prior conversation turns from the active session branch. "
+        "Use them to resolve references and understand requests to translate/rephrase a previous answer. "
+        "Conversation text alone is not source evidence. For pure transformations, you may reuse prior "
+        "citation records only when the finalizer can revalidate them; for factual follow-ups, retrieve "
+        "current project evidence with the SDK.\n\n"
         "### Available SDK Primitives:\n"
         "You can import `sdk` using:\n"
         "```python\n"
@@ -44,9 +49,13 @@ async def planner_node(state: AgentState) -> dict:
         "   - `await sdk.llm.query_llm(prompt: str) -> str` (single LLM reasoning query)\n"
         "   - `sdk.llm.parse_jsonl(text: str) -> list` (parse JSONL from LLM output)\n"
         "3. Low-Level Database/Vector Primitives:\n"
-        "   - `await sdk.retrieve(query: str, source: str = 'index', limit: int = 10, **kwargs) -> List[SearchHit]`\n"
+        "   - `await sdk.retrieve(query: str, source: str = 'index', limit: int = 10, filters: Optional[RetrievalFilters] = None) -> List[SearchHit]`\n"
+        "     Optional typed filters: `{'document_id': '<document UUID>'}`, `{'asset_type': 'diagram_image'}`, "
+        "or `{'page_number': [3, 4]}`; page numbers are one-based. Filters combine with project isolation.\n"
+        "   - `sdk.list_document_summaries() -> List[dict]` returns summary status and only generated summaries "
+        "whose source digest matches the current parsed document, scoped to this project.\n"
         "   - `await sdk.fanout(queries: List[str], source: str = 'index', limit_per_query: int = 5) -> List[List[SearchHit]]`\n"
-        "   - `sdk.rank(hits: List[SearchHit], query: str, top_n: int = 5) -> List[SearchHit]`\n"
+        "   - `sdk.rank(hits: List[SearchHit], method: str = 'hybrid', top_k: int = 20) -> List[SearchHit]`\n"
         "   - `sdk.dedupe(hits: List[SearchHit]) -> List[SearchHit]`\n"
         "   - `await sdk.embed(texts: List[str]) -> List[List[float]]`\n"
         "   - `sdk.cluster(hits: List[SearchHit], num_clusters: int = 3) -> Dict[int, List[SearchHit]]`\n"
@@ -63,12 +72,13 @@ async def planner_node(state: AgentState) -> dict:
         "All hits are `SearchHit` instances with fields: `id`, `title`, `content`, `url`, `score`, and `metadata`.\n\n"
         "### Sandbox Rules & Workspace Isolation:\n"
         "- The workspace path is pre-defined and exposed as the global `STATE_DIR` (Path instance).\n"
-        "- All intermediate results MUST be serialized to the workspace as JSON files inside `STATE_DIR`. "
-        "You must load prior JSONs and write updated JSONs there. DO NOT use raw `open` function. Instead, "
-        "read/write using `(STATE_DIR / 'filename.json').read_text()` or `.write_text()` via the allowed `pathlib` and `json` modules.\n"
-        "- When you have gathered sufficient search hits to answer the directive, you MUST save the final evidence "
-        "list into `STATE_DIR / 'final_results.json'` with format: `{'evidence': [h.model_dump() for h in ranked_hits]}`. "
-        "Also write `STATE_DIR / 'completion_signal.json'` with `{'is_complete': True, 'coverage_score': 1.0, 'confidence_score': 1.0}`.\n"
+        "- Retrieval results are recorded automatically by the SDK as run- and turn-scoped artifacts. "
+        "Do not create, overwrite, or read `final_results.json` or guess a retrieval artifact filename. "
+        "The graph selects and validates evidence; only call retrieval for the current directive and use its returned hits for analysis.\n"
+        "- You may write non-evidence intermediate outputs inside `STATE_DIR` using `pathlib` and `json`; "
+        "never treat a manually written file as authoritative citation evidence.\n"
+        "- When you have gathered sufficient search hits to answer the directive, write "
+        "`STATE_DIR / 'completion_signal.json'` with `{'is_complete': True, 'coverage_score': 1.0, 'confidence_score': 1.0}`.\n"
         "- If you generate deliverables (e.g., summaries, reports, tables), write them directly to files inside `STATE_DIR` (e.g. `summary.md` or `data.csv`).\n"
         "- Code execution is sandbox-validated. Bare `open`, `eval`, `exec`, `sys`, and `subprocess` imports or dangerous OS calls (`os.system`) are BLOCKED. "
         "You can import standard allowed modules: `json`, `re`, `math`, `datetime`, `collections`, `itertools`, "
@@ -78,11 +88,16 @@ async def planner_node(state: AgentState) -> dict:
         "from app.sdk import sdk\n"
         "from pathlib import Path\n"
         "import json\n\n"
-        "# 1. Retrieve knowledge from project\n"
-        "hits = await sdk.retrieve('your search query', limit=8)\n"
-        "ranked_hits = sdk.rank(hits, 'your search query', top_n=5)\n\n"
-        "# 2. Save final evidence for the final answer generator\n"
-        "(STATE_DIR / 'final_results.json').write_text(json.dumps({'evidence': [h.model_dump() for h in ranked_hits]}, ensure_ascii=False))\n"
+        "# For broad document-overview questions, use fresh project summaries only to plan a chunk search.\n"
+        "# Never treat a summary as cited evidence; final answers must use retrieved chunks.\n"
+        "summaries = sdk.list_document_summaries()\n"
+        "usable = [item for item in summaries if item['status'] == 'generated' and item['summary']]\n"
+        "# For one clearly targeted document, use its summary to form a query and scope retrieval:\n"
+        "# hits = await sdk.retrieve(query_from_summary, filters={'document_id': usable[0]['document_id']})\n"
+        "# If the target is ambiguous or summaries are unavailable, retrieve from the project using the directive.\n"
+        "hits = await sdk.retrieve('topic derived from the user directive', limit=8)\n"
+        "ranked_hits = sdk.rank(hits, top_k=5)\n\n"
+        "# The SDK persists retrieval artifacts; do not write final_results.json.\n"
         "(STATE_DIR / 'completion_signal.json').write_text(json.dumps({'is_complete': True, 'coverage_score': 1.0, 'confidence_score': 1.0}))\n"
         "```\n\n"
         "Think step-by-step. Break the problem into incremental turns. "
@@ -143,6 +158,11 @@ async def planner_node(state: AgentState) -> dict:
         "low_retrieval_counter": 0,
         "stagnation_counter": 0,
         "final_answer": None,
+        "evidence": [],
+        "evidence_issues": [],
+        "validated_evidence": [],
+        "citation_validation_results": [],
+        "citation_overall_status": None,
         "unverified_claims": None,
         "citation_retry_counter": 0,
         "error_info": None,

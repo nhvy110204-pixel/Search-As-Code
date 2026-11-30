@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from app.api.dependencies.auth import get_current_user
 from app.core.database import get_db
@@ -7,6 +9,7 @@ from app.schemas.dto.search import SearchRequest, SearchResponse
 from app.services.search.search_service import SearchService
 
 router = APIRouter(prefix="/search", tags=["search"])
+logger = logging.getLogger(__name__)
 
 
 def get_search_service(db=Depends(get_db)):
@@ -27,8 +30,9 @@ def search_knowledge(
     """
     try:
         return service.search_knowledge(payload, current_user)
-    except Exception as e:
+    except RuntimeError as e:
+        logger.error("Search service failed", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Search failed: {str(e)}"
-        )
+            detail="Search failed",
+        ) from e

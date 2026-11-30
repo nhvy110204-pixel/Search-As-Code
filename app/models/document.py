@@ -82,7 +82,32 @@ class DocumentChunk(AIEntityMixin, Base):
     enriched_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="Nội dung sau khi enrich với title + global summary")
     chunk_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="Blake3 hash của chunk content cho dedup")
     token_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    # Legacy one-based page number. When page_index is known, page_number is
+    # expected to equal page_index + 1.
     page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    page_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    crop: Mapped[Optional[list[float]]] = mapped_column(JSONB, nullable=True)
+    asset_type: Mapped[str] = mapped_column(
+        String(30),
+        default="text",
+        server_default=text("'text'"),
+        nullable=False,
+        comment="text, table, or diagram_image",
+    )
+    image_refs: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+    source_digest: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    parser_signature: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    source_schema_version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default=text("1"),
+        nullable=False,
+    )
     embed_status: Mapped[str] = mapped_column(String(20), default="pending", server_default=text("'pending'"), nullable=False, comment="pending, done, failed")
     chunk_source: Mapped[str] = mapped_column(String(50), default="auto", server_default=text("'auto'"), nullable=False, comment="auto vs existing (cho chunk dedup)")
 
@@ -95,5 +120,7 @@ class DocumentChunk(AIEntityMixin, Base):
 
     __table_args__ = (
         Index("idx_chunks_document_id", "document_id"),
+        Index("idx_document_chunks_document_page_index", "document_id", "page_index"),
+        Index("idx_document_chunks_document_asset_type", "document_id", "asset_type"),
         Index("idx_chunks_hash_unique", "chunk_hash", unique=True),
     )

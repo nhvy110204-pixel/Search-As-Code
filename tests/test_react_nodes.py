@@ -7,8 +7,18 @@ from unittest.mock import AsyncMock, patch, MagicMock
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from app.graph.state.agent_state import AgentState, TurnSummary
 from app.graph.nodes.planner import planner_node
-from app.graph.nodes.reasoner import reasoner_node, build_working_memory, _extract_code_block
+from app.graph.nodes.executor import executor_node
+from app.graph.nodes.reasoner import (
+    reasoner_node,
+    build_working_memory,
+    _extract_code_block,
+    _same_script,
+)
 from app.graph.nodes.execution_validator import execution_validator_node
+from app.shared.retrieval_artifacts import (
+    begin_retrieval_artifact,
+    complete_retrieval_artifact,
+)
 
 def test_extract_code_block():
     # Test valid python block
@@ -29,6 +39,15 @@ print(math.sqrt(4))
 
     # Test no code block
     assert _extract_code_block("print('hello')") is None
+
+
+def test_recovery_script_comparison_ignores_formatting_only_changes():
+    first = "hits = await sdk.retrieve('query')\nprint(hits)"
+    reformatted = "hits=await sdk.retrieve('query')  # retry\nprint(hits)"
+    materially_different = "hits = await sdk.retrieve('different query')"
+
+    assert _same_script(first, reformatted)
+    assert not _same_script(first, materially_different)
 
 
 def test_build_working_memory():
@@ -56,6 +75,18 @@ def test_build_working_memory():
     assert "Action: sdk.retrieve()" in memory
     assert "step1_results.json" in memory
     assert "SyntaxError: invalid syntax" in memory
+
+
+def test_working_memory_explains_safe_file_io_after_open_rejection():
+    memory = build_working_memory(
+        {
+            "directive": "Summarize the document",
+            "current_turn": 1,
+            "last_error": "AST validation failed:\nBlocked call: open()",
+        }
+    )
+    assert "Path.read_text()" in memory
+    assert "Path.write_text()" in memory
 
 
 @pytest.mark.anyio
@@ -139,6 +170,96 @@ results = await sdk.retrieve("CVE-2023-38606")
 
 
 @pytest.mark.anyio
+@patch("app.graph.nodes.reasoner.get_llm_client")
+async def test_reasoner_receives_previous_answer_and_current_translation_request(
+    mock_get_llm_client,
+):
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(
+        return_value=MagicMock(
+            content="I will translate the previous answer without adding facts."
+        )
+    )
+    mock_get_llm_client.return_value = llm
+    state = {
+        "task_id": "history-rewrite",
+        "directive": "Trả lời lại bằng tiếng Việt",
+        "messages": [SystemMessage(content="Search-as-Code instructions")],
+        "conversation_history": [
+            {"role": "user", "content": "What is the main idea?"},
+            {
+                "role": "assistant",
+                "content": "The book explains three design principles [1].",
+                "citations": [{"evidence_index": 1}],
+            },
+        ],
+        "history_evidence": [{"id": "previous-cited-source"}],
+        "turns": [],
+        "current_turn": 0,
+        "max_turns": 10,
+        "state_dir": "/tmp/history-rewrite",
+        "state_files": [],
+        "turn_summaries": [],
+    }
+
+    result = await reasoner_node(state)
+    human_input = llm.ainvoke.await_args.args[0][1].content
+
+    assert "The book explains three design principles [1]." in human_input
+    assert "Original User Directive: Trả lời lại bằng tiếng Việt" in human_input
+    assert "translate, rephrase, or simplify" in human_input
+    assert result["_pending_code"] is None
+    assert result["history_reuse_approved"] is True
+
+
+@pytest.mark.anyio
+@patch("app.graph.nodes.reasoner.get_llm_client")
+async def test_factual_follow_up_with_history_still_requests_current_evidence(
+    mock_get_llm_client,
+):
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(
+        return_value=MagicMock(
+            content=(
+                "I will retrieve the evidence for that follow-up.\n"
+                "```python\n"
+                "from app.sdk import sdk\n"
+                "hits = await sdk.retrieve('explain the second principle', limit=5)\n"
+                "```"
+            )
+        )
+    )
+    mock_get_llm_client.return_value = llm
+    state = {
+        "task_id": "history-factual-follow-up",
+        "directive": "Giải thích ý thứ hai",
+        "messages": [SystemMessage(content="Search-as-Code instructions")],
+        "conversation_history": [
+            {"role": "user", "content": "What is the main idea?"},
+            {"role": "assistant", "content": "There are three principles [1]."},
+        ],
+        "history_evidence": [{"id": "previous-cited-source"}],
+        "turns": [],
+        "current_turn": 0,
+        "max_turns": 10,
+        "state_dir": "/tmp/history-factual-follow-up",
+        "state_files": [],
+        "turn_summaries": [],
+    }
+
+    result = await reasoner_node(state)
+    human_input = llm.ainvoke.await_args.args[0][1].content
+
+    assert "There are three principles [1]." in human_input
+    assert "For a factual follow-up, retrieve evidence" in human_input
+    assert result["_pending_code"] == (
+        "from app.sdk import sdk\n"
+        "hits = await sdk.retrieve('explain the second principle', limit=5)"
+    )
+    assert result["history_reuse_approved"] is False
+
+
+@pytest.mark.anyio
 async def test_execution_validator_node_pass_through_on_failed_execution():
     state = {
         "current_turn": 1,
@@ -155,17 +276,80 @@ async def test_execution_validator_node_pass_through_on_failed_execution():
         ]
     }
     res = await execution_validator_node(state)
-    assert res == {}  # Verify clean pass-through
+    assert res == {"evidence_reuse_approved": False}
+
+
+@pytest.mark.anyio
+async def test_blocked_open_finalizes_with_prior_same_run_evidence(
+    tmp_path, monkeypatch
+):
+    task_id = "same-run"
+    selected_evidence = [{"id": "selected-hit", "metadata": {"document_id": "doc"}}]
+    monkeypatch.setattr(
+        "app.graph.nodes.executor.validate_code",
+        lambda _code: ["Blocked call: open()"],
+    )
+    state = {
+        "task_id": task_id,
+        "state_dir": str(tmp_path),
+        "directive": "What is the document about?",
+        "current_turn": 1,
+        "turns": [],
+        "turn_summaries": [],
+        "state_files": [],
+        "selected_evidence": selected_evidence,
+        "selected_evidence_run_id": task_id,
+        "selected_evidence_turn": 1,
+        "evidence_reuse_approved": False,
+    }
+
+    executor_result = await executor_node(
+        {**state, "_pending_code": "open(STATE_DIR / 'ranked_hits.json', 'w')"}
+    )
+    validator_result = await execution_validator_node(
+        {**state, **executor_result}
+    )
+
+    assert executor_result["execution_status"] == "sandbox_validation_error"
+    assert executor_result["is_complete"] is True
+    assert executor_result["evidence_reuse_approved"] is True
+    assert validator_result["evidence_reuse_approved"] is True
+    assert validator_result["is_complete"] is True
+    assert executor_result["selected_evidence"] == selected_evidence
+
+
+@pytest.mark.anyio
+async def test_blocked_open_without_prior_evidence_does_not_claim_success(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.graph.nodes.executor.validate_code",
+        lambda _code: ["Blocked call: open()"],
+    )
+    state = {
+        "task_id": "same-run",
+        "state_dir": str(tmp_path),
+        "current_turn": 1,
+        "turns": [],
+        "turn_summaries": [],
+        "state_files": [],
+        "selected_evidence": [],
+    }
+
+    executor_result = await executor_node({**state, "_pending_code": "open('file')"})
+    assert executor_result["execution_status"] == "sandbox_validation_error"
+    assert executor_result["is_complete"] is False
+    assert executor_result["evidence_reuse_approved"] is False
 
 
 @pytest.mark.anyio
 async def test_execution_validator_node_calculates_scores():
     with tempfile.TemporaryDirectory() as tmp_dir:
         state_dir = Path(tmp_dir)
-        hits_file = state_dir / "retrieved_hits_turn_1.json"
-        hits_file.write_text(json.dumps([
-            {"id": "hit1", "title": "Doc1", "content": "Text", "score": 0.8}
-        ]))
+        task_id = "test-run"
+        hits = [{"id": "hit1", "title": "Doc1", "content": "Text", "score": 0.8}]
+        hits_file, artifact = begin_retrieval_artifact(state_dir, task_id, 1)
+        complete_retrieval_artifact(hits_file, artifact, hits)
         
         completion_file = state_dir / "completion_signal.json"
         completion_file.write_text(json.dumps({
@@ -176,6 +360,7 @@ async def test_execution_validator_node_calculates_scores():
         
         state = {
             "current_turn": 1,
+            "task_id": task_id,
             "state_dir": tmp_dir,
             "coverage_score": 0.0,
             "confidence_score": 0.0,

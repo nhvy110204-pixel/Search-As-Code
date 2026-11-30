@@ -1,9 +1,141 @@
 import pytest
 import shutil
+import hashlib
+import json
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, MagicMock
 from app.graph.graphs.agent_graph import agent_graph
 from app.shared.enums import StopReason
+from app.services.rag.citation_evidence import CitationEvidenceService
+from langgraph.graph import END, START, StateGraph
+from app.graph.state.agent_state import AgentState
+from app.graph.nodes.finalizer import finalizer_node
+from app.graph.nodes.citation_validator import citation_validator_node
+from app.graph.edges.conditions import check_citation_status
+
+
+def _citation_source(monkeypatch):
+    fixture = Path(__file__).parent / "fixtures" / "documents" / "phase4_page_aware_sample.pdf"
+    source = fixture.read_bytes()
+    user_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    document_id = uuid.uuid4()
+    chunk_id = uuid.uuid4()
+    digest = hashlib.sha256(source).hexdigest()
+    document = SimpleNamespace(
+        id=document_id,
+        project_id=project_id,
+        file_content=source,
+        is_compressed=False,
+        storage_path=None,
+        mime_type="application/pdf",
+        file_name=fixture.name,
+    )
+    chunk = SimpleNamespace(
+        id=chunk_id,
+        document_id=document_id,
+        content="Evidence text from the PDF.",
+        source_digest=digest,
+        page_index=0,
+        crop=None,
+        parser_signature="phase7-test-parser",
+        asset_type="text",
+        image_refs=[],
+    )
+    project = SimpleNamespace(owner_user_id=user_id)
+
+    class Uow:
+        projects = SimpleNamespace(get_project=lambda _project_id: project)
+        documents = SimpleNamespace(get=lambda _document_id: document)
+        document_chunks = SimpleNamespace(get=lambda _chunk_id: chunk)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    service = CitationEvidenceService(lambda: Uow())
+    monkeypatch.setattr(
+        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        lambda: service,
+    )
+    monkeypatch.setattr(
+        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        lambda: service,
+    )
+    monkeypatch.setattr(
+        "app.graph.nodes.planner.MemoryService.recall_memories",
+        AsyncMock(return_value=[]),
+    )
+    evidence = {
+        "id": str(uuid.uuid4()),
+        "title": fixture.name,
+        "content": "Evidence text from the PDF.",
+        "metadata": {
+            "document_id": str(document_id),
+            "project_id": str(project_id),
+            "chunk_id": str(chunk_id),
+            "source_digest": digest,
+            "page_index": 0,
+            "page_number": 1,
+            "parser_signature": "phase7-test-parser",
+            "crop": None,
+            "asset_type": "text",
+            "image_refs": [],
+        },
+    }
+    return str(user_id), str(project_id), evidence
+
+
+async def _run_citation_graph(tmp_path, monkeypatch, user_id, project_id, evidence):
+    class RedisStub:
+        def get(self, _key):
+            return b"[]"
+
+        def setex(self, *_args):
+            return None
+
+    monkeypatch.setattr(
+        "app.services.core.redis_service.redis_cache_service",
+        SimpleNamespace(redis=RedisStub()),
+    )
+    state_dir = tmp_path / "citation-state"
+    state_dir.mkdir()
+    workflow = StateGraph(AgentState)
+    workflow.add_node("finalizer", finalizer_node)
+    workflow.add_node("citation_validator", citation_validator_node)
+    workflow.add_edge(START, "finalizer")
+    workflow.add_edge("finalizer", "citation_validator")
+    workflow.add_conditional_edges(
+        "citation_validator",
+        check_citation_status,
+        {"finalizer": "finalizer", "memory_extractor": END},
+    )
+    graph = workflow.compile()
+    return await graph.ainvoke(
+        {
+            "task_id": "phase7-citation-test",
+            "directive": "Test grounded citation validation",
+            "user_id": user_id,
+            "project_id": project_id,
+            "state_dir": str(state_dir),
+            "current_turn": 1,
+            "selected_evidence": [evidence],
+            "selected_evidence_run_id": "phase7-citation-test",
+            "selected_evidence_turn": 1,
+            "evidence_reuse_approved": False,
+            "citation_retry_counter": 0,
+            "unverified_claims": None,
+            "stop_reason": None,
+            "evidence": [],
+            "evidence_issues": [],
+            "validated_evidence": [],
+            "citation_validation_results": [],
+        }
+    )
 
 @pytest.mark.anyio
 @patch("app.graph.nodes.reasoner.get_llm_client")
@@ -115,130 +247,44 @@ raise ValueError("Simulated sandbox crash")
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
 @patch("app.graph.nodes.finalizer.get_llm_client")
-async def test_agent_graph_citation_self_correction(mock_finalizer_client, mock_reasoner_client):
-    # Mock Reasoner
-    mock_reasoner_llm = MagicMock()
-    mock_reasoner_client.return_value = mock_reasoner_llm
-    
-    # Reasoner Turn 1: Write evidence & completion signal
-    response_reasoner = MagicMock()
-    response_reasoner.content = """
-I will gather evidence.
-```python
-import json
-results_file = STATE_DIR / "final_results.json"
-results_file.write_text(json.dumps({
-    "evidence": [
-        {"title": "Doc1", "content": "Evidence text", "metadata": {"page_number": 1}}
-    ]
-}))
-signal_file = STATE_DIR / "completion_signal.json"
-signal_file.write_text(json.dumps({
-    "is_complete": True,
-    "coverage_score": 1.0,
-    "confidence_score": 1.0
-}))
-```
-"""
-    mock_reasoner_llm.ainvoke = AsyncMock(return_value=response_reasoner)
-    
-    # Mock Finalizer
+async def test_agent_graph_citation_self_correction(mock_finalizer_client, monkeypatch, tmp_path):
+    user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()
     mock_finalizer_client.return_value = mock_finalizer_llm
-    
-    # Finalizer Call 1: Return invalid citation [2] (out of bounds, since len(evidence) == 1)
     response_finalizer_1 = MagicMock()
     response_finalizer_1.content = "According to the document, the zero-day was active [2]."
-    
-    # Finalizer Call 2: Return valid citation [1]
     response_finalizer_2 = MagicMock()
     response_finalizer_2.content = "According to the document, the zero-day was active [1]."
-    
     mock_finalizer_llm.ainvoke = AsyncMock()
     mock_finalizer_llm.ainvoke.side_effect = [response_finalizer_1, response_finalizer_2]
-    
-    initial_state = {
-        "task_id": "test-citation-self-correct",
-        "directive": "Extract active exploits",
-        "domain_context": None,
-        "constraints": [],
-    }
-    
-    config = {"configurable": {"thread_id": "test_citation_self_correct_thread"}}
-    final_state = await agent_graph.ainvoke(initial_state, config=config)
-    
-    # Assertions
+    final_state = await _run_citation_graph(
+        tmp_path, monkeypatch, user_id, project_id, evidence
+    )
+
     assert final_state["citation_retry_counter"] == 1
     assert final_state["final_answer"] == "According to the document, the zero-day was active [1]."
     assert final_state["unverified_claims"] is None
-    
-    # Cleanup state workspace
-    state_dir = Path(final_state["state_dir"])
-    shutil.rmtree(state_dir, ignore_errors=True)
+    assert final_state["citation_overall_status"] == "SUPPORTED"
+    assert len(final_state["validated_evidence"]) == 1
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
 @patch("app.graph.nodes.finalizer.get_llm_client")
-async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, mock_reasoner_client):
-    # Mock Reasoner
-    mock_reasoner_llm = MagicMock()
-    mock_reasoner_client.return_value = mock_reasoner_llm
-    
-    response_reasoner = MagicMock()
-    response_reasoner.content = """
-I will write evidence.
-```python
-import json
-results_file = STATE_DIR / "final_results.json"
-results_file.write_text(json.dumps({
-    "evidence": [
-        {"title": "Doc1", "content": "Evidence text"}
-    ]
-}))
-signal_file = STATE_DIR / "completion_signal.json"
-signal_file.write_text(json.dumps({
-    "is_complete": True,
-    "coverage_score": 1.0,
-    "confidence_score": 1.0
-}))
-```
-"""
-    mock_reasoner_llm.ainvoke = AsyncMock(return_value=response_reasoner)
-    
-    # Mock Finalizer
+async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monkeypatch, tmp_path):
+    user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()
     mock_finalizer_client.return_value = mock_finalizer_llm
-    
-    # Finalizer Call 1: Return invalid citation [2]
     response_finalizer_1 = MagicMock()
     response_finalizer_1.content = "Answer with invalid citation [2]."
-    
-    # Finalizer Call 2: Return invalid citation [3] again
     response_finalizer_2 = MagicMock()
     response_finalizer_2.content = "Answer with invalid citation [3] again."
-    
     mock_finalizer_llm.ainvoke = AsyncMock()
     mock_finalizer_llm.ainvoke.side_effect = [response_finalizer_1, response_finalizer_2]
-    
-    initial_state = {
-        "task_id": "test-citation-fallback",
-        "directive": "Extract active exploits",
-        "domain_context": None,
-        "constraints": [],
-    }
-    
-    config = {"configurable": {"thread_id": "test_citation_fallback_thread"}}
-    final_state = await agent_graph.ainvoke(initial_state, config=config)
-    
-    # Assertions
+    final_state = await _run_citation_graph(
+        tmp_path, monkeypatch, user_id, project_id, evidence
+    )
+
     assert final_state["citation_retry_counter"] == 2
     assert final_state["stop_reason"] == StopReason.CITATION_VALIDATION_FAILED
-    # Should contain the proactive refusal text
     assert "no documents uploaded" in final_state["final_answer"].lower()
-    
-    # Cleanup state workspace
-    state_dir = Path(final_state["state_dir"])
-    shutil.rmtree(state_dir, ignore_errors=True)

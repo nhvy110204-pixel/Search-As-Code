@@ -32,6 +32,7 @@ class PipelineState:
     
     # Tracking data
     global_summary: Optional[str] = None
+    summary_metadata: Dict[str, Any] = field(default_factory=dict)
     chunk_hashes: List[str] = field(default_factory=list)
     new_chunk_ids: List[str] = field(default_factory=list)
     existing_chunk_ids: List[str] = field(default_factory=list)
@@ -88,6 +89,7 @@ class PipelineState:
             "link": step_to_dict(self.link),
             "finalize": step_to_dict(self.finalize),
             "global_summary": self.global_summary,
+            "summary_metadata": self.summary_metadata,
             "chunk_hashes": self.chunk_hashes,
             "new_chunk_ids": self.new_chunk_ids,
             "existing_chunk_ids": self.existing_chunk_ids,
@@ -127,6 +129,7 @@ class PipelineState:
             link=dict_to_step(data.get("link", {})),
             finalize=dict_to_step(data.get("finalize", {})),
             global_summary=data.get("global_summary"),
+            summary_metadata=data.get("summary_metadata", {}),
             chunk_hashes=data.get("chunk_hashes", []),
             new_chunk_ids=data.get("new_chunk_ids", []),
             existing_chunk_ids=data.get("existing_chunk_ids", []),

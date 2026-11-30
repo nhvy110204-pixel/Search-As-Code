@@ -63,5 +63,6 @@ celery_app.conf.update(
     
     task_acks_late=True,
     task_reject_on_worker_lost=True,
-    task_default_eager=True,
+    task_always_eager=settings.CELERY_TASK_ALWAYS_EAGER,
+    task_eager_propagates=settings.CELERY_TASK_EAGER_PROPAGATES,
 )

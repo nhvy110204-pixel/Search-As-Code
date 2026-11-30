@@ -9,6 +9,7 @@ from app.core.unit_of_work import UnitOfWork
 from app.models.chat_message import ChatMessage
 from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.chat_message import ChatMessageCreate
+from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.constants import SYSTEM_PROMPT
 from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import MessageRole, MessageStatus
@@ -135,43 +136,90 @@ class ChatStreamPreparer:
         self,
         session_id: uuid.UUID,
         current_message: str,
+        parent_id: uuid.UUID | None = None,
     ) -> list[dict[str, str]]:
-        history = self._load_recent_history(session_id)
+        provider_messages, _ = self.build_conversation_context(
+            session_id,
+            current_message,
+            parent_id,
+        )
+        return provider_messages
+
+    def build_conversation_context(
+        self,
+        session_id: uuid.UUID,
+        current_message: str,
+        parent_id: uuid.UUID | None,
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        history = self._load_branch_history(session_id, parent_id)
         messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
         budget_used = len(SYSTEM_PROMPT) + len(current_message)
         selected_history: list[ChatMessage] = []
 
-        for message in history:
-            if message.role in {MessageRole.USER, MessageRole.ASSISTANT, MessageRole.SYSTEM, MessageRole.TOOL}:
-                next_size = len(message.content or "")
-                if budget_used + next_size > settings.CHAT_HISTORY_MAX_CHARS:
-                    continue
-                budget_used += next_size
-                selected_history.append(message)
+        for message in reversed(history):
+            if message.role not in {MessageRole.USER, MessageRole.ASSISTANT}:
+                continue
+            next_size = len(message.content or "")
+            if budget_used + next_size > settings.CHAT_HISTORY_MAX_CHARS:
+                break
+            budget_used += next_size
+            selected_history.append(message)
 
-        for message in selected_history:
+        for message in reversed(selected_history):
             messages.append({"role": message.role.value, "content": message.content})
         messages.append({"role": MessageRole.USER.value, "content": current_message})
+        history_context = [
+            {
+                "role": message.role.value,
+                "content": message.content or "",
+                "citations": self._validated_citation_metadata(message),
+            }
+            for message in reversed(selected_history)
+        ]
+        return messages, history_context
+
+    def _load_branch_history(
+        self,
+        session_id: uuid.UUID,
+        parent_id: uuid.UUID | None,
+    ) -> list[ChatMessage]:
+        if parent_id is None:
+            return []
+
+        messages: list[ChatMessage] = []
+        visited: set[uuid.UUID] = set()
+        cursor_id = parent_id
+        while cursor_id is not None and len(visited) < settings.CHAT_HISTORY_LIMIT:
+            if cursor_id in visited:
+                break
+            visited.add(cursor_id)
+            stmt = select(ChatMessage).where(
+                ChatMessage.id == cursor_id,
+                ChatMessage.session_id == session_id,
+                ChatMessage.is_deleted.is_(False),
+            )
+            message = self.db.execute(stmt).scalar_one_or_none()
+            if message is None:
+                break
+            if message.status == MessageStatus.COMPLETED:
+                messages.append(message)
+            cursor_id = message.parent_id
+        messages.reverse()
         return messages
 
-    def _load_recent_history(self, session_id: uuid.UUID) -> list[Any]:
-        cached = redis_cache_service.get_cached_history(session_id)
-        if cached is not None:
-            return cached
-
-        stmt = (
-            select(ChatMessage)
-            .where(
-                ChatMessage.session_id == session_id,
-                ChatMessage.is_deleted == False,
-                ChatMessage.status == MessageStatus.COMPLETED,
-            )
-            .order_by(ChatMessage.created_at.desc())
-            .limit(settings.CHAT_HISTORY_LIMIT)
-        )
-        messages = self.db.execute(stmt).scalars().all()
-        history = list(reversed(messages))
-
-        redis_cache_service.set_cached_history(session_id, history)
-
-        return history
+    @staticmethod
+    def _validated_citation_metadata(message: ChatMessage) -> list[dict[str, Any]]:
+        if message.role != MessageRole.ASSISTANT:
+            return []
+        metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
+        raw_records = metadata.get("citation_evidence", [])
+        if not isinstance(raw_records, list):
+            return []
+        records: list[dict[str, Any]] = []
+        for raw_record in raw_records:
+            try:
+                record = EvidenceRecord.model_validate(raw_record)
+            except (TypeError, ValueError):
+                continue
+            records.append(record.model_dump(mode="json"))
+        return records

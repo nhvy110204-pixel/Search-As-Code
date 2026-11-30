@@ -151,3 +151,12 @@ class StopReason(str, enum.Enum):
     RETRIEVAL_FAILURE = "retrieval_failure"
     REPEATED_TOOL_FAILURES = "repeated_tool_failures"
     INTERNAL_ERROR = "internal_error"
+
+
+class CitationValidationStatus(str, enum.Enum):
+    SUPPORTED = "SUPPORTED"
+    PARTIALLY_SUPPORTED = "PARTIALLY_SUPPORTED"
+    UNSUPPORTED = "UNSUPPORTED"
+    INVALID_REFERENCE = "INVALID_REFERENCE"
+    AMBIGUOUS_REFERENCE = "AMBIGUOUS_REFERENCE"
+    SOURCE_CHANGED = "SOURCE_CHANGED"

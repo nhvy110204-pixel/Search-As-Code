@@ -1,7 +1,8 @@
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import uuid
 
 # Ensure backend root is in Python module path
@@ -13,11 +14,6 @@ for mod_name in [
     "qdrant_client.models",
     "qdrant_client.http.models",
     "pypdf",
-    "docling",
-    "docling.document_converter",
-    "docling.datamodel.base_models",
-    "docling.datamodel.pipeline_options",
-    "torch",
     "redis"
 ]:
     if mod_name not in sys.modules:
@@ -44,9 +40,10 @@ class TestIngestionReconciliationGate(unittest.IsolatedAsyncioTestCase):
 
         mock_uow = MagicMock()
         mock_uow.documents.get.return_value = mock_doc
+        mock_uow.document_chunks.get_unlinked_chunks_by_document_except.return_value = []
 
         pipeline_state = PipelineState()
-        pipeline_state.new_chunk_ids = ["chunk_1", "chunk_2", "chunk_3"]
+        pipeline_state.new_chunk_ids = [str(uuid.uuid4()) for _ in range(3)]
         pipeline_state.expected_chunk_count = 3
         pipeline_state.actual_link_count = 3
         pipeline_state.actual_embedded_count = 3
@@ -71,13 +68,14 @@ class TestIngestionReconciliationGate(unittest.IsolatedAsyncioTestCase):
 
         mock_uow = MagicMock()
         mock_uow.documents.get.return_value = mock_doc
+        mock_uow.document_chunks.get_unlinked_chunks_by_document_except.return_value = []
 
         pipeline_state = PipelineState()
-        pipeline_state.new_chunk_ids = [f"c_{i}" for i in range(100)]
+        pipeline_state.new_chunk_ids = [str(uuid.uuid4()) for _ in range(100)]
         pipeline_state.expected_chunk_count = 100
         pipeline_state.actual_link_count = 100
         pipeline_state.actual_embedded_count = 99
-        pipeline_state.failed_chunk_ids = ["c_99"] # 1% failure < 5%
+        pipeline_state.failed_chunk_ids = [pipeline_state.new_chunk_ids[-1]] # 1% failure < 5%
 
         res = await finalize_handler(mock_uow, doc_id, project_id, pipeline_state)
 
@@ -98,13 +96,14 @@ class TestIngestionReconciliationGate(unittest.IsolatedAsyncioTestCase):
 
         mock_uow = MagicMock()
         mock_uow.documents.get.return_value = mock_doc
+        mock_uow.document_chunks.get_unlinked_chunks_by_document_except.return_value = []
 
         pipeline_state = PipelineState()
-        pipeline_state.new_chunk_ids = [f"c_{i}" for i in range(100)]
+        pipeline_state.new_chunk_ids = [str(uuid.uuid4()) for _ in range(100)]
         pipeline_state.expected_chunk_count = 100
         pipeline_state.actual_link_count = 100
         pipeline_state.actual_embedded_count = 80
-        pipeline_state.failed_chunk_ids = [f"c_{i}" for i in range(80, 100)] # 20% failure
+        pipeline_state.failed_chunk_ids = pipeline_state.new_chunk_ids[80:] # 20% failure
 
         with self.assertRaises(ReconciliationError) as ctx:
             await finalize_handler(mock_uow, doc_id, project_id, pipeline_state)
@@ -124,9 +123,10 @@ class TestIngestionReconciliationGate(unittest.IsolatedAsyncioTestCase):
 
         mock_uow = MagicMock()
         mock_uow.documents.get.return_value = mock_doc
+        mock_uow.document_chunks.get_unlinked_chunks_by_document_except.return_value = []
 
         pipeline_state = PipelineState()
-        pipeline_state.new_chunk_ids = [f"c_{i}" for i in range(50)]
+        pipeline_state.new_chunk_ids = [str(uuid.uuid4()) for _ in range(50)]
         pipeline_state.expected_chunk_count = 50
         pipeline_state.actual_link_count = 10 # Missing 40 links!
         pipeline_state.actual_embedded_count = 50
@@ -134,6 +134,43 @@ class TestIngestionReconciliationGate(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(ReconciliationError):
             await finalize_handler(mock_uow, doc_id, project_id, pipeline_state)
+
+    async def test_successful_reconciliation_removes_stale_chunks_and_vectors(self):
+        doc_id = uuid.uuid4()
+        project_id = uuid.uuid4()
+        active_chunk_id = uuid.uuid4()
+        stale_chunk_id = uuid.uuid4()
+        stale_embedding_id = uuid.uuid4()
+
+        mock_doc = MagicMock()
+        mock_doc.id = doc_id
+        mock_doc.status = DocumentStatus.PROCESSING
+        mock_doc.processing_metadata = {}
+        mock_uow = MagicMock()
+        mock_uow.documents.get.return_value = mock_doc
+        stale_chunk = SimpleNamespace(
+            id=stale_chunk_id,
+            embedding_id=stale_embedding_id,
+        )
+        mock_uow.document_chunks.get_unlinked_chunks_by_document_except.return_value = [
+            stale_chunk
+        ]
+        pipeline_state = PipelineState()
+        pipeline_state.new_chunk_ids = [str(active_chunk_id)]
+        pipeline_state.expected_chunk_count = 1
+        pipeline_state.actual_link_count = 1
+        pipeline_state.actual_embedded_count = 1
+
+        with patch("app.core.qdrant.qdrant_manager.delete_vectors") as delete_vectors:
+            await finalize_handler(mock_uow, doc_id, project_id, pipeline_state)
+
+        mock_uow.document_chunk_links.delete_links_by_document_except.assert_called_once_with(
+            doc_id,
+            [active_chunk_id],
+        )
+        delete_vectors.assert_called_once()
+        self.assertEqual(delete_vectors.call_args.args[1], [stale_embedding_id])
+        mock_uow.document_chunks.delete_by_ids.assert_called_once_with([stale_chunk_id])
 
 
 if __name__ == "__main__":

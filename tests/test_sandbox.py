@@ -65,6 +65,16 @@ print(json.dumps({"factorial": result}))
     assert res.stderr == ""
 
 @pytest.mark.anyio
+async def test_sandbox_executor_writes_unicode_source_as_utf8(tmp_path):
+    executor = SandboxExecutor(task_id="test-task-unicode", state_dir=tmp_path)
+    code = 'assert "nội dung tài liệu" == "nội dung tài liệu"'
+
+    res = await executor.execute(code)
+
+    assert res.returncode == 0
+    assert res.stderr == ""
+
+@pytest.mark.anyio
 async def test_sandbox_executor_validation_failure(tmp_path):
     executor = SandboxExecutor(task_id="test-task-fail-val", state_dir=tmp_path)
     code = "import os; os.system('clear')"
@@ -218,4 +228,3 @@ print(json.dumps({"message": "Hello from Docker!"}))
     finally:
         settings.SANDBOX_RUNTIME = original_runtime
         settings.SANDBOX_DOCKER_RUNTIME = original_docker_runtime
-

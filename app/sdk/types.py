@@ -1,5 +1,45 @@
-from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+
+
+class RetrievalFilters(BaseModel):
+    asset_type: Literal["text", "table", "diagram_image"] | None = None
+    page_number: StrictInt | list[StrictInt] | None = None
+    document_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null_filters(cls, value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if item is None:
+                    raise ValueError(f"{key} filter cannot be null")
+        return value
+
+    @field_validator("page_number")
+    @classmethod
+    def validate_page_numbers(cls, value):
+        if isinstance(value, list) and not value:
+            raise ValueError("page_number filter list cannot be empty")
+        if isinstance(value, int) and value <= 0:
+            raise ValueError("page_number must be a positive one-based page number")
+        if isinstance(value, list) and any(page <= 0 for page in value):
+            raise ValueError("page_number values must be positive one-based page numbers")
+        return value
+
+    @field_validator("document_id")
+    @classmethod
+    def validate_document_id(cls, value):
+        if value is None:
+            return value
+        try:
+            return str(UUID(value))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ValueError("document_id must be a valid UUID") from exc
+
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 class SearchHit(BaseModel):
     id: str = Field(description="Unique identifier (e.g., chunk UUID or web URL)")
@@ -18,3 +58,6 @@ class ExtractionResult(BaseModel):
 class SearchQuery(BaseModel):
     query: str
     limit: int = 10
+
+
+__all__ = ["ExtractionResult", "RetrievalFilters", "SearchHit", "SearchQuery"]

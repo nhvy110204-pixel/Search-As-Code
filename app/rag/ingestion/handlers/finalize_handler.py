@@ -8,6 +8,7 @@ from app.observability.metrics import track_step_duration
 from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import DocumentStatus
 from app.core.exceptions import ReconciliationError
+from app.core.qdrant import qdrant_manager
 from app.rag.ingestion.constants import PARTIAL_FAILURE_MAX_RATIO
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ async def finalize_handler(
     
     failed_chunks_count = len(failed_chunk_ids)
     failed_ratio = failed_chunks_count / max(1, expected_chunks)
+    expected_embedded = expected_chunks - failed_chunks_count
     
     # -------------------------------------------------------------
     # 1. Build Reconciliation Invariant Report
@@ -48,7 +50,11 @@ async def finalize_handler(
         "actual_embedded_count": actual_embedded,
         "failed_chunk_count": failed_chunks_count,
         "failed_ratio": round(failed_ratio, 4),
-        "is_invariant_matched": (actual_links == expected_chunks and failed_chunks_count == 0),
+        "is_invariant_matched": (
+            actual_links == expected_chunks
+            and actual_embedded == expected_embedded
+            and failed_chunks_count == 0
+        ),
         "evaluated_at": datetime.utcnow().isoformat(),
     }
     pipeline_state.reconciliation_report = reconciliation_report
@@ -64,6 +70,14 @@ async def finalize_handler(
         )
         logger.error(err_msg)
         raise ReconciliationError(err_msg, report=reconciliation_report, is_retryable=True)
+
+    if actual_embedded != expected_embedded:
+        err_msg = (
+            f"Reconciliation Invariant Violated: Document {document_id} expected "
+            f"{expected_embedded} embedded vectors but found {actual_embedded}."
+        )
+        logger.error(err_msg)
+        raise ReconciliationError(err_msg, report=reconciliation_report, is_retryable=True)
     
     # Invariant B: Failed chunk ratio exceeds acceptable threshold (5%)
     if failed_ratio >= PARTIAL_FAILURE_MAX_RATIO and failed_chunks_count > 0:
@@ -73,6 +87,43 @@ async def finalize_handler(
         )
         logger.error(err_msg)
         raise ReconciliationError(err_msg, report=reconciliation_report, is_retryable=True)
+
+    active_chunk_ids = [
+        UUID(chunk_id)
+        for chunk_id in dict.fromkeys(
+            pipeline_state.new_chunk_ids + pipeline_state.existing_chunk_ids
+        )
+    ]
+    if expected_chunks > 0:
+        uow.document_chunk_links.delete_links_by_document_except(
+            document_id,
+            active_chunk_ids,
+        )
+        stale_chunks = uow.document_chunks.get_unlinked_chunks_by_document_except(
+            document_id,
+            active_chunk_ids,
+        )
+        stale_embedding_ids = [
+            chunk.embedding_id for chunk in stale_chunks if chunk.embedding_id
+        ]
+        if stale_embedding_ids:
+            qdrant_manager.delete_vectors(
+                settings.QDRANT_COLLECTION_CHUNKS,
+                stale_embedding_ids,
+            )
+        if stale_chunks:
+            uow.document_chunks.delete_by_ids(
+                [chunk.id for chunk in stale_chunks]
+            )
+        if stale_chunks:
+            logger.info(
+                "Removed stale document chunks after successful reconciliation",
+                extra={
+                    "document_id": str(document_id),
+                    "removed_chunk_count": len(stale_chunks),
+                    "removed_vector_count": len(stale_embedding_ids),
+                },
+            )
     
     # -------------------------------------------------------------
     # 3. Assign Business DocumentStatus
@@ -95,13 +146,14 @@ async def finalize_handler(
     
     document.chunk_count = total_processed_chunks
     
-    if pipeline_state.global_summary:
-        if not document.processing_metadata:
-            document.processing_metadata = {}
-        document.processing_metadata["global_summary"] = pipeline_state.global_summary
-    
     if not document.processing_metadata:
         document.processing_metadata = {}
+    if pipeline_state.global_summary:
+        document.processing_metadata["global_summary"] = pipeline_state.global_summary
+    else:
+        document.processing_metadata.pop("global_summary", None)
+    if pipeline_state.summary_metadata:
+        document.processing_metadata["summary"] = dict(pipeline_state.summary_metadata)
         
     document.processing_metadata.update({
         "total_chunks": total_processed_chunks,

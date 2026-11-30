@@ -1,8 +1,12 @@
 import pytest
 import asyncio
+from uuid import uuid4
 from unittest.mock import AsyncMock, patch, MagicMock
-from app.sdk import sdk
+from app.sdk import RetrievalFilters, sdk
 from app.sdk.types import SearchHit, ExtractionResult
+from app.sdk.low_level.retrieval import _build_query_filter
+from pydantic import ValidationError
+from qdrant_client.http.models import MatchAny, MatchValue
 
 # 1. Test utilities
 def test_sdk_utilities():
@@ -85,8 +89,7 @@ async def test_sdk_low_level_retrieval(mock_get_provider, mock_search_vectors, t
     mock_get_provider.return_value = mock_provider
 
     # Mock Qdrant results
-    mock_search_vectors.return_value = [
-        {
+    first_result = {
             "embedding_id": "cve-1",
             "score": 0.99,
             "payload": {
@@ -95,20 +98,42 @@ async def test_sdk_low_level_retrieval(mock_get_provider, mock_search_vectors, t
                 "url": "https://example.com/cve-1",
                 "document_id": "doc-123",
                 "project_id": "proj-456",
-                "chunk_index": 0
+                "chunk_index": 0,
+                "chunk_id": "chunk-uuid",
+                "source_digest": "a" * 64,
+                "page_index": 0,
+                "page_number": 99,
+                "crop": [0.0, 0.0, 1.0, 1.0],
+                "parser_signature": "phase7-test-parser",
+                "asset_type": "table",
+                "image_refs": ["figure-1"],
+                "source_schema_version": 1,
             }
         }
+    mock_search_vectors.return_value = [
+        first_result,
+        {**first_result, "embedding_id": "cve-2"},
+        {**first_result, "embedding_id": "cve-3"},
     ]
 
     # Test retrieve (index source)
     hits = await sdk.retrieve("CVE-2023-38606 apple kernel", source="index", limit=2)
-    assert len(hits) == 1
+    assert len(hits) == 2
+    assert mock_search_vectors.call_args.kwargs["limit"] == 2
     assert hits[0].id == "cve-1"
     assert "Mock CVE Title" in hits[0].title
+    assert hits[0].metadata["chunk_id"] == "chunk-uuid"
+    assert hits[0].metadata["source_digest"] == "a" * 64
+    assert hits[0].metadata["page_index"] == 0
+    assert hits[0].metadata["page_number"] == 1
+    assert hits[0].metadata["crop"] == [0.0, 0.0, 1.0, 1.0]
+    assert hits[0].metadata["parser_signature"] == "phase7-test-parser"
+    assert hits[0].metadata["asset_type"] == "table"
+    assert hits[0].metadata["image_refs"] == ["figure-1"]
 
     # Test that source="web" redirects to "index"
     hits_web = await sdk.retrieve("CVE-2023-38606 apple kernel", source="web", limit=2)
-    assert len(hits_web) == 1
+    assert len(hits_web) == 2
     assert hits_web[0].id == "cve-1"
 
     # Test fanout
@@ -122,6 +147,105 @@ async def test_sdk_low_level_retrieval(mock_get_provider, mock_search_vectors, t
         assert len(fanout_hits) > 0
         unique_ids = [h.id for h in fanout_hits]
         assert len(unique_ids) == len(set(unique_ids))
+
+
+def test_retrieval_filter_translation_is_exact_and_project_scoped():
+    project_id = str(uuid4())
+    document_id = str(uuid4())
+    query_filter = _build_query_filter(
+        project_id,
+        RetrievalFilters(
+            document_id=document_id,
+            asset_type="diagram_image",
+            page_number=[3, 4, 5],
+        ),
+    )
+
+    assert len(query_filter.must) == 4
+    by_key = {condition.key: condition for condition in query_filter.must}
+    assert by_key["project_id"].match == MatchValue(value=project_id)
+    assert by_key["document_id"].match == MatchValue(value=document_id)
+    assert by_key["asset_type"].match == MatchValue(value="diagram_image")
+    assert by_key["page_index"].match == MatchAny(any=[2, 3, 4])
+
+    single = _build_query_filter(None, RetrievalFilters(page_number=3))
+    assert single.must[0].key == "page_index"
+    assert single.must[0].match == MatchValue(value=2)
+    assert _build_query_filter(None, None) is None
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"asset_type": "unknown"},
+        {"page_number": 0},
+        {"page_number": -1},
+        {"page_number": True},
+        {"page_number": "3"},
+        {"page_number": []},
+        {"page_number": [3, False]},
+        {"unsupported": "value"},
+        {"asset_type": None},
+        {"document_id": "not-a-uuid"},
+    ],
+)
+@pytest.mark.anyio
+async def test_invalid_retrieve_filters_fail_before_embedding_or_qdrant(filters):
+    with (
+        patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as get_provider,
+        patch("app.core.qdrant.qdrant_manager.search_vectors") as search_vectors,
+    ):
+        with pytest.raises((ValidationError, ValueError)):
+            await sdk.retrieve("valid query", filters=filters)
+        get_provider.assert_not_called()
+        search_vectors.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_retrieve_validates_query_limit_and_project_id_before_embedding(monkeypatch):
+    with (
+        patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as get_provider,
+        patch("app.core.qdrant.qdrant_manager.search_vectors") as search_vectors,
+    ):
+        with pytest.raises(ValueError):
+            await sdk.retrieve("  ")
+        with pytest.raises(ValueError):
+            await sdk.retrieve("query", limit=0)
+        monkeypatch.setenv("PROJECT_ID", "not-a-uuid")
+        with pytest.raises(ValueError):
+            await sdk.retrieve("query")
+        get_provider.assert_not_called()
+        search_vectors.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_retrieve_combines_project_and_filters_in_real_qdrant_filter(monkeypatch):
+    project_id = str(uuid4())
+    monkeypatch.setenv("PROJECT_ID", project_id)
+    provider = MagicMock()
+    provider.embed_text.return_value = [0.1, 0.2]
+    with (
+        patch("app.rag.embeddings.manager.EmbeddingManager.get_provider", return_value=provider),
+        patch("app.core.qdrant.qdrant_manager.search_vectors", return_value=[]) as search_vectors,
+        patch("app.sdk.low_level.retrieval.SessionLocal") as session_local,
+        patch("app.sdk.low_level.retrieval.UnitOfWork") as uow_type,
+    ):
+        session = MagicMock()
+        session_local.return_value = session
+        uow = MagicMock()
+        uow.documents.get_multi.return_value = []
+        uow_type.return_value.__enter__.return_value = uow
+
+        assert await sdk.retrieve(
+            "fixture page",
+            filters={"asset_type": "table", "page_number": 4},
+        ) == []
+
+    query_filter = search_vectors.call_args.kwargs["query_filter"]
+    by_key = {condition.key: condition for condition in query_filter.must}
+    assert by_key["project_id"].match == MatchValue(value=project_id)
+    assert by_key["asset_type"].match == MatchValue(value="table")
+    assert by_key["page_index"].match == MatchValue(value=3)
 
 @pytest.mark.anyio
 @patch("app.rag.embeddings.manager.EmbeddingManager.get_provider")

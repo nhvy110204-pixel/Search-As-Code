@@ -50,9 +50,12 @@ Thumbs.db
 
 # Environment file
 .env
+/.env.production
 
 # Cache directories
 .cache
+storage/huggingface/
+/storage/parse_cache/
 
 # Test
 test

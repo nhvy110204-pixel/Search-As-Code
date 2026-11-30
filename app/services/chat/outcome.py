@@ -3,7 +3,7 @@
 import logging
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,15 +36,29 @@ class ChatStreamOutcomeHandler:
         completion_tokens: int,
         started_at: float,
         first_delta_at: float | None,
+        citation_evidence: list[Any] | None = None,
     ) -> None:
+        message_values: dict[str, Any] = {
+            "content": content,
+            "status": MessageStatus.COMPLETED,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+        if citation_evidence is not None:
+            serialized_evidence = []
+            for record in citation_evidence:
+                try:
+                    serialized_evidence.append(
+                        record.model_dump(mode="json")
+                        if hasattr(record, "model_dump")
+                        else record
+                    )
+                except (TypeError, ValueError):
+                    logger.warning("Skipping malformed validated citation metadata")
+            message_values["citation_evidence"] = serialized_evidence
         self._update_outcome(
             prepared,
-            message_values={
-                "content": content,
-                "status": MessageStatus.COMPLETED,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-            },
+            message_values=message_values,
             run_values={
                 "status": ChatStreamStatus.COMPLETED,
                 "completed_at": datetime.now(timezone.utc),
@@ -122,7 +136,17 @@ class ChatStreamOutcomeHandler:
             with UnitOfWork(db) as uow:
                 message = uow.chat_messages.get(prepared.assistant_message_id)
                 if message:
-                    uow.chat_messages.update(message, message_values)
+                    updates = dict(message_values)
+                    citation_evidence = updates.pop("citation_evidence", None)
+                    if citation_evidence is not None:
+                        metadata = (
+                            dict(message.metadata_)
+                            if isinstance(message.metadata_, dict)
+                            else {}
+                        )
+                        metadata["citation_evidence"] = citation_evidence
+                        updates["metadata_"] = metadata
+                    uow.chat_messages.update(message, updates)
                 run = self.stream_run_repo.get(prepared.run_id)
                 if run:
                     self.stream_run_repo.update(run, run_values)

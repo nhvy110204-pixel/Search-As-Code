@@ -2,6 +2,8 @@
 
 import json
 import logging
+import math
+import re
 import shutil
 import tempfile
 import time
@@ -9,6 +11,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from blake3 import blake3
 from fastapi import HTTPException, status
@@ -34,6 +37,8 @@ from app.repositories.chat_message import ChatMessageRepository
 from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
 from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
+from app.schemas.dto.source import EvidenceRecord
+from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
@@ -43,10 +48,128 @@ from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
 from app.services.chat.validators import ChatStreamValidator
 from app.services.core.redis_service import redis_cache_service
-from app.shared.enums import ChatStreamStatus
+from app.shared.enums import ChatStreamStatus, CitationValidationStatus
 from app.tasks.chat_tasks import save_semantic_cache
 
 logger = logging.getLogger(__name__)
+
+_SECRET_TEXT_PATTERN = re.compile(
+    r"(?i)\b(?:bearer\s+)[A-Za-z0-9._~+/-]+=*|"
+    r"\bsk-[A-Za-z0-9_-]{12,}\b|"
+    r"\bAKIA[A-Z0-9]{16}\b|"
+    r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b|"
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
+    r"\b(?:api[_-]?key|access[_-]?token|password)\s*[:=]\s*\S+"
+)
+_PRIVATE_PATH_PATTERN = re.compile(
+    r"(?i)(?<![\w])(?:[a-z]:\\(?:[^\s\\]+\\)*[^\s\\]*|"
+    r"\\\\[^\s\\]+\\[^\s\\]+(?:\\[^\s\\]+)*|"
+    r"/(?!/)(?:[a-z0-9._-]+/)+[a-z0-9._-]+)"
+)
+
+
+def _retrieval_event_payload(
+    evidence: EvidenceRecord,
+    *,
+    title: str,
+    score: Any,
+    snippet: str,
+) -> dict[str, Any]:
+    safe_title = str(title).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    safe_title = _SECRET_TEXT_PATTERN.sub("[redacted]", safe_title)
+    if not safe_title:
+        safe_title = "Source document"
+    safe_snippet = _SECRET_TEXT_PATTERN.sub("[redacted]", snippet[:250])
+    safe_snippet = _PRIVATE_PATH_PATTERN.sub("[path redacted]", safe_snippet)
+    safe_image_refs = [
+        ref
+        for ref in evidence.image_refs
+        if isinstance(ref, str) and ref and "/" not in ref and "\\" not in ref
+    ]
+    payload: dict[str, Any] = {
+        "id": evidence.evidence_id,
+        "evidence_id": evidence.evidence_id,
+        "evidence_index": evidence.evidence_index,
+        "document_id": str(evidence.document_id),
+        "chunk_id": str(evidence.chunk_id),
+        "page_number": evidence.page_number,
+        "crop": list(evidence.crop) if evidence.crop is not None else None,
+        "preview_url": evidence.preview_url,
+        "source_digest": evidence.source_digest,
+        "title": safe_title,
+        "file_name": safe_title,
+        "snippet": safe_snippet,
+        "asset_type": evidence.asset_type,
+        "image_refs": safe_image_refs,
+    }
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
+        payload["score"] = score
+    return payload
+
+
+def _hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
+    metadata = hit.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    page_index = metadata.get("page_index")
+    crop = metadata.get("crop")
+    expected_crop = list(evidence.crop) if evidence.crop is not None else None
+    return (
+        str(metadata.get("document_id") or "") == str(evidence.document_id)
+        and str(metadata.get("chunk_id") or "") == str(evidence.chunk_id)
+        and metadata.get("source_digest") == evidence.source_digest
+        and type(page_index) is int
+        and page_index == evidence.page_index
+        and crop == expected_crop
+        and metadata.get("parser_signature") == evidence.parser_signature
+    )
+
+
+def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
+    latest_assistant = next(
+        (
+            item
+            for item in reversed(history)
+            if isinstance(item, dict) and item.get("role") == "assistant"
+        ),
+        None,
+    )
+    if latest_assistant is None:
+        return []
+    citations = latest_assistant.get("citations")
+    if not isinstance(citations, list):
+        return []
+
+    evidence_by_index: dict[int, dict[str, Any]] = {}
+    for raw_record in citations:
+        try:
+            evidence = EvidenceRecord.model_validate(raw_record)
+        except (TypeError, ValueError):
+            continue
+        evidence_by_index[evidence.evidence_index] = {
+            "id": evidence.evidence_id,
+            "title": "Source document",
+            "score": 1.0,
+            "content": "",
+            "metadata": {
+                "document_id": str(evidence.document_id),
+                "chunk_id": str(evidence.chunk_id),
+                "source_digest": evidence.source_digest,
+                "page_index": evidence.page_index,
+                "page_number": evidence.page_number,
+                "crop": list(evidence.crop) if evidence.crop is not None else None,
+                "parser_signature": evidence.parser_signature,
+                "asset_type": evidence.asset_type,
+                "image_refs": evidence.image_refs,
+                "source_schema_version": 1,
+            },
+        }
+    if not evidence_by_index:
+        return []
+    indexed_hits: list[Any] = [None] * max(evidence_by_index)
+    for evidence_index, hit in evidence_by_index.items():
+        indexed_hits[evidence_index - 1] = hit
+    return indexed_hits
 
 
 class ChatStreamService:
@@ -165,7 +288,11 @@ class ChatStreamService:
             user.id,
         )
 
-        messages = self.preparer.build_provider_messages(payload.session_id, content)
+        messages, conversation_history = self.preparer.build_conversation_context(
+            payload.session_id,
+            content,
+            payload.parent_id,
+        )
 
         run = self._create_stream_run(
             user.id,
@@ -194,6 +321,7 @@ class ChatStreamService:
             user_message_id=user_message.id,
             assistant_message_id=assistant_message.id,
             messages=messages,
+            conversation_history=conversation_history,
             client_request_id=payload.client_request_id,
             query_hash=query_hash if lock_acquired else None
         )
@@ -251,6 +379,7 @@ class ChatStreamService:
         started_at = time.perf_counter()
         event_id = 1
         content_parts: list[str] = []
+        pending_finalizer_parts: list[str] = []
 
         # Yield message.created
         yield self.streamer._create_event(
@@ -274,12 +403,28 @@ class ChatStreamService:
         initial_state = {
             "task_id": str(prepared.run_id),
             "directive": directive_text,
+            "conversation_history": prepared.conversation_history or [],
+            "history_evidence": _history_evidence_hits(
+                prepared.conversation_history or []
+            ),
+            "history_reuse_approved": False,
             "state_dir": str(state_dir),
             "project_id": project_id,
             "user_id": str(prepared.user_id),
             "turns": [],
             "current_turn": 0,
             "max_turns": 10,
+            "selected_evidence": [],
+            "selected_evidence_run_id": None,
+            "selected_evidence_turn": None,
+            "retrieval_artifact_status": "not_run",
+            "retrieval_artifact_error": None,
+            "artifact_recovery_count": 0,
+            "artifact_recovery_required": False,
+            "artifact_recovery_attempted": False,
+            "last_failed_code": None,
+            "evidence_reuse_approved": False,
+            "execution_status": None,
             "messages": [],
             "total_sdk_calls": 0,
             "total_tokens": 0,
@@ -342,7 +487,9 @@ class ChatStreamService:
                 # Track node starts
                 if event_name == "on_chain_start" and node_name:
                     node_start_times[node_name] = time.perf_counter()
-                    if node_name == "planner":
+                    if node_name == "finalizer":
+                        pending_finalizer_parts.clear()
+                    elif node_name == "planner":
                         yield self.streamer._create_event(
                             event_id,
                             "agent.plan",
@@ -453,6 +600,7 @@ class ChatStreamService:
                         elif node_name == "citation_validator":
                             unverified = output_data.get("unverified_claims")
                             if unverified:
+                                pending_finalizer_parts.clear()
                                 yield self.streamer._create_event(
                                     event_id,
                                     "agent.debugging",
@@ -463,6 +611,19 @@ class ChatStreamService:
                                     }
                                 )
                                 event_id += 1
+                            else:
+                                for accepted_chunk in pending_finalizer_parts:
+                                    content_parts.append(accepted_chunk)
+                                    yield self.streamer._create_event(
+                                        event_id,
+                                        "message.delta",
+                                        {
+                                            "message_id": str(prepared.assistant_message_id),
+                                            "content": accepted_chunk,
+                                        },
+                                    )
+                                    event_id += 1
+                                pending_finalizer_parts.clear()
 
                 # Token-level LLM streaming events from the finalizer node
                 elif event_name == "on_llm_stream" and node_name == "finalizer":
@@ -473,13 +634,7 @@ class ChatStreamService:
                         chunk_text = chunk_text.get("content", "")
 
                     if chunk_text:
-                        content_parts.append(chunk_text)
-                        yield self.streamer._create_event(
-                            event_id,
-                            "message.delta",
-                            {"message_id": str(prepared.assistant_message_id), "content": chunk_text}
-                        )
-                        event_id += 1
+                        pending_finalizer_parts.append(chunk_text)
 
             # Fetch the final state of the graph to log outcome and return final answer
             final_state = await agent_graph.aget_state(
@@ -491,34 +646,108 @@ class ChatStreamService:
                 }
             )
             final_answer = final_state.values.get("final_answer") or "".join(content_parts)
+            if not content_parts and final_answer:
+                yield self.streamer._create_event(
+                    event_id,
+                    "message.delta",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "content": final_answer,
+                    },
+                )
+                content_parts.append(final_answer)
+                event_id += 1
 
-            # Read citations and emit retrieval events
+            # Only expose evidence references that passed the graph validator.
+            validated_evidence = final_state.values.get("validated_evidence", [])
             citations = []
-            results_file = state_dir / "final_results.json"
-            if results_file.exists():
+            if validated_evidence:
                 try:
-                    results_data = json.loads(results_file.read_text())
-                    citations = results_data.get("evidence", [])
-                    for i, hit in enumerate(citations, 1):
-                        hit_title = hit.get("title") or hit.get("file_name") or f"Nguồn đối soát [{i}]"
-                        hit_page = hit.get("metadata", {}).get("page_number") or hit.get("page_number")
+                    selected_run_id = final_state.values.get(
+                        "selected_evidence_run_id"
+                    )
+                    selected_turn = final_state.values.get(
+                        "selected_evidence_turn"
+                    )
+                    current_turn = final_state.values.get("current_turn", 0)
+                    evidence_reuse_approved = (
+                        final_state.values.get("evidence_reuse_approved") is True
+                    )
+                    history_reuse_approved = (
+                        final_state.values.get("history_reuse_approved") is True
+                    )
+                    retrieved_hits = (
+                        final_state.values.get("selected_evidence", [])
+                        if selected_run_id == str(prepared.run_id)
+                        and (
+                            selected_turn == current_turn
+                            or evidence_reuse_approved
+                        )
+                        else (
+                            final_state.values.get("history_evidence", [])
+                            if history_reuse_approved
+                            else []
+                        )
+                    )
+                    for evidence in validated_evidence:
+                        evidence_data = (
+                            evidence.model_dump(mode="json")
+                            if hasattr(evidence, "model_dump")
+                            else evidence
+                        )
+                        if not isinstance(evidence_data, dict):
+                            logger.warning("Skipping malformed validated evidence response record")
+                            continue
+                        evidence_index = evidence_data.get("evidence_index")
+                        if not isinstance(evidence_index, int) or not 1 <= evidence_index <= len(retrieved_hits):
+                            logger.warning(
+                                "Skipping validated evidence with invalid response index",
+                                extra={"evidence_id": evidence_data.get("evidence_id")},
+                            )
+                            continue
+                        hit = retrieved_hits[evidence_index - 1]
+                        if not isinstance(hit, dict):
+                            logger.warning(
+                                "Skipping malformed retrieved citation evidence",
+                                extra={"evidence_id": evidence_data.get("evidence_id")},
+                            )
+                            continue
+                        try:
+                            evidence_record = EvidenceRecord.model_validate(evidence_data)
+                        except (TypeError, ValueError):
+                            logger.warning("Skipping invalid validated evidence event record")
+                            continue
+                        if not _hit_matches_evidence(hit, evidence_record):
+                            logger.warning(
+                                "Skipping retrieval event whose source metadata does not match validated evidence",
+                                extra={"evidence_id": evidence_record.evidence_id},
+                            )
+                            continue
+                        hit_title_value = hit.get("title") or hit.get("file_name") or "Source document"
+                        hit_title = str(hit_title_value).replace("\\", "/").rsplit("/", 1)[-1]
+                        if not hit_title:
+                            hit_title = "Source document"
                         hit_score = hit.get("score", 1.0)
-                        hit_snippet = hit.get("content", "")[:250]
+                        hit_content = hit.get("content")
+                        hit_snippet = hit_content[:250] if isinstance(hit_content, str) else ""
+                        public_citation = _retrieval_event_payload(
+                            evidence_record,
+                            title=hit_title,
+                            score=hit_score,
+                            snippet=hit_snippet,
+                        )
+                        citations.append(public_citation)
                         yield self.streamer._create_event(
                             event_id,
                             "agent.retrieval",
-                            {
-                                "id": str(hit.get("id") or i),
-                                "title": hit_title,
-                                "file_name": hit_title,
-                                "page_number": hit_page,
-                                "score": hit_score,
-                                "snippet": hit_snippet
-                            }
+                            public_citation,
                         )
                         event_id += 1
-                except Exception as cit_err:
-                    logger.debug(f"Error reading citations from final_results.json: {cit_err}")
+                except (ValueError, TypeError) as cit_err:
+                    logger.warning(
+                        "Unable to prepare validated citation retrieval events",
+                        extra={"error_type": type(cit_err).__name__},
+                    )
 
             # Check for produced deliverable files in state_dir
             produced_files = []
@@ -527,7 +756,7 @@ class ChatStreamService:
                     # Exclude internal graph state files, scripts, and temporary search hits
                     is_internal = (
                         p_file.name in {"final_results.json", "completion_signal.json", "findings.json"}
-                        or p_file.name.startswith(("retrieved_hits", "script_", "temp_", "state_"))
+                        or p_file.name.startswith(("retrieved_hits", "retrieval_turn_", "script_", "temp_", "state_"))
                         or p_file.name.endswith((".py", ".tmp"))
                     )
                     if p_file.is_file() and not is_internal:
@@ -560,7 +789,10 @@ class ChatStreamService:
                 prompt_tokens,
                 completion_tokens,
                 started_at,
-                first_delta_at
+                first_delta_at,
+                citation_evidence=final_state.values.get(
+                    "validated_evidence", []
+                ),
             )
 
             # Yield final message.done event with rich stats
@@ -620,63 +852,139 @@ class ChatStreamService:
                     db_lookup.close()
 
                 fallback_citations = []
+                fallback_evidence_records = []
                 evidence_lines = []
-                for i, res in enumerate(search_results, 1):
+                raw_evidence = []
+                result_by_index = {}
+                for evidence_index, res in enumerate(search_results, 1):
                     payload = res.get("payload", {})
-                    d_id = str(payload.get("document_id") or "")
-                    doc_title = doc_name_map.get(d_id) or payload.get("title") or f"Tài liệu {i}"
-                    p_num = payload.get("page_number") or (payload.get("chunk_index", 0) + 1)
-                    hit_score = float(res.get("score", 1.0))
-                    content_str = payload.get("content", "")
+                    if not isinstance(payload, dict):
+                        raw_evidence.append(payload)
+                        continue
+                    raw_evidence.append(
+                        {
+                            "id": str(res.get("embedding_id") or ""),
+                            "content": payload.get("content"),
+                            "score": res.get("score"),
+                            "metadata": {
+                                key: payload.get(key)
+                                for key in (
+                                    "document_id",
+                                    "project_id",
+                                    "chunk_id",
+                                    "source_digest",
+                                    "page_index",
+                                    "page_number",
+                                    "crop",
+                                    "parser_signature",
+                                    "asset_type",
+                                    "image_refs",
+                                    "source_schema_version",
+                                )
+                            },
+                        }
+                    )
+                    result_by_index[evidence_index] = (res, payload)
 
-                    fallback_citations.append({
-                        "id": str(res.get("embedding_id") or d_id or i),
-                        "document_id": d_id,
-                        "title": doc_title,
-                        "file_name": doc_title,
-                        "page_number": p_num,
-                        "score": hit_score,
-                        "content": content_str,
-                        "snippet": content_str[:250]
-                    })
-                    evidence_lines.append(f"[{i}] {doc_title} (Trang {p_num}):\n{content_str}")
-
-                    # Emit retrieval step event
+                evidence_service = create_citation_evidence_service()
+                evidence_records, _evidence_issues = evidence_service.prepare_evidence(
+                    raw_evidence,
+                    project_id=str(project_id) if project_id else None,
+                )
+                if evidence_records:
+                    validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
+                        evidence_records,
+                        user_id=str(prepared.user_id),
+                        project_id=str(project_id) if project_id else None,
+                    )
+                else:
+                    validation_statuses, source_contents = {}, {}
+                for evidence in evidence_records:
+                    if validation_statuses.get(evidence.evidence_id) != CitationValidationStatus.SUPPORTED:
+                        continue
+                    source_result = result_by_index.get(evidence.evidence_index)
+                    if source_result is None:
+                        logger.warning(
+                            "Skipping fallback source without its original retrieval result",
+                            extra={"evidence_id": evidence.evidence_id},
+                        )
+                        continue
+                    res, payload = source_result
+                    d_id = str(evidence.document_id)
+                    doc_title = doc_name_map.get(d_id) or payload.get("title") or "Source document"
+                    content_value = source_contents.get(evidence.evidence_id)
+                    if not isinstance(content_value, str) or not content_value.strip():
+                        continue
+                    hit_score = res.get("score")
+                    public_citation = _retrieval_event_payload(
+                        evidence,
+                        title=str(doc_title),
+                        score=hit_score,
+                        snippet=content_value,
+                    )
+                    fallback_citations.append(public_citation)
+                    fallback_evidence_records.append(evidence)
+                    evidence_lines.append(
+                        f"[{evidence.evidence_index}] {public_citation['title']} "
+                        f"(Trang {evidence.page_number}):\n{content_value}"
+                    )
                     yield self.streamer._create_event(
                         event_id,
                         "agent.retrieval",
-                        {
-                            "id": str(i),
-                            "title": doc_title,
-                            "file_name": doc_title,
-                            "page_number": p_num,
-                            "score": hit_score,
-                            "snippet": content_str[:250]
-                        }
+                        public_citation,
                     )
                     event_id += 1
 
                 # 2. Synthesize answer with LLM
-                llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys}}, streaming=True)
-                sys_prompt = (
-                    "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
-                    "dễ hiểu và có cấu trúc rõ ràng dựa trên các tài liệu được cung cấp dưới đây. "
-                    "Hãy đính kèm nhãn trích dẫn [1], [2] tương ứng với nguồn tài liệu."
-                )
-                evidence_block = "\n\n".join(evidence_lines) if evidence_lines else "(Không tìm thấy đoạn trích phù hợp)"
-                human_text = f"Câu hỏi của tôi: {directive_text}\n\nCác đoạn trích từ tài liệu dự án:\n{evidence_block}"
-
                 fb_parts = []
-                async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
-                    c_text = chunk.content if hasattr(chunk, "content") else str(chunk)
-                    if c_text:
-                        fb_parts.append(c_text)
-                        yield self.streamer._create_event(
-                            event_id,
-                            "message.delta",
-                            {"message_id": str(prepared.assistant_message_id), "content": c_text}
-                        )
-                        event_id += 1
+                if evidence_lines:
+                    llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys}}, streaming=True)
+                    sys_prompt = (
+                        "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
+                        "dễ hiểu và có cấu trúc rõ ràng dựa trên các tài liệu được cung cấp dưới đây. "
+                        "Hãy dùng đúng nhãn trích dẫn dạng [n] được ghi trước từng nguồn."
+                    )
+                    evidence_block = "\n\n".join(evidence_lines)
+                    history_lines = [
+                        f"{item['role'].upper()}: {item['content']}"
+                        for item in (prepared.conversation_history or [])
+                        if isinstance(item, dict)
+                        and item.get("role") in {"user", "assistant"}
+                        and isinstance(item.get("content"), str)
+                    ]
+                    history_context = (
+                        "Lịch sử hội thoại (chỉ để hiểu ngữ cảnh, không phải bằng chứng):\n"
+                        + "\n\n".join(history_lines)
+                        + "\n\n"
+                        if history_lines
+                        else ""
+                    )
+                    human_text = (
+                        f"{history_context}Câu hỏi hiện tại: {directive_text}\n\n"
+                        f"Các đoạn trích từ tài liệu dự án:\n{evidence_block}"
+                    )
+
+                    async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
+                        c_text = chunk.content if hasattr(chunk, "content") else str(chunk)
+                        if c_text:
+                            fb_parts.append(c_text)
+                            yield self.streamer._create_event(
+                                event_id,
+                                "message.delta",
+                                {"message_id": str(prepared.assistant_message_id), "content": c_text}
+                            )
+                            event_id += 1
+                else:
+                    fb_parts.append("Không tìm thấy nguồn tài liệu hợp lệ để trả lời câu hỏi.")
+                    yield self.streamer._create_event(
+                        event_id,
+                        "message.delta",
+                        {
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": fb_parts[0],
+                        },
+                    )
+                    event_id += 1
 
                 final_fb_text = "".join(fb_parts)
                 elapsed_fb = time.perf_counter() - started_at
@@ -690,7 +998,8 @@ class ChatStreamService:
                     fb_tokens,
                     fb_tokens,
                     started_at,
-                    started_at
+                    started_at,
+                    citation_evidence=fallback_evidence_records,
                 )
 
                 yield self.streamer._create_event(

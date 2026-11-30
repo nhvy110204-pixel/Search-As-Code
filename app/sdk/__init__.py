@@ -4,9 +4,10 @@ import os
 from app.config.settings import settings
 from app.sdk.high_level.search import SearchSDK
 from app.sdk.high_level.llm import LLMSDK
-from app.sdk.low_level.retrieval import retrieve, fanout
+from app.sdk.low_level.retrieval import fanout, list_document_summaries, retrieve
 from app.sdk.low_level.processing import rank, dedupe, embed
 from app.sdk.low_level.transform import cluster, chunk, parse_field
+from app.sdk.types import RetrievalFilters
 from app.sdk.utils import (
     join_result_fields,
     flatten,
@@ -28,6 +29,7 @@ class SDK:
 
     # Low-level primitives
     retrieve = staticmethod(retrieve)
+    list_document_summaries = staticmethod(list_document_summaries)
     fanout = staticmethod(fanout)
     rank = staticmethod(rank)
     dedupe = staticmethod(dedupe)
