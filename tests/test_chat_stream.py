@@ -264,18 +264,18 @@ async def test_direct_fallback_streams_only_supported_evidence():
     )
 
     with (
-        patch("app.services.chat.stream.UnitOfWork") as uow_type,
+        patch("app.services.chat.direct_rag_fallback.UnitOfWork") as uow_type,
         patch("app.services.chat.stream.agent_graph.astream_events", side_effect=fail_graph),
-        patch("app.services.chat.stream.EmbeddingManager.get_provider") as get_provider,
+        patch("app.services.chat.direct_rag_fallback.EmbeddingManager.get_provider") as get_provider,
         patch(
-            "app.services.chat.stream.qdrant_manager.search_vectors",
+            "app.services.chat.direct_rag_fallback.qdrant_manager.search_vectors",
             return_value=[first_hit, stale_hit],
         ),
         patch(
-            "app.services.chat.stream.create_citation_evidence_service",
+            "app.services.chat.direct_rag_fallback.create_citation_evidence_service",
             return_value=FakeEvidenceService(),
         ),
-        patch("app.services.chat.stream.get_llm_client", return_value=FakeLLM()),
+        patch("app.services.chat.direct_rag_fallback.get_llm_client", return_value=FakeLLM()),
         patch("app.services.chat.stream.decrypt_api_keys", return_value=None),
         patch("app.services.chat.stream.get_langfuse_callback", return_value=None),
     ):

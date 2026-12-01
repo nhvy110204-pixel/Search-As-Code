@@ -1,3 +1,4 @@
+from threading import Lock
 from typing import Optional, List
 import uuid
 from qdrant_client import QdrantClient
@@ -10,6 +11,7 @@ class QdrantManager:
 
     _instance: Optional['QdrantManager'] = None
     _client: Optional[QdrantClient] = None
+    _client_lock = Lock()
     
     def __new__(cls):
         if cls._instance is None:
@@ -22,11 +24,13 @@ class QdrantManager:
     @property
     def client(self) -> QdrantClient:
         if self._client is None:
-            self._client = QdrantClient(
-                url=settings.QDRANT_URL,
-                api_key=settings.QDRANT_API_KEY,
-            )
-            self._init_collections()
+            with self._client_lock:
+                if self._client is None:
+                    self._client = QdrantClient(
+                        url=settings.QDRANT_URL,
+                        api_key=settings.QDRANT_API_KEY,
+                    )
+                    self._init_collections()
         return self._client
     
     def _init_collections(self):

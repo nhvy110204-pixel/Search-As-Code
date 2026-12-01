@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.document import DocumentChunk
+from app.models.document import Document
 from app.models.document_chunk_link import DocumentChunkLink
 from app.schemas.dto.document_chunk import DocumentChunkCreate, DocumentChunkUpdate
 from app.schemas.dto.source import AssetType, SourceRefResponse
@@ -24,6 +25,14 @@ class DocumentChunkRepository(
 
     def __init__(self, db: Session):
         super().__init__(DocumentChunk, db)
+
+    def get_owned(self, chunk_id: UUID, user_id: UUID) -> Optional[DocumentChunk]:
+        query = (
+            self._get_query()
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(DocumentChunk.id == chunk_id, Document.user_id == user_id, Document.is_deleted.is_(False))
+        )
+        return self.db.execute(query).scalar_one_or_none()
 
     def get_by_embedding_id(
         self,
@@ -219,15 +228,21 @@ class DocumentChunkRepository(
         page: int = 1,
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
+        user_id: UUID | None = None,
     ) -> tuple[list[DocumentChunk], int]:
         """Paginate document chunks. Returns (chunks, total)."""
         query = select(DocumentChunk)
+        if user_id is not None:
+            query = query.join(Document, Document.id == DocumentChunk.document_id).where(
+                Document.user_id == user_id,
+                Document.is_deleted.is_(False),
+            )
 
         if filters:
             if "document_id" in filters and filters["document_id"] is not None:
                 query = query.filter(DocumentChunk.document_id == filters["document_id"])
 
-        count_query = select(func.count()).select_from(query.subquery())
+        count_query = select(func.count()).select_from(query.order_by(None).subquery())
         total = self.db.execute(count_query).scalar() or 0
 
         query = query.order_by(DocumentChunk.chunk_index.asc())

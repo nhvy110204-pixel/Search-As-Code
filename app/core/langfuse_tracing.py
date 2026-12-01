@@ -44,8 +44,13 @@ def get_langfuse_callback(
         try:
             handler = CallbackHandler(
                 public_key=settings.LANGFUSE_PUBLIC_KEY,
+                secret_key=settings.LANGFUSE_SECRET_KEY,
+                host=settings.LANGFUSE_HOST,
+                user_id=str(user_id) if user_id else None,
+                session_id=str(session_id) if session_id else None,
+                trace_id=str(trace_id) if trace_id else None,
             )
-        except Exception:
+        except TypeError:
             handler = CallbackHandler()
         
         # Add metadata attributes

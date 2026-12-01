@@ -119,7 +119,9 @@ async def test_sdk_low_level_retrieval(mock_get_provider, mock_search_vectors, t
     # Test retrieve (index source)
     hits = await sdk.retrieve("CVE-2023-38606 apple kernel", source="index", limit=2)
     assert len(hits) == 2
-    assert mock_search_vectors.call_args.kwargs["limit"] == 2
+    # Hybrid retrieval fetches a wider candidate pool, then returns only `limit`
+    # fused hits so lexical matches can enter the final ranking.
+    assert mock_search_vectors.call_args.kwargs["limit"] == 20
     assert hits[0].id == "cve-1"
     assert "Mock CVE Title" in hits[0].title
     assert hits[0].metadata["chunk_id"] == "chunk-uuid"

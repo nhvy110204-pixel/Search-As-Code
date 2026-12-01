@@ -54,6 +54,12 @@ SAC_SDK_CALLS_TOTAL = Counter(
     ["operation"],
 )
 
+SAC_TELEMETRY_ERRORS_TOTAL = Counter(
+    "sac_telemetry_errors_total",
+    "Failed persistence or query operations for SaC telemetry",
+    ["operation"],
+)
+
 CHAT_STREAMS_TOTAL = Counter(
     "chat_streams_total",
     "Total chat streams by end-status",

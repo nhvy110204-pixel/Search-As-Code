@@ -7,10 +7,12 @@ x-ragflash-app-environment: &ragflash-app-environment
   DB_PORT: "5432"
   CELERY_INGESTION_QUEUE: ${CELERY_INGESTION_QUEUE:-ingestion}
   CELERY_BROKER_URL: "amqp://${RABBITMQ_USER:?Set RABBITMQ_USER in .env.production}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env.production}@rabbitmq:5672//"
-  CELERY_RESULT_BACKEND: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: "redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}@redis:6379/0"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}
   REDIS_HOST: redis
   REDIS_PORT: "6379"
   QDRANT_URL: http://qdrant:6333
+  QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
   LITELLM_PROXY_URL: http://litellm:4000/v1
   PARSE_CACHE_ROOT: /var/lib/ragflash/parse-cache
 
@@ -27,6 +29,18 @@ x-ragflash-app: &ragflash-app
     - parse_cache_data:/var/lib/ragflash/parse-cache
   networks:
     - ragflash-network
+
+x-ragflash-api-environment: &ragflash-api-environment
+  <<: *ragflash-app-environment
+  SANDBOX_RUNTIME: runner
+  SANDBOX_RUNNER_URL: http://sandbox-runner:8900
+  SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:?Set SANDBOX_RUNNER_TOKEN in .env.production}
+  SANDBOX_RUNNER_TIMEOUT_SECONDS: "120"
+  SANDBOX_WORKSPACE_ROOT: /var/lib/ragflash/sandbox-workspaces
+  EVIDENCE_STORAGE_ROOT: /var/lib/ragflash/sac-evidence
+  ARTIFACT_STORAGE_ROOT: /var/lib/ragflash/task-artifacts
+  INTERNAL_SDK_BASE_URL: http://api:8000/api/v1/internal/sdk
+  INTERNAL_SDK_TOKEN_SECRET: ${INTERNAL_SDK_TOKEN_SECRET:?Set INTERNAL_SDK_TOKEN_SECRET in .env.production}
 
 services:
   postgres:
@@ -54,12 +68,23 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env.production}
 
   redis:
+    image: redis:8-alpine
     restart: unless-stopped
     ports: !reset []
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}
 
   qdrant:
     restart: unless-stopped
     ports: !reset []
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
 
   litellm:
     restart: unless-stopped
@@ -70,6 +95,34 @@ services:
       LITELLM_MASTER_KEY: ${LITELLM_PROXY_KEY:?Set LITELLM_PROXY_KEY in .env.production}
     volumes: !reset
       - ./litellm-config.yaml:/app/config_dir/litellm-config.yaml:ro
+
+  sandbox-runner:
+    build:
+      context: ..
+      dockerfile: runner/Dockerfile
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 50
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:?Set SANDBOX_RUNNER_TOKEN in .env.production}
+      SANDBOX_WORKSPACE_ROOT: /workspace
+    volumes:
+      - sandbox_workspace_data:/workspace
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    networks:
+      - sandbox-internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8900/health', timeout=2).read()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   migrate:
     <<: *ragflash-app
@@ -82,6 +135,15 @@ services:
 
   api:
     <<: *ragflash-app
+    environment: *ragflash-api-environment
+    volumes:
+      - parse_cache_data:/var/lib/ragflash/parse-cache
+      - sandbox_workspace_data:/var/lib/ragflash/sandbox-workspaces
+      - sac_evidence_data:/var/lib/ragflash/sac-evidence
+      - task_artifact_data:/var/lib/ragflash/task-artifacts
+    networks:
+      - ragflash-network
+      - sandbox-internal
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
@@ -90,7 +152,7 @@ services:
         - CMD
         - python
         - -c
-        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).read()"
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3).read()"
       interval: 30s
       timeout: 5s
       retries: 3
@@ -106,6 +168,8 @@ services:
         condition: service_started
       litellm:
         condition: service_started
+      sandbox-runner:
+        condition: service_healthy
 
   worker:
     <<: *ragflash-app
@@ -142,3 +206,10 @@ services:
 volumes:
   postgres_data:
   parse_cache_data:
+  sandbox_workspace_data:
+  sac_evidence_data:
+  task_artifact_data:
+
+networks:
+  sandbox-internal:
+    internal: true

@@ -61,8 +61,9 @@ async def stream_chat(
 def cancel_chat_stream(
     run_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
+    service: ChatStreamService = Depends(get_chat_stream_service),
 ):
     """
     Đánh dấu hủy một luồng stream đang hoạt động từ xa (phân tán).
     """
-    stream_state_manager.flag_cancellation(run_id)
+    service.cancel_owned_run(run_id, current_user.id)

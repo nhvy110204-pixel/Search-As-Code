@@ -3,8 +3,7 @@ import json
 import asyncio
 import pytest
 from unittest.mock import MagicMock, patch
-from blake3 import blake3
-from app.services.chat.semantic_cache import SemanticCacheManager
+from app.services.chat.semantic_cache import SemanticCacheManager, semantic_query_hash
 from qdrant_client.models import PointIdsList
 from app.core.qdrant import qdrant_manager
 
@@ -91,13 +90,13 @@ def test_semantic_cache_stampede_protection():
 
             manager = SemanticCacheManager()
             query = "Học Python có khó không?"
-            query_hash = blake3(query.encode("utf-8")).hexdigest()
-            lock_key = f"semantic_lock:{query_hash}"
-            redis_key = f"semantic_cache:{query_hash}"
+            language = "vi"
+            query_hash = semantic_query_hash(query, language)
+            redis_key, lock_key = manager._keys(query_hash, None, language)
 
             async def run_stampede_flow():
                 # 2. Request thứ nhất gọi get_or_lock -> Trượt cache (Cache Miss) và giành được lock
-                cached_data, lock_acquired = await manager.get_or_lock(query)
+                cached_data, lock_acquired = await manager.get_or_lock(query, language=language)
                 assert cached_data is None
                 assert lock_acquired is True
                 assert mock_redis.exists(lock_key) == 1
@@ -107,11 +106,20 @@ def test_semantic_cache_stampede_protection():
                 async def mock_first_request_success():
                     await asyncio.sleep(0.2)
                     # Giả lập Celery worker lưu cache đồng bộ và nhả lock
-                    manager.save_sync(query, "Không khó, rất dễ học!", 10, 20, query_hash)
+                    manager.save_sync(
+                        query,
+                        "Không khó, rất dễ học!",
+                        10,
+                        20,
+                        query_hash,
+                        language=language,
+                        citations=[{"evidence_index": 1}],
+                        citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+                    )
 
                 # Chạy đồng thời request thứ 2 và quá trình hoàn tất của request thứ 1
                 async def mock_second_request():
-                    cached_data_2, lock_acquired_2 = await manager.get_or_lock(query)
+                    cached_data_2, lock_acquired_2 = await manager.get_or_lock(query, language=language)
                     return cached_data_2, lock_acquired_2
 
                 results = await asyncio.gather(
@@ -130,6 +138,49 @@ def test_semantic_cache_stampede_protection():
             asyncio.run(run_stampede_flow())
     finally:
         qdrant_manager._client = old_client
+
+
+@pytest.mark.anyio
+async def test_cache_is_exact_and_language_scoped():
+    mock_redis = MockRedis()
+    with patch("app.services.core.redis_service.redis_cache_service.redis", mock_redis), \
+         patch("app.core.qdrant.qdrant_manager.upsert_vector"), \
+         patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as mock_embed_provider:
+        provider = MagicMock()
+        provider.embed_text.return_value = [0.1] * 1536
+        mock_embed_provider.return_value = provider
+        manager = SemanticCacheManager()
+        query = "Python tốt ở điểm nào?"
+        query_hash = semantic_query_hash(query, "vi")
+
+        assert await manager.get_or_lock(query, language="vi") == (None, True)
+        manager.save_sync(
+            query,
+            "Python dễ đọc và có hệ sinh thái thư viện rộng.",
+            12,
+            14,
+            query_hash,
+            language="vi",
+            citations=[{"evidence_index": 1}],
+            citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+        )
+
+        cached, lock_acquired = await manager.get_or_lock(query, language="vi")
+        assert cached is not None
+        assert cached["language"] == "vi"
+        assert cached["citations"] == [{"evidence_index": 1}]
+        assert lock_acquired is False
+
+        # Same text in another requested language and merely similar questions miss.
+        english_cached, english_lock = await manager.get_or_lock(query, language="en")
+        assert english_cached is None
+        assert english_lock is True
+        similar_cached, similar_lock = await manager.get_or_lock(
+            "Python có ưu điểm gì?",
+            language="vi",
+        )
+        assert similar_cached is None
+        assert similar_lock is True
 
 
 def test_semantic_cache_cleanup_orphans():
@@ -206,40 +257,51 @@ async def test_semantic_cache_project_isolation():
             query = "Cấu hình mạng VPN thế nào?"
             project_a = str(uuid.uuid4())
             project_b = str(uuid.uuid4())
-            query_hash = blake3(query.encode("utf-8")).hexdigest()
+            language = "vi"
+            query_hash = semantic_query_hash(query, language)
+            cache_key_a, lock_key_a = manager._keys(query_hash, project_a, language)
+            _cache_key_b, lock_key_b = manager._keys(query_hash, project_b, language)
 
             # 1. Project A cache miss, acquire lock
             mock_search.return_value = [] # Không tìm thấy vector tương đồng cho Project A
-            cached_data_a, lock_a = await manager.get_or_lock(query, project_id=project_a)
+            cached_data_a, lock_a = await manager.get_or_lock(query, project_id=project_a, language=language)
             assert cached_data_a is None
             assert lock_a is True
 
             # Kiểm tra xem lock có chứa project_id của A
-            lock_key_a = f"semantic_lock:{project_a}:{query_hash}"
             assert mock_redis.exists(lock_key_a) == 1
 
             # 2. Lưu cache cho Project A
-            manager.save_sync(query, "Hướng dẫn VPN của dự án A", 10, 20, query_hash, project_id=project_a)
+            manager.save_sync(
+                query,
+                "Hướng dẫn VPN của dự án A",
+                10,
+                20,
+                query_hash,
+                project_id=project_a,
+                language=language,
+                citations=[{"evidence_index": 1}],
+                citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+            )
             assert mock_redis.exists(lock_key_a) == 0 # Đã nhả lock
-            cache_key_a = f"semantic_cache:{project_a}:{query_hash}"
             assert mock_redis.exists(cache_key_a) == 1 # Đã lưu cache
 
             # 3. Project B truy vấn cùng câu hỏi đó
             # Giả lập search_vectors trả về rỗng vì Qdrant filter project_id=project_b ngăn cản trả về cache của A
             mock_search.return_value = []
-            cached_data_b, lock_b = await manager.get_or_lock(query, project_id=project_b)
+            cached_data_b, lock_b = await manager.get_or_lock(query, project_id=project_b, language=language)
             
             # Project B phải bị cache miss và giành được lock mới của riêng nó
             assert cached_data_b is None
             assert lock_b is True
-            lock_key_b = f"semantic_lock:{project_b}:{query_hash}"
             assert mock_redis.exists(lock_key_b) == 1
 
             # 4. Khi search_vectors cho Project A, nó trả về thông tin Qdrant trỏ tới cache của A
             mock_search.return_value = [{"payload": {"redis_key": cache_key_a}, "score": 0.99}]
-            cached_data_a_hit, lock_a_hit = await manager.get_or_lock(query, project_id=project_a)
+            cached_data_a_hit, lock_a_hit = await manager.get_or_lock(query, project_id=project_a, language=language)
             assert cached_data_a_hit is not None
             assert cached_data_a_hit["content"] == "Hướng dẫn VPN của dự án A"
+            assert cached_data_a_hit["citations"] == [{"evidence_index": 1}]
             assert lock_a_hit is False
 
     finally:

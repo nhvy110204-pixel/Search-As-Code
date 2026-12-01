@@ -267,6 +267,7 @@ def test_search_qdrant_rerank_citation_and_project_scope(
         qdrant=qdrant,
     )
     monkeypatch.setattr("app.services.search.search_service.rerank_hits", lambda query, hits, top_k: hits[:top_k])
+    monkeypatch.setattr("app.services.search.search_service.settings.RERANKER_ENABLED", True)
 
     result = service.search_knowledge(
         SearchRequest(query="fixture", limit=5),

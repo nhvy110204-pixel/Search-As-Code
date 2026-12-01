@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .chat_message import ChatMessage
     from .chat_session import ChatSession
     from .user import User
+    from .sac_task import SACTask
 
 
 class ChatStreamRun(AIEntityMixin, Base):
@@ -38,11 +39,15 @@ class ChatStreamRun(AIEntityMixin, Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     time_to_first_delta_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    sac_task_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("sac_tasks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     user: Mapped["User"] = relationship("User")
     session: Mapped["ChatSession"] = relationship("ChatSession")
     user_message: Mapped[Optional["ChatMessage"]] = relationship("ChatMessage", foreign_keys=[user_message_id])
     assistant_message: Mapped[Optional["ChatMessage"]] = relationship("ChatMessage", foreign_keys=[assistant_message_id])
+    sac_task: Mapped[Optional["SACTask"]] = relationship("SACTask", back_populates="stream_run", uselist=False)
 
     __table_args__ = (
         Index("idx_chat_stream_runs_user_created", "user_id", "created_at"),

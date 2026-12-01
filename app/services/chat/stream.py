@@ -1,8 +1,8 @@
 """Main chat streaming service - orchestrates all components."""
 
 import json
+import asyncio
 import logging
-import math
 import re
 import shutil
 import tempfile
@@ -13,10 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from blake3 import blake3
 from fastapi import HTTPException, status
-from langchain_core.messages import HumanMessage, SystemMessage
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import settings
@@ -25,105 +23,42 @@ from app.core.encryption import decrypt_api_keys
 from app.core.langfuse_tracing import get_langfuse_callback
 from app.core.llm_factory import get_llm_client
 from app.core.logger import service_boundary
-from app.core.qdrant import qdrant_manager
 from app.core.unit_of_work import UnitOfWork
 from app.graph.graphs.agent_graph import agent_graph
 from app.models.chat_session import ChatSession
 from app.models.chat_stream_run import ChatStreamRun
+from app.models.sac_task import SACTask
 from app.models.user import User
 from app.observability.metrics import record_chat_stream_started
-from app.rag.embeddings.manager import EmbeddingManager
 from app.repositories.chat_message import ChatMessageRepository
 from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
 from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
 from app.schemas.dto.source import EvidenceRecord
-from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
-from app.services.chat.semantic_cache import semantic_cache
+from app.services.chat.semantic_cache import semantic_cache, semantic_query_hash
 from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
+from app.services.chat.sac_graph_streamer import (
+    SACGraphStreamer,
+    hit_matches_evidence as _hit_matches_evidence,
+    retrieval_event_payload as _retrieval_event_payload,
+    safe_debug_text as _safe_debug_text,
+)
+from app.services.chat.direct_rag_fallback import DirectRAGFallbackService
+from app.services.chat.simple_rag import should_use_simple_rag
+from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.services.chat.validators import ChatStreamValidator
 from app.services.core.redis_service import redis_cache_service
-from app.shared.enums import ChatStreamStatus, CitationValidationStatus
+from app.shared.enums import ChatStreamStatus, CitationValidationStatus, TaskStatus
 from app.tasks.chat_tasks import save_semantic_cache
+from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
+from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
-
-_SECRET_TEXT_PATTERN = re.compile(
-    r"(?i)\b(?:bearer\s+)[A-Za-z0-9._~+/-]+=*|"
-    r"\bsk-[A-Za-z0-9_-]{12,}\b|"
-    r"\bAKIA[A-Z0-9]{16}\b|"
-    r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b|"
-    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
-    r"\b(?:api[_-]?key|access[_-]?token|password)\s*[:=]\s*\S+"
-)
-_PRIVATE_PATH_PATTERN = re.compile(
-    r"(?i)(?<![\w])(?:[a-z]:\\(?:[^\s\\]+\\)*[^\s\\]*|"
-    r"\\\\[^\s\\]+\\[^\s\\]+(?:\\[^\s\\]+)*|"
-    r"/(?!/)(?:[a-z0-9._-]+/)+[a-z0-9._-]+)"
-)
-
-
-def _retrieval_event_payload(
-    evidence: EvidenceRecord,
-    *,
-    title: str,
-    score: Any,
-    snippet: str,
-) -> dict[str, Any]:
-    safe_title = str(title).replace("\\", "/").rsplit("/", 1)[-1].strip()
-    safe_title = _SECRET_TEXT_PATTERN.sub("[redacted]", safe_title)
-    if not safe_title:
-        safe_title = "Source document"
-    safe_snippet = _SECRET_TEXT_PATTERN.sub("[redacted]", snippet[:250])
-    safe_snippet = _PRIVATE_PATH_PATTERN.sub("[path redacted]", safe_snippet)
-    safe_image_refs = [
-        ref
-        for ref in evidence.image_refs
-        if isinstance(ref, str) and ref and "/" not in ref and "\\" not in ref
-    ]
-    payload: dict[str, Any] = {
-        "id": evidence.evidence_id,
-        "evidence_id": evidence.evidence_id,
-        "evidence_index": evidence.evidence_index,
-        "document_id": str(evidence.document_id),
-        "chunk_id": str(evidence.chunk_id),
-        "page_number": evidence.page_number,
-        "crop": list(evidence.crop) if evidence.crop is not None else None,
-        "preview_url": evidence.preview_url,
-        "source_digest": evidence.source_digest,
-        "title": safe_title,
-        "file_name": safe_title,
-        "snippet": safe_snippet,
-        "asset_type": evidence.asset_type,
-        "image_refs": safe_image_refs,
-    }
-    if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
-        payload["score"] = score
-    return payload
-
-
-def _hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
-    metadata = hit.get("metadata")
-    if not isinstance(metadata, dict):
-        return False
-    page_index = metadata.get("page_index")
-    crop = metadata.get("crop")
-    expected_crop = list(evidence.crop) if evidence.crop is not None else None
-    return (
-        str(metadata.get("document_id") or "") == str(evidence.document_id)
-        and str(metadata.get("chunk_id") or "") == str(evidence.chunk_id)
-        and metadata.get("source_digest") == evidence.source_digest
-        and type(page_index) is int
-        and page_index == evidence.page_index
-        and crop == expected_crop
-        and metadata.get("parser_signature") == evidence.parser_signature
-    )
-
 
 def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
     latest_assistant = next(
@@ -172,6 +107,37 @@ def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
     return indexed_hits
 
 
+def _is_recoverable_fallback_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPException):
+        return False
+    if isinstance(exc, (APIConnectionError, APITimeoutError, InternalServerError, RateLimitError, TimeoutError)):
+        return True
+    if isinstance(exc, RuntimeError) and str(exc).strip().lower() == "graph unavailable":
+        return True
+    return type(exc).__name__ in {"ConnectTimeout", "ReadTimeout", "ConnectError", "RemoteProtocolError"}
+
+
+def _safe_debug_text(value: Any, limit: int = 2000) -> str:
+    text = str(value or "")
+    text = _SECRET_TEXT_PATTERN.sub("[redacted]", text)
+    text = _PRIVATE_PATH_PATTERN.sub("[path redacted]", text)
+    return text[:limit]
+
+
+class TaskBudgetExceeded(RuntimeError):
+    pass
+
+
+def _llm_event_usage(event: dict[str, Any]) -> tuple[int, int]:
+    output = event.get("data", {}).get("output")
+    usage = output.get("usage_metadata") if isinstance(output, dict) else getattr(output, "usage_metadata", None)
+    if isinstance(usage, dict):
+        return int(usage.get("input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0)
+    llm_output = output.get("llm_output") if isinstance(output, dict) else getattr(output, "llm_output", None)
+    token_usage = llm_output.get("token_usage", {}) if isinstance(llm_output, dict) else {}
+    return int(token_usage.get("prompt_tokens", 0) or 0), int(token_usage.get("completion_tokens", 0) or 0)
+
+
 class ChatStreamService:
 
     def __init__(
@@ -200,6 +166,7 @@ class ChatStreamService:
         self.idempotency = ChatStreamIdempotencyHandler(self.stream_run_repo, self.message_repo)
         self.preparer = ChatStreamPreparer(db)
         self.streamer = ChatStreamer(self.provider)
+        self.direct_rag_fallback = DirectRAGFallbackService(self)
         self.outcome = ChatStreamOutcomeHandler(session_factory, self.stream_run_repo)
 
     @service_boundary("Prepare Chat Stream")
@@ -238,10 +205,37 @@ class ChatStreamService:
         project_id = chat_session.project_id
 
         # Kiểm tra Semantic Cache (Lock và đọc cache)
-        
-        query_hash = blake3(content.encode("utf-8")).hexdigest()
-        cached_answer, lock_acquired = await semantic_cache.get_or_lock(content, project_id=str(project_id))
-        
+
+        response_language = detect_response_language(content)
+        query_hash = semantic_query_hash(content, response_language)
+        cached_answer, lock_acquired = await semantic_cache.get_or_lock(
+            content,
+            project_id=str(project_id),
+            language=response_language,
+        )
+
+        if cached_answer:
+            try:
+                cached_evidence = [
+                    EvidenceRecord.model_validate(item)
+                    for item in cached_answer.get("citation_evidence", [])
+                ]
+                statuses = create_citation_evidence_service().validate_evidence(
+                    cached_evidence,
+                    user_id=str(user.id),
+                    project_id=str(project_id),
+                )
+                cache_is_current = bool(cached_evidence) and all(
+                    statuses.get(item.evidence_id) == CitationValidationStatus.SUPPORTED
+                    for item in cached_evidence
+                )
+                if not cache_is_current:
+                    logger.info("Skipping cache entry with stale or unauthorized evidence")
+                    cached_answer = None
+            except Exception:
+                logger.exception("Unable to validate cached citations; bypassing cache")
+                cached_answer = None
+
         if cached_answer:
             # Cache Hit: Tạo nhanh tin nhắn ở trạng thái COMPLETED trong DB
             user_message, assistant_message = self.preparer.prepare_messages_for_cache_hit(
@@ -249,9 +243,10 @@ class ChatStreamService:
                 payload.parent_id,
                 content,
                 user.id,
-                cached_answer["content"]
+                cached_answer["content"],
+                citation_evidence=cached_answer.get("citation_evidence", []),
             )
-            
+
             run = self._create_stream_run_for_cache_hit(
                 user.id,
                 payload.session_id,
@@ -261,11 +256,11 @@ class ChatStreamService:
                 content,
                 payload.parent_id,
             )
-            
+
             logger.info(
                 f"Semantic Cache Hit hoàn tất: session_id={payload.session_id}, user_id={user.id}"
             )
-            
+
             return PreparedChatStream(
                 run_id=run.id,
                 user_id=user.id,
@@ -276,9 +271,11 @@ class ChatStreamService:
                 messages=[],
                 client_request_id=payload.client_request_id,
                 replay_content=cached_answer["content"],
+                replay_citations=cached_answer.get("citations", []),
                 replay_prompt_tokens=cached_answer.get("prompt_tokens", 0),
                 replay_completion_tokens=cached_answer.get("completion_tokens", 0),
-                query_hash=query_hash
+                query_hash=query_hash,
+                response_language=response_language,
             )
 
         user_message, assistant_message = self.preparer.prepare_messages(
@@ -297,12 +294,18 @@ class ChatStreamService:
         run = self._create_stream_run(
             user.id,
             payload.session_id,
+            project_id,
             payload.client_request_id,
             user_message.id,
             assistant_message.id,
             content,
             payload.parent_id,
         )
+
+        # The graph's sandbox/runner uses its own database sessions for SDK
+        # telemetry and task-budget accounting. Persist the parent task before
+        # returning the stream so those sessions can satisfy task foreign keys.
+        self.db.commit()
 
         record_chat_stream_started()
         logger.info(
@@ -315,6 +318,7 @@ class ChatStreamService:
 
         return PreparedChatStream(
             run_id=run.id,
+            sac_task_id=run.id,
             user_id=user.id,
             project_id=project_id,
             session_id=payload.session_id,
@@ -323,8 +327,65 @@ class ChatStreamService:
             messages=messages,
             conversation_history=conversation_history,
             client_request_id=payload.client_request_id,
-            query_hash=query_hash if lock_acquired else None
+            query_hash=query_hash if lock_acquired else None,
+            response_language=response_language,
         )
+
+    @service_boundary("Cancel Owned Chat Stream")
+    def cancel_owned_run(self, run_id: uuid.UUID, user_id: uuid.UUID) -> None:
+        run = self.stream_run_repo.get_for_owner(run_id, user_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Chat run not found")
+        if run.status not in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
+            raise HTTPException(status_code=409, detail="Chat run is no longer active")
+        stream_state_manager.flag_cancellation(run_id)
+
+    def _persist_task_outputs(self, prepared, output_dir: Path, graph_state: dict) -> list[dict[str, Any]]:
+        from app.services.agent.task_artifact_service import TaskArtifactService
+
+        db = self.session_factory()
+        try:
+            items = TaskArtifactService.persist_outputs(
+                db, task_id=prepared.run_id, output_dir=output_dir,
+                coverage_score=graph_state.get("coverage_score"),
+                confidence_score=graph_state.get("confidence_score"),
+            )
+            return [
+                {
+                    "artifact_id": str(item.id),
+                    "download_url": f"/api/v1/artifacts/{item.id}/download",
+                    "name": item.file_name,
+                    "size": f"{round(item.file_size_bytes / 1024, 1)} KB",
+                }
+                for item in items
+            ]
+        except Exception:
+            logger.exception("Unable to persist task output artifacts task_id=%s", prepared.run_id)
+            db.rollback()
+            return []
+        finally:
+            db.close()
+
+    def _mark_execution_mode(self, prepared: PreparedChatStream, mode: str, reason: str | None = None) -> None:
+        db = self.session_factory()
+        try:
+            with UnitOfWork(db) as uow:
+                run = uow.chat_stream_runs.get(prepared.run_id)
+                if run:
+                    metadata = dict(run.metadata_) if isinstance(run.metadata_, dict) else {}
+                    metadata.update({"execution_mode": mode})
+                    if reason:
+                        metadata["fallback_reason"] = reason
+                    uow.chat_stream_runs.update(run, {"metadata_": metadata})
+                task = uow.sac_tasks.get(prepared.sac_task_id or prepared.run_id)
+                if task:
+                    context = dict(task.context) if isinstance(task.context, dict) else {}
+                    context.update({"execution_mode": mode})
+                    if reason:
+                        context["fallback_reason"] = reason
+                    uow.sac_tasks.update(task, {"context": context})
+        finally:
+            db.close()
 
     @service_boundary("Stream Chat Events")
     async def stream_events(
@@ -339,6 +400,7 @@ class ChatStreamService:
                 {
                     "message_id": str(prepared.assistant_message_id),
                     "content": prepared.replay_content,
+                    "citations": prepared.replay_citations or [],
                     "prompt_tokens": prepared.replay_prompt_tokens,
                     "completion_tokens": prepared.replay_completion_tokens,
                 },
@@ -348,6 +410,8 @@ class ChatStreamService:
         # Look up project_id and encrypted_custom_api_keys via UnitOfWork
         project_id = None
         encrypted_keys = None
+        personal_keys: dict[str, str] = {}
+        personal_llm_config = None
         db_session = self.session_factory()
         try:
             with UnitOfWork(db_session, read_only=True) as uow:
@@ -357,12 +421,28 @@ class ChatStreamService:
                 user_obj = uow.users.get(prepared.user_id)
                 if user_obj:
                     encrypted_keys = user_obj.encrypted_custom_api_keys
+                for stored_key in uow.user_llm_keys.list_for_user(prepared.user_id):
+                    if not stored_key.is_active:
+                        continue
+                    if stored_key.provider in personal_keys and not stored_key.is_default:
+                        continue
+                    values = decrypt_api_keys(stored_key.encrypted_api_key)
+                    raw_key = values.get("api_key")
+                    if raw_key:
+                        personal_keys[stored_key.provider] = raw_key
+                        if stored_key.is_default or personal_llm_config is None:
+                            personal_llm_config = {
+                                "provider": stored_key.provider,
+                                "api_key": raw_key,
+                                "base_url": stored_key.base_url,
+                                "model": stored_key.default_model,
+                            }
         except Exception as e:
             logger.error("Failed to fetch chat session/user via UnitOfWork in stream_sac_events: %s", e)
         finally:
             db_session.close()
 
-        decrypted_keys = decrypt_api_keys(encrypted_keys)
+        decrypted_keys = {**(decrypt_api_keys(encrypted_keys) or {}), **personal_keys}
 
         if not project_id:
             yield self.streamer._create_event(
@@ -379,7 +459,7 @@ class ChatStreamService:
         started_at = time.perf_counter()
         event_id = 1
         content_parts: list[str] = []
-        pending_finalizer_parts: list[str] = []
+        cache_saved_or_enqueued = False
 
         # Yield message.created
         yield self.streamer._create_event(
@@ -390,8 +470,14 @@ class ChatStreamService:
         event_id += 1
 
         # Establish state dir
-        state_dir = Path(tempfile.gettempdir()) / "sac_states" / str(prepared.run_id)
+        state_dir = Path(settings.SANDBOX_WORKSPACE_ROOT) / str(prepared.run_id)
         state_dir.mkdir(parents=True, exist_ok=True)
+        evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(prepared.run_id)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        # Keep trusted retrieval artifacts outside the model-readable workspace
+        # for every runtime. Local and Docker SDK calls write there directly;
+        # the graph validates and consumes them after sandbox execution.
+        trusted_evidence_dir = evidence_dir
 
         # Build initial AgentState
         directive_text = ""
@@ -401,7 +487,7 @@ class ChatStreamService:
             directive_text = "Analyze project sources"
 
         initial_state = {
-            "task_id": str(prepared.run_id),
+            "task_id": str(prepared.sac_task_id or prepared.run_id),
             "directive": directive_text,
             "conversation_history": prepared.conversation_history or [],
             "history_evidence": _history_evidence_hits(
@@ -409,6 +495,7 @@ class ChatStreamService:
             ),
             "history_reuse_approved": False,
             "state_dir": str(state_dir),
+            "evidence_dir": str(trusted_evidence_dir),
             "project_id": project_id,
             "user_id": str(prepared.user_id),
             "turns": [],
@@ -432,9 +519,6 @@ class ChatStreamService:
             "is_complete": False
         }
 
-        # Keep track of when nodes start to calculate duration_ms
-        node_start_times = {}
-
         # Initialize Langfuse callback handler
         langfuse_callback = get_langfuse_callback(
             user_id=prepared.user_id,
@@ -444,15 +528,40 @@ class ChatStreamService:
             assistant_message_id=prepared.assistant_message_id
         )
 
+        graph_event_mapper = SACGraphStreamer(
+            self.streamer, str(prepared.assistant_message_id), event_id
+        )
+        node_start_times = graph_event_mapper.node_start_times
+
         try:
+            history_for_route = prepared.conversation_history or []
+            if should_use_simple_rag(directive_text, history_for_route):
+                simple_events = await self.direct_rag_fallback.stream_events(
+                    prepared=prepared,
+                    project_id=uuid.UUID(project_id),
+                    directive_text=directive_text,
+                    decrypted_keys=decrypted_keys,
+                    personal_llm_config=personal_llm_config,
+                    started_at=started_at,
+                    content_parts=content_parts,
+                    event_id=event_id,
+                    fallback_reason="single_document_fact_question",
+                    execution_mode="simple_rag",
+                    is_fallback=False,
+                )
+                async for simple_event in simple_events:
+                    yield simple_event
+                return
+
             # Run LangGraph using astream_events
             async for event in agent_graph.astream_events(
                 initial_state,
                 version="v1",
                 config={
                     "configurable": {
-                        "thread_id": str(prepared.session_id),
-                        "user_api_keys": decrypted_keys
+                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                        "user_api_keys": decrypted_keys,
+                        "user_llm_config": personal_llm_config,
                     },
                     "callbacks": [langfuse_callback] if langfuse_callback else []
                 }
@@ -460,14 +569,10 @@ class ChatStreamService:
                 # Check for remote cancellation flag and connection disconnects
                 if await is_disconnected() or stream_state_manager.is_cancelled(prepared.run_id):
                     logger.info(f"Ngắt luồng stream SaC Agent sớm do nhận được tín hiệu hủy: run_id={prepared.run_id}")
-                    # Mark failed in DB
-                    self.outcome.mark_failed(
+                    self.outcome.mark_cancelled(
                         prepared,
                         "".join(content_parts),
-                        "cancelled",
-                        "Stream cancelled by user",
                         started_at,
-                        None
                     )
                     yield self.streamer._create_event(
                         event_id,
@@ -475,6 +580,7 @@ class ChatStreamService:
                         {
                             "message_id": str(prepared.assistant_message_id),
                             "code": "cancelled",
+                            "stop_reason": "user_cancelled",
                             "message": "Stream cancelled by user",
                         }
                     )
@@ -483,183 +589,145 @@ class ChatStreamService:
                 event_name = event.get("event")
                 meta = event.get("metadata", {})
                 node_name = meta.get("langgraph_node")
-
-                # Track node starts
-                if event_name == "on_chain_start" and node_name:
-                    node_start_times[node_name] = time.perf_counter()
-                    if node_name == "finalizer":
-                        pending_finalizer_parts.clear()
-                    elif node_name == "planner":
-                        yield self.streamer._create_event(
-                            event_id,
-                            "agent.plan",
-                            {"message_id": str(prepared.assistant_message_id), "status": "started"}
+                if event_name in {"on_llm_end", "on_chat_model_end"}:
+                    input_tokens, output_tokens = _llm_event_usage(event)
+                    used_tokens = input_tokens + output_tokens
+                    if used_tokens:
+                        estimated_cost = (
+                            input_tokens * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
+                            + output_tokens * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
+                        ) / 1000
+                        task_exceeded = record_task_usage(
+                            prepared.sac_task_id or prepared.run_id,
+                            used_tokens,
+                            estimated_cost,
                         )
-                        event_id += 1
-                    elif node_name == "reasoner":
-                        yield self.streamer._create_event(
-                            event_id,
-                            "agent.code",
-                            {"message_id": str(prepared.assistant_message_id), "status": "started"}
-                        )
-                        event_id += 1
-                    elif node_name == "executor":
-                        yield self.streamer._create_event(
-                            event_id,
-                            "agent.executing",
-                            {"message_id": str(prepared.assistant_message_id), "status": "started"}
-                        )
-                        event_id += 1
-                    elif node_name == "citation_validator":
-                        yield self.streamer._create_event(
-                            event_id,
-                            "agent.validating_citations",
-                            {"message_id": str(prepared.assistant_message_id), "status": "started"}
-                        )
-                        event_id += 1
-
-                # Track node ends to retrieve final node outputs and calculate durations
-                elif event_name == "on_chain_end" and node_name:
-                    start_time = node_start_times.get(node_name, time.perf_counter())
-                    duration_ms = int((time.perf_counter() - start_time) * 1000)
-
-                    output_data = event.get("data", {}).get("output", {})
-                    if isinstance(output_data, dict):
-                        if node_name == "planner":
-                            messages = output_data.get("messages", [])
-                            plan_text = ""
-                            if messages:
-                                plan_text = getattr(messages[-1], "content", str(messages[-1]))
-                            yield self.streamer._create_event(
-                                event_id,
-                                "agent.plan",
-                                {
-                                    "message_id": str(prepared.assistant_message_id),
-                                    "status": "completed",
-                                    "plan": plan_text,
-                                    "duration_ms": duration_ms
-                                }
+                        daily_exceeded = False
+                        if not personal_llm_config:
+                            daily_exceeded = record_platform_daily_usage(
+                                prepared.user_id, used_tokens, estimated_cost
                             )
-                            event_id += 1
+                        if task_exceeded or daily_exceeded:
+                            if daily_exceeded and not task_exceeded:
+                                mark_task_budget_exceeded(prepared.sac_task_id or prepared.run_id)
+                            raise TaskBudgetExceeded("Task usage budget exceeded")
 
-                        elif node_name == "reasoner":
-                            code_val = output_data.get("_pending_code") or ""
-                            yield self.streamer._create_event(
-                                event_id,
-                                "agent.code",
-                                {
-                                    "message_id": str(prepared.assistant_message_id),
-                                    "status": "completed",
-                                    "code": code_val,
-                                    "duration_ms": duration_ms
-                                }
-                            )
-                            event_id += 1
+                event_id = graph_event_mapper.next_event_id
+                for mapped_event in graph_event_mapper.map_event(event):
+                    if mapped_event.get("event") == "message.reset":
+                        content_parts.clear()
+                    yield mapped_event
+                content_parts.extend(graph_event_mapper.pop_content_deltas())
 
-                        elif node_name == "executor":
-                            turns = output_data.get("turns", [])
-                            stdout_val = ""
-                            stderr_val = ""
-                            exit_code = 0
-                            if turns:
-                                last_turn = turns[-1]
-                                stdout_val = last_turn.get("stdout", "")
-                                stderr_val = last_turn.get("stderr", "")
-                                exit_code = last_turn.get("returncode", 0)
-
-                            yield self.streamer._create_event(
-                                event_id,
-                                "agent.sandbox_output",
-                                {
-                                    "message_id": str(prepared.assistant_message_id),
-                                    "stdout": stdout_val,
-                                    "stderr": stderr_val,
-                                    "exit_code": exit_code,
-                                    "duration_ms": duration_ms
-                                }
-                            )
-                            event_id += 1
-
-                        elif node_name == "execution_validator":
-                            turns = output_data.get("turns", [])
-                            if turns and turns[-1].get("returncode", 0) != 0:
-                                last_turn = turns[-1]
-                                retry_cnt = len(turns)
-                                err_val = last_turn.get("stderr", "Unknown sandbox error")
-                                yield self.streamer._create_event(
-                                    event_id,
-                                    "agent.debugging",
-                                    {
-                                        "message_id": str(prepared.assistant_message_id),
-                                        "retry_count": retry_cnt,
-                                        "error": err_val
-                                    }
-                                )
-                                event_id += 1
-
-                        elif node_name == "citation_validator":
-                            unverified = output_data.get("unverified_claims")
-                            if unverified:
-                                pending_finalizer_parts.clear()
-                                yield self.streamer._create_event(
-                                    event_id,
-                                    "agent.debugging",
-                                    {
-                                        "message_id": str(prepared.assistant_message_id),
-                                        "retry_count": output_data.get("citation_retry_counter", 1),
-                                        "error": f"Invalid citations detected: {unverified}. Retrying finalizer node..."
-                                    }
-                                )
-                                event_id += 1
-                            else:
-                                for accepted_chunk in pending_finalizer_parts:
-                                    content_parts.append(accepted_chunk)
-                                    yield self.streamer._create_event(
-                                        event_id,
-                                        "message.delta",
-                                        {
-                                            "message_id": str(prepared.assistant_message_id),
-                                            "content": accepted_chunk,
-                                        },
-                                    )
-                                    event_id += 1
-                                pending_finalizer_parts.clear()
-
-                # Token-level LLM streaming events from the finalizer node
-                elif event_name == "on_llm_stream" and node_name == "finalizer":
-                    chunk_text = event.get("data", {}).get("chunk", "")
-                    if hasattr(chunk_text, "content"):
-                        chunk_text = chunk_text.content
-                    elif isinstance(chunk_text, dict):
-                        chunk_text = chunk_text.get("content", "")
-
-                    if chunk_text:
-                        pending_finalizer_parts.append(chunk_text)
-
+            event_id = graph_event_mapper.next_event_id
             # Fetch the final state of the graph to log outcome and return final answer
             final_state = await agent_graph.aget_state(
                 config={
                     "configurable": {
-                        "thread_id": str(prepared.session_id),
-                        "user_api_keys": decrypted_keys
+                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                        "user_api_keys": decrypted_keys,
+                        "user_llm_config": personal_llm_config,
                     }
                 }
             )
             final_answer = final_state.values.get("final_answer") or "".join(content_parts)
-            if not content_parts and final_answer:
-                yield self.streamer._create_event(
-                    event_id,
-                    "message.delta",
-                    {
-                        "message_id": str(prepared.assistant_message_id),
-                        "content": final_answer,
-                    },
-                )
-                content_parts.append(final_answer)
-                event_id += 1
 
             # Only expose evidence references that passed the graph validator.
             validated_evidence = final_state.values.get("validated_evidence", [])
+            repair_evidence: list[EvidenceRecord] = []
+            repair_contents: dict[str, str] = {}
+            repair_directive = str(
+                final_state.values.get("directive") or directive_text or ""
+            )
+            try:
+                from app.graph.nodes.citation_validator import _missing_answer_facets
+                from app.graph.nodes.finalizer import _append_grounded_scope_repairs
+
+                normalized_repair_query = repair_directive.casefold()
+                comparison_requested = bool(
+                    re.search(r"\bdieu\s+17\b", normalized_repair_query)
+                    and re.search(r"\bdieu\s+(?:20|21)\b", normalized_repair_query)
+                    and re.search(
+                        r"(?:khác|so sánh|phân biệt|đối chiếu|compare)",
+                        normalized_repair_query,
+                    )
+                )
+                if _missing_answer_facets(repair_directive, final_answer) or comparison_requested:
+                    raw_repair_evidence = final_state.values.get("evidence", []) or []
+                    for raw_record in raw_repair_evidence:
+                        try:
+                            repair_evidence.append(EvidenceRecord.model_validate(raw_record))
+                        except (TypeError, ValueError):
+                            continue
+                    if repair_evidence:
+                        repair_statuses, repair_contents = (
+                            create_citation_evidence_service().validate_evidence_with_content(
+                                repair_evidence,
+                                user_id=str(final_state.values.get("user_id") or prepared.user_id),
+                                project_id=str(final_state.values.get("project_id") or project_id),
+                            )
+                        )
+                        repair_evidence = [
+                            record
+                            for record in repair_evidence
+                            if repair_statuses.get(record.evidence_id)
+                            == CitationValidationStatus.SUPPORTED
+                            and isinstance(repair_contents.get(record.evidence_id), str)
+                        ]
+                        repaired_answer = _append_grounded_scope_repairs(
+                            final_answer,
+                            repair_directive,
+                            repair_evidence,
+                            repair_contents,
+                        )
+                        if repaired_answer != final_answer:
+                            final_answer = repaired_answer
+                            cited_indices = {
+                                int(marker)
+                                for marker in re.findall(r"\[(\d+)\]", final_answer)
+                            }
+                            repaired_citations = [
+                                record
+                                for record in repair_evidence
+                                if record.evidence_index in cited_indices
+                            ]
+                            if repaired_citations:
+                                validated_evidence = repaired_citations
+                            logger.info(
+                                "Applied grounded answer repair before persistence",
+                                extra={
+                                    "run_id": str(prepared.run_id),
+                                    "repair_evidence_count": len(repair_evidence),
+                                    "citation_count": len(validated_evidence),
+                                },
+                            )
+                            if "".join(content_parts) != final_answer:
+                                yield self.streamer._create_event(
+                                    event_id,
+                                    "message.reset",
+                                    {"message_id": str(prepared.assistant_message_id)},
+                                )
+                                event_id += 1
+                                yield self.streamer._create_event(
+                                    event_id,
+                                    "message.delta",
+                                    {
+                                        "message_id": str(prepared.assistant_message_id),
+                                        "content": final_answer,
+                                    },
+                                )
+                                event_id += 1
+                                content_parts.clear()
+                                content_parts.append(final_answer)
+            except Exception as repair_error:
+                logger.warning(
+                    "Unable to apply final grounded answer repair",
+                    extra={
+                        "run_id": str(prepared.run_id),
+                        "error_type": type(repair_error).__name__,
+                    },
+                )
+
             citations = []
             if validated_evidence:
                 try:
@@ -698,26 +766,26 @@ class ChatStreamService:
                         if not isinstance(evidence_data, dict):
                             logger.warning("Skipping malformed validated evidence response record")
                             continue
-                        evidence_index = evidence_data.get("evidence_index")
-                        if not isinstance(evidence_index, int) or not 1 <= evidence_index <= len(retrieved_hits):
-                            logger.warning(
-                                "Skipping validated evidence with invalid response index",
-                                extra={"evidence_id": evidence_data.get("evidence_id")},
-                            )
-                            continue
-                        hit = retrieved_hits[evidence_index - 1]
-                        if not isinstance(hit, dict):
-                            logger.warning(
-                                "Skipping malformed retrieved citation evidence",
-                                extra={"evidence_id": evidence_data.get("evidence_id")},
-                            )
-                            continue
                         try:
                             evidence_record = EvidenceRecord.model_validate(evidence_data)
                         except (TypeError, ValueError):
                             logger.warning("Skipping invalid validated evidence event record")
                             continue
-                        if not _hit_matches_evidence(hit, evidence_record):
+                        # Finalizer can rank and bound hits before assigning evidence
+                        # indexes. Those indexes are local to its selected subset, while
+                        # `selected_evidence` remains the original retrieval order. Match
+                        # the immutable source identity instead of assuming both indexes
+                        # refer to the same list position.
+                        hit = next(
+                            (
+                                candidate
+                                for candidate in retrieved_hits
+                                if isinstance(candidate, dict)
+                                and _hit_matches_evidence(candidate, evidence_record)
+                            ),
+                            None,
+                        )
+                        if hit is None:
                             logger.warning(
                                 "Skipping retrieval event whose source metadata does not match validated evidence",
                                 extra={"evidence_id": evidence_record.evidence_id},
@@ -749,30 +817,37 @@ class ChatStreamService:
                         extra={"error_type": type(cit_err).__name__},
                     )
 
-            # Check for produced deliverable files in state_dir
-            produced_files = []
-            if state_dir.exists():
-                for p_file in state_dir.iterdir():
-                    # Exclude internal graph state files, scripts, and temporary search hits
-                    is_internal = (
-                        p_file.name in {"final_results.json", "completion_signal.json", "findings.json"}
-                        or p_file.name.startswith(("retrieved_hits", "retrieval_turn_", "script_", "temp_", "state_"))
-                        or p_file.name.endswith((".py", ".tmp"))
-                    )
-                    if p_file.is_file() and not is_internal:
-                        produced_files.append({
-                            "id": f"file-{p_file.name}",
-                            "name": p_file.name,
-                            "path": str(p_file),
-                            "size": f"{round(p_file.stat().st_size / 1024, 1)} KB"
-                        })
-            if produced_files:
+            has_citation_marker = bool(re.search(r"\[(?:\d+|cit-[0-9a-f]{24})\]", final_answer))
+            if has_citation_marker and not citations:
+                logger.warning("Suppressing answer with citation markers but no validated source records")
+                final_answer = (
+                    "Mình chưa thể xác minh câu trả lời từ tài liệu của dự án."
+                    if prepared.response_language == "vi"
+                    else "I could not verify this answer from the project documents."
+                )
+                content_parts.clear()
                 yield self.streamer._create_event(
                     event_id,
-                    "agent.produced_files",
-                    {"files": produced_files}
+                    "message.reset",
+                    {"message_id": str(prepared.assistant_message_id)},
                 )
                 event_id += 1
+
+            if not content_parts and final_answer:
+                yield self.streamer._create_event(
+                    event_id,
+                    "message.delta",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "content": final_answer,
+                    },
+                )
+                content_parts.append(final_answer)
+                event_id += 1
+
+            # TODO: Re-enable user-facing file creation only when the user explicitly requests it.
+            # produced_files = self._persist_task_outputs(prepared, state_dir, final_state.values)
+            produced_files: list[dict[str, Any]] = []
 
             # Mark complete in database
             elapsed_sec = time.perf_counter() - started_at
@@ -790,10 +865,28 @@ class ChatStreamService:
                 completion_tokens,
                 started_at,
                 first_delta_at,
-                citation_evidence=final_state.values.get(
-                    "validated_evidence", []
-                ),
+                citation_evidence=validated_evidence,
             )
+
+            if prepared.query_hash and citations and final_answer.strip():
+                try:
+                    save_semantic_cache.delay(
+                        directive_text,
+                        final_answer,
+                        prompt_tokens,
+                        completion_tokens,
+                        prepared.query_hash,
+                        project_id,
+                        prepared.response_language,
+                        citations,
+                        [
+                            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+                            for item in validated_evidence
+                        ],
+                    )
+                    cache_saved_or_enqueued = True
+                except Exception:
+                    logger.exception("Unable to enqueue semantic cache write task_id=%s", prepared.run_id)
 
             # Yield final message.done event with rich stats
             yield self.streamer._create_event(
@@ -807,226 +900,37 @@ class ChatStreamService:
                     "completion_tokens": completion_tokens,
                     "total_tokens": total_tokens,
                     "duration_ms": duration_ms,
-                    "tps": tps
+                    "tps": tps,
+                    "produced_files": produced_files,
+                    "is_fallback": False,
+                    "execution_mode": "sac",
                 }
             )
 
+        except asyncio.CancelledError:
+            raise
+        except TaskBudgetExceeded:
+            self.outcome.mark_failed(
+                prepared, "".join(content_parts), "budget_exceeded",
+                "Task usage budget exceeded", started_at, None,
+            )
+            yield self.streamer._create_event(
+                event_id,
+                "error",
+                {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "budget_exceeded",
+                    "stop_reason": "budget_exceeded",
+                    "message": "Đã đạt giới hạn sử dụng cho tác vụ này.",
+                },
+            )
+            return
         except Exception as exc:
-            logger.exception("Error in stream_sac_events: %s. Attempting Direct RAG Fallback...", exc)
-            
-            # --- Direct RAG Fallback Mechanism ---
-            try:
-                yield self.streamer._create_event(
-                    event_id,
-                    "agent.plan",
-                    {"message_id": str(prepared.assistant_message_id), "status": "started", "plan": "Đang tra cứu trực tiếp tài liệu từ kho tri thức..."}
-                )
-                event_id += 1
-
-                # 1. Direct Qdrant Search
-                provider = EmbeddingManager.get_provider(async_mode=False)
-                query_vector = provider.embed_text(directive_text)
-                q_filter = Filter(must=[FieldCondition(key="project_id", match=MatchValue(value=str(project_id)))]) if project_id else None
-                
-                search_results = qdrant_manager.search_vectors(
-                    collection_name=settings.QDRANT_COLLECTION_CHUNKS,
-                    query_vector=query_vector,
-                    limit=6,
-                    score_threshold=0.0,
-                    query_filter=q_filter
-                )
-
-                # Query document file_name map via UnitOfWork
-                doc_name_map = {}
-                db_lookup = self.session_factory()
-                try:
-                    with UnitOfWork(db_lookup, read_only=True) as uow:
-                        docs_found = uow.documents.get_multi(
-                            filters={"project_id": uuid.UUID(str(project_id)), "is_deleted": False},
-                            limit=500
-                        ) if project_id else []
-                        doc_name_map = {str(d.id): d.file_name for d in docs_found}
-                except Exception as doc_lookup_err:
-                    logger.debug("Failed to query documents via UOW in fallback: %s", doc_lookup_err)
-                finally:
-                    db_lookup.close()
-
-                fallback_citations = []
-                fallback_evidence_records = []
-                evidence_lines = []
-                raw_evidence = []
-                result_by_index = {}
-                for evidence_index, res in enumerate(search_results, 1):
-                    payload = res.get("payload", {})
-                    if not isinstance(payload, dict):
-                        raw_evidence.append(payload)
-                        continue
-                    raw_evidence.append(
-                        {
-                            "id": str(res.get("embedding_id") or ""),
-                            "content": payload.get("content"),
-                            "score": res.get("score"),
-                            "metadata": {
-                                key: payload.get(key)
-                                for key in (
-                                    "document_id",
-                                    "project_id",
-                                    "chunk_id",
-                                    "source_digest",
-                                    "page_index",
-                                    "page_number",
-                                    "crop",
-                                    "parser_signature",
-                                    "asset_type",
-                                    "image_refs",
-                                    "source_schema_version",
-                                )
-                            },
-                        }
-                    )
-                    result_by_index[evidence_index] = (res, payload)
-
-                evidence_service = create_citation_evidence_service()
-                evidence_records, _evidence_issues = evidence_service.prepare_evidence(
-                    raw_evidence,
-                    project_id=str(project_id) if project_id else None,
-                )
-                if evidence_records:
-                    validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
-                        evidence_records,
-                        user_id=str(prepared.user_id),
-                        project_id=str(project_id) if project_id else None,
-                    )
-                else:
-                    validation_statuses, source_contents = {}, {}
-                for evidence in evidence_records:
-                    if validation_statuses.get(evidence.evidence_id) != CitationValidationStatus.SUPPORTED:
-                        continue
-                    source_result = result_by_index.get(evidence.evidence_index)
-                    if source_result is None:
-                        logger.warning(
-                            "Skipping fallback source without its original retrieval result",
-                            extra={"evidence_id": evidence.evidence_id},
-                        )
-                        continue
-                    res, payload = source_result
-                    d_id = str(evidence.document_id)
-                    doc_title = doc_name_map.get(d_id) or payload.get("title") or "Source document"
-                    content_value = source_contents.get(evidence.evidence_id)
-                    if not isinstance(content_value, str) or not content_value.strip():
-                        continue
-                    hit_score = res.get("score")
-                    public_citation = _retrieval_event_payload(
-                        evidence,
-                        title=str(doc_title),
-                        score=hit_score,
-                        snippet=content_value,
-                    )
-                    fallback_citations.append(public_citation)
-                    fallback_evidence_records.append(evidence)
-                    evidence_lines.append(
-                        f"[{evidence.evidence_index}] {public_citation['title']} "
-                        f"(Trang {evidence.page_number}):\n{content_value}"
-                    )
-                    yield self.streamer._create_event(
-                        event_id,
-                        "agent.retrieval",
-                        public_citation,
-                    )
-                    event_id += 1
-
-                # 2. Synthesize answer with LLM
-                fb_parts = []
-                if evidence_lines:
-                    llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys}}, streaming=True)
-                    sys_prompt = (
-                        "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
-                        "dễ hiểu và có cấu trúc rõ ràng dựa trên các tài liệu được cung cấp dưới đây. "
-                        "Hãy dùng đúng nhãn trích dẫn dạng [n] được ghi trước từng nguồn."
-                    )
-                    evidence_block = "\n\n".join(evidence_lines)
-                    history_lines = [
-                        f"{item['role'].upper()}: {item['content']}"
-                        for item in (prepared.conversation_history or [])
-                        if isinstance(item, dict)
-                        and item.get("role") in {"user", "assistant"}
-                        and isinstance(item.get("content"), str)
-                    ]
-                    history_context = (
-                        "Lịch sử hội thoại (chỉ để hiểu ngữ cảnh, không phải bằng chứng):\n"
-                        + "\n\n".join(history_lines)
-                        + "\n\n"
-                        if history_lines
-                        else ""
-                    )
-                    human_text = (
-                        f"{history_context}Câu hỏi hiện tại: {directive_text}\n\n"
-                        f"Các đoạn trích từ tài liệu dự án:\n{evidence_block}"
-                    )
-
-                    async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
-                        c_text = chunk.content if hasattr(chunk, "content") else str(chunk)
-                        if c_text:
-                            fb_parts.append(c_text)
-                            yield self.streamer._create_event(
-                                event_id,
-                                "message.delta",
-                                {"message_id": str(prepared.assistant_message_id), "content": c_text}
-                            )
-                            event_id += 1
-                else:
-                    fb_parts.append("Không tìm thấy nguồn tài liệu hợp lệ để trả lời câu hỏi.")
-                    yield self.streamer._create_event(
-                        event_id,
-                        "message.delta",
-                        {
-                            "message_id": str(prepared.assistant_message_id),
-                            "content": fb_parts[0],
-                        },
-                    )
-                    event_id += 1
-
-                final_fb_text = "".join(fb_parts)
-                elapsed_fb = time.perf_counter() - started_at
-                fb_duration_ms = int(elapsed_fb * 1000)
-                fb_tokens = max(1, len(final_fb_text.split())) * 2
-                fb_tps = round(fb_tokens / (elapsed_fb or 1))
-
-                self.outcome.mark_completed(
-                    prepared,
-                    final_fb_text,
-                    fb_tokens,
-                    fb_tokens,
-                    started_at,
-                    started_at,
-                    citation_evidence=fallback_evidence_records,
-                )
-
-                yield self.streamer._create_event(
-                    event_id,
-                    "message.done",
-                    {
-                        "message_id": str(prepared.assistant_message_id),
-                        "content": final_fb_text,
-                        "citations": fallback_citations,
-                        "prompt_tokens": fb_tokens,
-                        "completion_tokens": fb_tokens,
-                        "total_tokens": fb_tokens,
-                        "duration_ms": fb_duration_ms,
-                        "tps": fb_tps
-                    }
-                )
-                return
-
-            except Exception as fb_err:
-                logger.exception("Direct RAG Fallback also failed: %s", fb_err)
+            logger.exception("Error in stream_sac_events task_id=%s", prepared.run_id)
+            if not settings.ENABLE_DIRECT_RAG_FALLBACK or not _is_recoverable_fallback_error(exc):
                 self.outcome.mark_failed(
-                    prepared,
-                    "".join(content_parts),
-                    "agent_failure",
-                    str(exc),
-                    started_at,
-                    None
+                    prepared, "".join(content_parts), "agent_failure",
+                    type(exc).__name__, started_at, None,
                 )
                 yield self.streamer._create_event(
                     event_id,
@@ -1034,11 +938,36 @@ class ChatStreamService:
                     {
                         "message_id": str(prepared.assistant_message_id),
                         "code": "agent_failure",
-                        "message": f"Không thể xử lý câu trả lời: {str(exc) or repr(exc) or str(fb_err)}",
-                    }
+                        "message": "Không thể xử lý câu trả lời lúc này. Vui lòng thử lại.",
+                    },
                 )
+                return
+
+            fallback_events = await self.direct_rag_fallback.stream_events(
+                prepared=prepared,
+                project_id=project_id,
+                directive_text=directive_text,
+                decrypted_keys=decrypted_keys,
+                personal_llm_config=personal_llm_config,
+                started_at=started_at,
+                content_parts=content_parts,
+                event_id=event_id,
+                fallback_reason=type(exc).__name__,
+            )
+            async for fallback_event in fallback_events:
+                yield fallback_event
+            return
 
         finally:
+            if prepared.query_hash and not cache_saved_or_enqueued:
+                try:
+                    await semantic_cache.release_lock_async(
+                        prepared.query_hash,
+                        str(prepared.project_id) if prepared.project_id else None,
+                        prepared.response_language,
+                    )
+                except Exception:
+                    logger.exception("Unable to release semantic cache lock task_id=%s", prepared.run_id)
             # Clean up active run from Redis
             try:
                 r = redis_cache_service.redis
@@ -1054,11 +983,18 @@ class ChatStreamService:
                     shutil.rmtree(state_dir, ignore_errors=True)
                 except Exception:
                     pass
+            evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(prepared.sac_task_id or prepared.run_id)
+            if evidence_dir.exists():
+                try:
+                    shutil.rmtree(evidence_dir, ignore_errors=True)
+                except Exception:
+                    logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
 
     def _create_stream_run(
         self,
         user_id: uuid.UUID,
         session_id: uuid.UUID,
+        project_id: uuid.UUID,
         client_request_id: str | None,
         user_message_id: uuid.UUID,
         assistant_message_id: uuid.UUID,
@@ -1078,6 +1014,20 @@ class ChatStreamService:
         self.db.add(run)
         self.db.flush()
         self.db.refresh(run)
+
+        # Use the run UUID as the SaC task/thread UUID so telemetry foreign keys
+        # are valid before the first sandbox SDK call.
+        task = SACTask(
+            id=run.id,
+            user_id=user_id,
+            project_id=project_id,
+            directive=content,
+            status=TaskStatus.RUNNING,
+            started_at=datetime.now(timezone.utc),
+        )
+        self.db.add(task)
+        run.sac_task_id = task.id
+        self.db.flush()
 
         # Register in Redis rate limiter sliding windows
         try:

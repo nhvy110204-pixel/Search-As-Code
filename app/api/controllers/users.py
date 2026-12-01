@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.core.unit_of_work import UnitOfWork
 from app.services.user.user_service import UserService
 from app.schemas.dto.user import UserCreate, UserResponse, UserListResponse, UserUpdate
+from app.api.controllers.auth import _enforce_registration_rate_limit
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -27,6 +28,7 @@ def get_user_service_readonly(db: Session = Depends(get_db)):
 
 @router.post("/", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def create_user(payload: UserCreate, request: Request, service: UserService = Depends(get_user_service)):
+    _enforce_registration_rate_limit(request)
     try:
         client_ip = request.client.host if request.client else None
         user_agent = request.headers.get("user-agent")
@@ -36,13 +38,14 @@ def create_user(payload: UserCreate, request: Request, service: UserService = De
         raise HTTPException(status_code=400, detail="Email or username already exists")
 
 
-@router.get("/", response_model=UserListResponse)
-def list_users(page: int = 1, page_size: int = 20, service: UserService = Depends(get_user_service_readonly)):
-    return service.get_users_paginated(page=page, page_size=page_size)
-
-
 @router.get("/{user_id}", response_model=UserResponse)
-def get_user(user_id: UUID, service: UserService = Depends(get_user_service_readonly)):
+def get_user(
+    user_id: UUID,
+    current_user: User = Depends(get_current_user),
+    service: UserService = Depends(get_user_service_readonly),
+):
+    if current_user.id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     user = service.get(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")

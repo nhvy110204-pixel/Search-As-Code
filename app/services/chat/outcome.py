@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.unit_of_work import UnitOfWork
 from app.repositories.chat_stream_run import ChatStreamRunRepository
-from app.shared.enums import ChatStreamStatus, MessageStatus
+from app.shared.enums import ChatStreamStatus, MessageStatus, TaskStatus
 from app.services.core.redis_service import redis_cache_service
 
 if TYPE_CHECKING:
@@ -125,6 +125,25 @@ class ChatStreamOutcomeHandler:
             self._elapsed_ms(started_at),
         )
 
+    def mark_cancelled(
+        self,
+        prepared: "PreparedChatStream",
+        content: str,
+        started_at: float,
+    ) -> None:
+        self._update_outcome(
+            prepared,
+            message_values={"content": content, "status": MessageStatus.FAILED},
+            run_values={
+                "status": ChatStreamStatus.DISCONNECTED,
+                "error_code": "cancelled",
+                "error_message": "Stream cancelled by user",
+                "completed_at": datetime.now(timezone.utc),
+                "duration_ms": self._elapsed_ms(started_at),
+                "time_to_first_delta_ms": 0,
+            },
+        )
+
     def _update_outcome(
         self,
         prepared: "PreparedChatStream",
@@ -150,6 +169,26 @@ class ChatStreamOutcomeHandler:
                 run = self.stream_run_repo.get(prepared.run_id)
                 if run:
                     self.stream_run_repo.update(run, run_values)
+                task_repository = getattr(uow, "sac_tasks", None)
+                task = task_repository.get(prepared.run_id) if task_repository else None
+                if task:
+                    task_status = {
+                        ChatStreamStatus.COMPLETED: TaskStatus.COMPLETED,
+                        ChatStreamStatus.FAILED: TaskStatus.FAILED,
+                        ChatStreamStatus.DISCONNECTED: TaskStatus.CANCELLED,
+                    }.get(run_values.get("status"))
+                    if task_status is not None:
+                        task_context = task.context if isinstance(task.context, dict) else {}
+                        if task_context.get("budget_exceeded"):
+                            task_status = TaskStatus.FAILED
+                        task_repository.update(
+                            task,
+                            {
+                                "status": task_status,
+                                "completed_at": run_values.get("completed_at", datetime.now(timezone.utc)),
+                                "total_duration_ms": run_values.get("duration_ms", 0),
+                            },
+                        )
                 if run_values.get("status") == ChatStreamStatus.DISCONNECTED:
                     from app.core.audit import log_audit_event
                     log_audit_event(

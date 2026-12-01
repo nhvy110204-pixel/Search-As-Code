@@ -4,6 +4,9 @@ import tempfile
 import asyncio
 import os
 import logging
+import json
+import urllib.request
+import uuid
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Optional
@@ -15,14 +18,14 @@ logger = logging.getLogger(__name__)
 ALLOWED_IMPORTS = {
     "json", "re", "math", "datetime", "collections",
     "itertools", "functools", "pathlib", "typing",
-    "asyncio", "app", "app.sdk", "os",  # SDK entry point & safe OS environment access
+    "asyncio", "os", "app.sdk",  # only the public SDK package is importable
 }
 
 # Blocked built-ins và call patterns — reject ngay nếu xuất hiện trong AST
 BLOCKED_CALLS = {
     "eval", "exec", "compile", "__import__",
     "open",   # filesystem access phải qua STATE_DIR, không phải bare open()
-    "breakpoint", "input",
+    "breakpoint", "input", "getattr", "setattr", "vars", "globals", "locals", "dir",
 }
 
 # Blocked dangerous OS attributes/methods — ngăn chặn toàn bộ các lệnh can thiệp hệ điều hành
@@ -32,6 +35,8 @@ BLOCKED_OS_ATTRIBUTES = {
     "execlp", "execvp", "execlpe", "execvpe", "create_subprocess_exec", "create_subprocess_shell",
     "remove", "unlink", "rmdir", "removedirs", "rename", "replace", "chmod", "chown",
     "kill", "killpg", "fork", "forkpty", "posix_spawn", "posix_spawnp",
+    "symlink", "link", "listdir", "scandir", "walk", "open", "stat", "lstat",
+    "readlink", "symlink_to", "hardlink_to", "lstat",
 }
 
 @dataclass
@@ -52,7 +57,11 @@ class ASTValidator(ast.NodeVisitor):
         if not module_name:
             return False
         top = module_name.split(".")[0]
-        return module_name in ALLOWED_IMPORTS or top in ALLOWED_IMPORTS or module_name.startswith("app.sdk")
+        return (
+            module_name in ALLOWED_IMPORTS
+            or (top in ALLOWED_IMPORTS and top != "app")
+            or module_name == "app.sdk"
+        )
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -79,6 +88,16 @@ class ASTValidator(ast.NodeVisitor):
             # Block run and call specifically on subprocess-like prefix objects
             elif attr in {"run", "call"} and getattr(node.func.value, 'id', '?') in {"subprocess", "sp"}:
                 self.errors.append(f"Blocked call: {full}()")
+        self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name):
+        if node.id in {"sys", "__builtins__", "__loader__"}:
+            self.errors.append(f"Blocked name: {node.id}")
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute):
+        if node.attr.startswith("__"):
+            self.errors.append(f"Blocked dunder attribute: {node.attr}")
         self.generic_visit(node)
 
 def validate_code(code: str) -> List[str]:
@@ -127,11 +146,14 @@ def _classify_docker_error(returncode: int, stdout: str, stderr: str) -> Executi
     return ExecutionResult(stdout=stdout, stderr=stderr, returncode=returncode)
 
 class SandboxExecutor:
-    def __init__(self, task_id: str, state_dir: Path, project_id: Optional[str] = None):
+    def __init__(self, task_id: str, state_dir: Path, project_id: Optional[str] = None, user_id: Optional[str] = None, evidence_dir: Optional[Path] = None):
         self.task_id = task_id
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.project_id = project_id
+        self.user_id = user_id
+        self.evidence_dir = Path(evidence_dir) if evidence_dir else self.state_dir
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
 
     async def execute(self, code: str, timeout: int = 60, turn_number: int = 1) -> ExecutionResult:
         """
@@ -149,6 +171,65 @@ class SandboxExecutor:
 
         # Bước 2: Wrap code với SDK imports và state dir injection
         wrapped_code = self._wrap_with_sdk(code)
+
+        if settings.SANDBOX_RUNTIME == "runner":
+            if not settings.SANDBOX_RUNNER_URL or not settings.SANDBOX_RUNNER_TOKEN:
+                return ExecutionResult("", "Sandbox runner is not configured.", -3)
+            if not settings.INTERNAL_SDK_BASE_URL or not settings.INTERNAL_SDK_TOKEN_SECRET:
+                return ExecutionResult("", "Internal SDK is not configured.", -3)
+            if not self.project_id or not self.user_id:
+                return ExecutionResult("", "Task ownership context is required for runner execution.", -3)
+            from app.services.agent.sandbox_slot_limiter import SandboxSlotLimiter
+            limiter = SandboxSlotLimiter()
+            try:
+                slot_id = await asyncio.to_thread(limiter.acquire, self.user_id, self.task_id)
+            except Exception:
+                logger.exception("Unable to acquire sandbox execution slot task_id=%s", self.task_id)
+                return ExecutionResult("", "Sandbox capacity service unavailable.", -3)
+            if slot_id is None:
+                return ExecutionResult("", "Sandbox execution capacity reached; retry shortly.", 429)
+            from app.core.internal_sdk_auth import issue_sdk_task_token
+            try:
+                sdk_token = issue_sdk_task_token(
+                    task_id=uuid.UUID(self.task_id),
+                    user_id=uuid.UUID(self.user_id),
+                    project_id=uuid.UUID(self.project_id),
+                    turn_number=turn_number,
+                )
+                request_body = json.dumps({
+                    "task_id": self.task_id,
+                    "turn_number": turn_number,
+                    "script": wrapped_code,
+                    "timeout_seconds": min(max(int(timeout), 1), settings.SANDBOX_RUNNER_TIMEOUT_SECONDS),
+                    "sdk_url": settings.INTERNAL_SDK_BASE_URL,
+                    "sdk_token": sdk_token,
+                }).encode("utf-8")
+                request = urllib.request.Request(
+                    f"{settings.SANDBOX_RUNNER_URL.rstrip('/')}/exec",
+                    data=request_body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Runner-Token": settings.SANDBOX_RUNNER_TOKEN,
+                    },
+                    method="POST",
+                )
+                def call_runner():
+                    with urllib.request.urlopen(request, timeout=settings.SANDBOX_RUNNER_TIMEOUT_SECONDS + 10) as response:
+                        return json.loads(response.read().decode("utf-8"))
+                result = await asyncio.to_thread(call_runner)
+                return ExecutionResult(
+                    stdout=str(result.get("stdout", "")),
+                    stderr=str(result.get("stderr", "")),
+                    returncode=int(result.get("returncode", -3)),
+                )
+            except Exception as exc:
+                logger.exception("Sandbox runner request failed task_id=%s", self.task_id)
+                return ExecutionResult("", f"Sandbox runner unavailable: {type(exc).__name__}", -3)
+            finally:
+                try:
+                    await asyncio.to_thread(limiter.release, self.user_id, slot_id)
+                except Exception:
+                    logger.exception("Unable to release sandbox execution slot task_id=%s", self.task_id)
 
         if settings.SANDBOX_RUNTIME == "docker":
             # Pre-flight check: Docker daemon online and runtime registration
@@ -201,9 +282,10 @@ class SandboxExecutor:
             try:
                 script_path.write_text(wrapped_code, encoding="utf-8")
 
-                project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-                project_root_posix = to_posix_mount_path(project_root)
+                app_source = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+                app_source_posix = to_posix_mount_path(app_source)
                 state_dir_posix = to_posix_mount_path(self.state_dir)
+                evidence_dir_posix = to_posix_mount_path(self.evidence_dir)
                 script_path_posix = f"/workspace/{script_filename}"
 
                 docker_args = [
@@ -217,11 +299,19 @@ class SandboxExecutor:
                     "--cap-drop=ALL",
                     "--security-opt", "no-new-privileges:true",
                     "--pids-limit", "50",
-                    "-v", f"{project_root_posix}:/app:ro",
+                    # Never bind-mount the backend root: it contains local .env secrets.
+                    "-v", f"{app_source_posix}:/app:ro",
                     "-v", f"{state_dir_posix}:/workspace:rw,noexec",
+                    "-v", f"{evidence_dir_posix}:/evidence:rw,noexec",
                     "-w", "/app",
                     "-e", "PYTHONPATH=/app",
                     "-e", "STATE_DIR=/workspace",
+                    "-e", "SAC_EVIDENCE_DIR=/evidence",
+                    # Sandbox output is captured for the chat transcript. Keep SQL
+                    # echo disabled so Unicode query parameters cannot break the
+                    # container's output stream or flood the execution log.
+                    "-e", "APP_DEBUG=false",
+                    "-e", "PYTHONIOENCODING=utf-8:backslashreplace",
                     "-e", f"TASK_ID={self.task_id}",
                     "-e", f"TURN_NUMBER={turn_number}",
                     "-e", f"PROJECT_ID={self.project_id or ''}",
@@ -280,18 +370,31 @@ class SandboxExecutor:
 
                 def run_subprocess():
                     try:
-                        custom_env = os.environ.copy()
+                        custom_env = {
+                            key: os.environ[key]
+                            for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT")
+                            if key in os.environ
+                        }
                         custom_env.update({
                             "PYTHONPATH": project_root,
                             "STATE_DIR": str(self.state_dir),
+                            # The subprocess is isolated from the API's debug
+                            # environment; SQL echo logs Vietnamese query values
+                            # and can fail on Windows' legacy console encoding.
+                            "APP_DEBUG": "false",
+                            "PYTHONIOENCODING": "utf-8:backslashreplace",
+                            "PYTHONUTF8": "1",
                             "TASK_ID": self.task_id,
                             "TURN_NUMBER": str(turn_number),
                             "PROJECT_ID": self.project_id or "",
+                            "SAC_EVIDENCE_DIR": str(self.evidence_dir),
                         })
                         return subprocess.run(
                             [sys.executable, script_path],
                             capture_output=True,
                             text=True,
+                            encoding="utf-8",
+                            errors="replace",
                             timeout=timeout,
                             env=custom_env
                         )
@@ -347,6 +450,30 @@ from pathlib import Path
 import json
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", r"{self.state_dir}"))
+STATE_DIR = STATE_DIR.resolve()
+
+# Constrain Path-based file access to this task's workspace. Trusted retrieval
+# artifacts are mounted separately for the SDK and are not readable by generated code.
+_original_path_methods = {{
+    name: getattr(Path, name)
+    for name in ("open", "iterdir", "glob", "rglob", "exists", "is_file", "is_dir", "is_symlink")
+}}
+
+def _safe_workspace_path(path):
+    resolved = Path(path).resolve()
+    if resolved != STATE_DIR and STATE_DIR not in resolved.parents:
+        raise PermissionError("Path is outside this task workspace")
+    return resolved
+
+def _guard_path_method(name):
+    original = _original_path_methods[name]
+    def guarded(self, *args, **kwargs):
+        _safe_workspace_path(self)
+        return original(self, *args, **kwargs)
+    return guarded
+
+for _path_method in _original_path_methods:
+    setattr(Path, _path_method, _guard_path_method(_path_method))
 
 async def __async_sandbox_main():
 {indented_code}

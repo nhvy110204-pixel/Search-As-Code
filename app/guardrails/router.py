@@ -65,7 +65,7 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
         return False
         
     # Standard greetings/thanks don't require full RAG retrieval
-    if q_clean in {"hello", "hi", "hey", "thank you", "thanks", "bye", "goodbye", "chào", "cảm ơn"}:
+    if q_clean in {"hello", "hello there", "hi", "hi there", "hey", "thank you", "thanks", "bye", "goodbye", "chào", "cảm ơn"}:
         logger.info("Local filter caught general greeting/thanks. Routing as out-of-scope.")
         return False
 
@@ -168,12 +168,16 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
                 llm_oos = 1.0 - conf
             else:
                 llm_oos = conf
+                if conf >= 0.8:
+                    logger.info("Classifier marked query out of scope with confidence %.2f", conf)
+                    return False
         else:
             # Fallback if parsing fails
             if "IN_SCOPE" in result_text.upper():
                 llm_oos = 0.1
             elif "OUT_SCOPE" in result_text.upper():
-                llm_oos = 0.9
+                logger.info("Classifier marked query out of scope without confidence score")
+                return False
                 
     except Exception as e:
         logger.warning("LLM-based classifier query relevance check failed: %s", e, exc_info=True)

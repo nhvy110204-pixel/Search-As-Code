@@ -31,8 +31,18 @@ async def execution_validator_node(state: AgentState) -> dict:
                 "Sandbox rejected generated code in Turn %d; reusing only previously selected same-run evidence.",
                 current_turn,
             )
+            validation_error = str(latest_turn.get("stderr", ""))
+            unsafe_artifact_access = (
+                "Blocked call: open()" in validation_error
+                and not state.get("selected_evidence")
+            )
             return {
                 "retrieval_artifact_status": "validation_error",
+                "retrieval_artifact_error": (
+                    "unsafe_artifact_access" if unsafe_artifact_access else None
+                ),
+                "artifact_recovery_required": unsafe_artifact_access,
+                "last_failed_code": latest_turn.get("generated_code", ""),
                 "evidence_reuse_approved": bool(
                     state.get("evidence_reuse_approved")
                     and state.get("selected_evidence")
@@ -106,12 +116,13 @@ async def execution_validator_node(state: AgentState) -> dict:
             "stop_reason": state.get("stop_reason") or StopReason.COMPLETED,
         }
 
-    state_dir = state.get("state_dir")
+    evidence_dir = state.get("evidence_dir") or state.get("state_dir")
+    workspace_dir = state.get("state_dir")
     run_id = state.get("task_id")
     artifact_result = EvidenceArtifactLoad(status="missing", hits=[])
-    if state_dir and run_id and current_turn > 0:
+    if evidence_dir and run_id and current_turn > 0:
         artifact_result = load_turn_evidence(
-            Path(state_dir),
+            Path(evidence_dir),
             str(run_id),
             current_turn,
         )
@@ -192,8 +203,8 @@ async def execution_validator_node(state: AgentState) -> dict:
         ]
         retrieval_score = sum(scores) / len(scores) if scores else 0.0
 
-    if state_dir:
-        completion_file = Path(state_dir) / "completion_signal.json"
+    if workspace_dir:
+        completion_file = Path(workspace_dir) / "completion_signal.json"
         if completion_file.exists():
             try:
                 signal = json.loads(completion_file.read_text(encoding="utf-8"))

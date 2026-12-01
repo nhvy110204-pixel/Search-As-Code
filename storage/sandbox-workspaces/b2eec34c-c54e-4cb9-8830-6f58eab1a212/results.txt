@@ -1,0 +1,12 @@
+### **Part II** ## **Python Programming** 51
+
+. . . . . . . . . . . . . . . . . . . . . . . . . .|50| |**II**|**P**|**ython Programming**|**51**| |**5**|**Pyt**|**hon Programming**|**52**| ||5.1|If ... Else<br>. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .|52|
+||5.2|Arrays . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+
+11 <mark>print ( ”a i s equal to b” )</mark> Listing 5.1: If Try to change the values for a and b. Using **If - Else** : 1 <mark>a = 5</mark> 2 <mark>b = 8</mark> 3 4 <mark>i f a</mark> _<mark>></mark>_ <mark>b :</mark> 5 <mark>print ( ”a i s g r e a t e r than b” )</mark> 6 <mark>e l s e :</mark> 7 <mark>print ( ”b i s g r e a t e r than a or a and b are equal ” )</mark> Listing 5.2: If - Else Using **Elif** : 1 <mark>a = 5</mark> 2 <mark>b = 8</mark> 3 4 <mark>i f a</mark> _<mark>></mark>_ <mark>b :</mark> 5 <mark>print ( ”a i s g r e a t e r than b” )</mark> 6 <mark>e l i f b</mark> _<mark>></mark>_ <mark>a :</mark> 7 <mark>print ( ”b i s g r e a t e r than a” )</mark> 8 <mark>e l i f a == b :</mark> 9 <mark>print ( ”a i s equal to b” )</mark>
+
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . .|21| ||2.4|Pytho|n Editors . . . . . . . . . . . . . . . . . . . . . . . . . . . .|22|
+|||2.4.1|Python IDLE . . . . . . . . . . . . . . . . . . . . . . . . .|22|
+|||2.4.2|Visual Studio Code .
+
+### **Part IV** ## **Python Editors** 93

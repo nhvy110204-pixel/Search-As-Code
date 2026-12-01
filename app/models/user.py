@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .message_feedback import MessageFeedback
     from .session_input import SessionInput
     from .sac_task import SACTask
+    from .user_llm_key import UserLLMKey
 
 class User(AIEntityMixin, Base):
     """Quản lý thông tin tài khoản người dùng chính trong hệ thống."""
@@ -27,6 +28,7 @@ class User(AIEntityMixin, Base):
     encrypted_custom_api_keys: Mapped[str | None] = mapped_column(String(1000), nullable=True)
 
     api_keys: Mapped[List["APIKey"]] = relationship("APIKey", back_populates="user", cascade="all, delete-orphan")
+    llm_keys: Mapped[List["UserLLMKey"]] = relationship("UserLLMKey", back_populates="user", cascade="all, delete-orphan")
     audit_logs: Mapped[List["AuditLog"]] = relationship("AuditLog", back_populates="user", cascade="all, delete-orphan")
     chat_sessions: Mapped[List["ChatSession"]] = relationship("ChatSession", back_populates="user", cascade="all, delete-orphan")
     tasks: Mapped[List["SACTask"]] = relationship("SACTask", back_populates="user", passive_deletes=True)

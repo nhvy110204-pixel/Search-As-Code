@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 
 from typing import Any, Optional, TYPE_CHECKING
-from sqlalchemy import ForeignKey, String, Text, Integer, Index, text, Boolean, LargeBinary
+from sqlalchemy import ForeignKey, String, Text, Integer, Index, text, Boolean, LargeBinary, func, literal_column
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -123,4 +123,10 @@ class DocumentChunk(AIEntityMixin, Base):
         Index("idx_document_chunks_document_page_index", "document_id", "page_index"),
         Index("idx_document_chunks_document_asset_type", "document_id", "asset_type"),
         Index("idx_chunks_hash_unique", "chunk_hash", unique=True),
+        Index(
+            "ix_document_chunks_content_fts",
+            func.to_tsvector(literal_column("'simple'::regconfig"), content),
+            postgresql_using="gin",
+            postgresql_where=text("is_deleted IS FALSE"),
+        ),
     )

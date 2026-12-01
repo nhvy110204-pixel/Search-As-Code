@@ -20,8 +20,10 @@ from app.core.unit_of_work import UnitOfWork
 from app.api.dependencies.auth import get_current_user
 from app.models.auth_refresh_token import AuthRefreshToken
 from app.models.user import User
-from app.schemas.dto.user import TokenRefreshRequest, TokenResponse, UserLogin, UserResponse
+from app.schemas.dto.user import TokenRefreshRequest, TokenResponse, UserCreate, UserLogin, UserResponse
 from app.services.user.user_service import UserService
+from app.services.core.redis_service import redis_cache_service
+from sqlalchemy.exc import IntegrityError
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -63,6 +65,43 @@ def _build_token_response(db: Session, user, request: Request) -> TokenResponse:
         refresh_expires_in_seconds=_token_expiry_seconds(settings.JWT_REFRESH_TOKEN_EXPIRE_WEEKS),
         user=user,
     )
+
+
+def _enforce_registration_rate_limit(request: Request) -> None:
+    redis_client = redis_cache_service.redis
+    if redis_client is None:
+        if settings.APP_ENV == "prod":
+            raise HTTPException(status_code=503, detail="Registration is temporarily unavailable")
+        return
+    client_ip = request.client.host if request.client else "unknown"
+    key = f"auth:registration:{client_ip}"
+    try:
+        count = redis_client.incr(key)
+        if count == 1:
+            redis_client.expire(key, 60)
+        if count > settings.RATE_LIMIT_REGISTRATION_PER_MINUTE:
+            raise HTTPException(status_code=429, detail="Too many registration attempts")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if settings.APP_ENV == "prod":
+            raise HTTPException(status_code=503, detail="Registration is temporarily unavailable") from exc
+
+
+@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+def register(payload: UserCreate, request: Request, db: Session = Depends(get_db)):
+    _enforce_registration_rate_limit(request)
+    try:
+        with UnitOfWork(db) as uow:
+            user = UserService(repository=uow.users, uow=uow).create(
+                payload,
+                ip_address=_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+            )
+            token_response = _build_token_response(db, user, request)
+        return token_response
+    except IntegrityError as exc:
+        raise HTTPException(status_code=400, detail="Email or username already exists") from exc
 
 
 @router.post("/login", response_model=TokenResponse)

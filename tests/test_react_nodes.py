@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, MagicMock
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from app.graph.state.agent_state import AgentState, TurnSummary
@@ -19,6 +20,14 @@ from app.shared.retrieval_artifacts import (
     begin_retrieval_artifact,
     complete_retrieval_artifact,
 )
+
+
+def _async_chunks(text: str):
+    async def iterate():
+        for start in range(0, len(text), 12):
+            yield SimpleNamespace(content=text[start : start + 12])
+
+    return iterate()
 
 def test_extract_code_block():
     # Test valid python block
@@ -127,7 +136,7 @@ async def test_planner_node_initialization():
 @pytest.mark.anyio
 @patch("app.graph.nodes.reasoner.get_llm_client")
 async def test_reasoner_node_execution(mock_get_llm_client):
-    # Mock LLM instance and its asynchronous invoke method
+    # Mock LLM streaming chunks
     mock_llm_instance = MagicMock()
     mock_get_llm_client.return_value = mock_llm_instance
     
@@ -139,7 +148,7 @@ from app.sdk import sdk
 results = await sdk.retrieve("CVE-2023-38606")
 ```
 """
-    mock_llm_instance.ainvoke = AsyncMock(return_value=mock_response)
+    mock_llm_instance.astream = MagicMock(return_value=_async_chunks(mock_response.content))
     
     # State with system message and initial workspace files
     state = {
@@ -160,7 +169,7 @@ results = await sdk.retrieve("CVE-2023-38606")
     res = await reasoner_node(state)
     
     # Verify mock was called
-    mock_llm_instance.ainvoke.assert_called_once()
+    mock_llm_instance.astream.assert_called_once()
     
     # Check return state
     assert res["_pending_code"] == 'from app.sdk import sdk\nresults = await sdk.retrieve("CVE-2023-38606")'
@@ -175,10 +184,8 @@ async def test_reasoner_receives_previous_answer_and_current_translation_request
     mock_get_llm_client,
 ):
     llm = MagicMock()
-    llm.ainvoke = AsyncMock(
-        return_value=MagicMock(
-            content="I will translate the previous answer without adding facts."
-        )
+    llm.astream = MagicMock(
+        return_value=_async_chunks("I will translate the previous answer without adding facts.")
     )
     mock_get_llm_client.return_value = llm
     state = {
@@ -203,7 +210,7 @@ async def test_reasoner_receives_previous_answer_and_current_translation_request
     }
 
     result = await reasoner_node(state)
-    human_input = llm.ainvoke.await_args.args[0][1].content
+    human_input = llm.astream.call_args.args[0][1].content
 
     assert "The book explains three design principles [1]." in human_input
     assert "Original User Directive: Trả lời lại bằng tiếng Việt" in human_input
@@ -218,15 +225,13 @@ async def test_factual_follow_up_with_history_still_requests_current_evidence(
     mock_get_llm_client,
 ):
     llm = MagicMock()
-    llm.ainvoke = AsyncMock(
-        return_value=MagicMock(
-            content=(
-                "I will retrieve the evidence for that follow-up.\n"
-                "```python\n"
-                "from app.sdk import sdk\n"
-                "hits = await sdk.retrieve('explain the second principle', limit=5)\n"
-                "```"
-            )
+    llm.astream = MagicMock(
+        return_value=_async_chunks(
+            "I will retrieve the evidence for that follow-up.\n"
+            "```python\n"
+            "from app.sdk import sdk\n"
+            "hits = await sdk.retrieve('explain the second principle', limit=5)\n"
+            "```"
         )
     )
     mock_get_llm_client.return_value = llm
@@ -248,7 +253,7 @@ async def test_factual_follow_up_with_history_still_requests_current_evidence(
     }
 
     result = await reasoner_node(state)
-    human_input = llm.ainvoke.await_args.args[0][1].content
+    human_input = llm.astream.call_args.args[0][1].content
 
     assert "There are three principles [1]." in human_input
     assert "For a factual follow-up, retrieve evidence" in human_input

@@ -1,6 +1,7 @@
 import logging
 import time
 import asyncio
+import urllib.request
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -78,7 +79,8 @@ async def _init_tracing_on_startup():
 
 @app.on_event("startup")
 async def _warmup_reranker_on_startup():
-    if not settings.RERANKER_PRELOAD:
+    # A configured model alone does not enable its latency cost; preload only when opted in.
+    if not settings.RERANKER_ENABLED or not settings.RERANKER_PRELOAD:
         return
     try:
         await asyncio.to_thread(warmup_reranker)
@@ -115,3 +117,47 @@ def read_root():
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    checks: dict[str, str] = {}
+    try:
+        from sqlalchemy import text
+        from app.core.database import engine
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        checks["postgres"] = "ok"
+    except Exception:
+        logger.exception("Readiness probe failed for PostgreSQL")
+        checks["postgres"] = "error"
+    try:
+        from app.services.core.redis_service import redis_cache_service
+        if not redis_cache_service.redis or not redis_cache_service.redis.ping():
+            raise RuntimeError("Redis ping returned false")
+        checks["redis"] = "ok"
+    except Exception:
+        logger.exception("Readiness probe failed for Redis")
+        checks["redis"] = "error"
+    try:
+        from app.core.qdrant import qdrant_manager
+        qdrant_manager.client.get_collections()
+        checks["qdrant"] = "ok"
+    except Exception:
+        logger.exception("Readiness probe failed for Qdrant")
+        checks["qdrant"] = "error"
+    if settings.SANDBOX_RUNTIME == "runner":
+        try:
+            if not settings.SANDBOX_RUNNER_URL:
+                raise RuntimeError("Runner URL is not configured")
+            with urllib.request.urlopen(
+                f"{settings.SANDBOX_RUNNER_URL.rstrip('/')}/health", timeout=2
+            ) as response:
+                checks["sandbox_runner"] = "ok" if response.status == 200 else "error"
+        except Exception:
+            logger.exception("Readiness probe failed for sandbox runner")
+            checks["sandbox_runner"] = "error"
+    if all(value == "ok" for value in checks.values()):
+        return {"status": "ready", "checks": checks}
+    from fastapi import HTTPException
+    raise HTTPException(status_code=503, detail={"status": "not_ready", "checks": checks})

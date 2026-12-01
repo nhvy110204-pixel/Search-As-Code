@@ -21,6 +21,7 @@ from app.schemas.dto.search import (
 )
 from app.services.rag.citation_manager import CitationManager
 from app.services.rag.reranker import SearchHit, rerank_hits
+from app.services.rag.hybrid_retrieval import lexical_search, reciprocal_rank_fusion
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +76,25 @@ class SearchService:
                 score_threshold=float(payload.scoreThreshold),
                 query_filter=project_filter,
             )
+            try:
+                lexical_hits = lexical_search(
+                    query,
+                    project_ids=[str(project_id) for project_id in project_ids],
+                    limit=candidate_limit,
+                )
+                raw_hits = reciprocal_rank_fusion(
+                    raw_hits,
+                    lexical_hits,
+                    limit=candidate_limit,
+                )
+            except Exception:
+                logger.warning("Search lexical retrieval failed; keeping dense candidates", exc_info=True)
             candidates = self._hits_from_qdrant(raw_hits, project_ids)
-            reranked = rerank_hits(query, candidates, top_k=limit)
+            reranked = (
+                rerank_hits(query, candidates, top_k=limit)
+                if settings.RERANKER_ENABLED
+                else candidates[:limit]
+            )
             citations = self.citation_manager.build(reranked)
             results = [
                 self._result_from_hit(hit, citations)

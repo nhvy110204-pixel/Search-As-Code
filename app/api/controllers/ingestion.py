@@ -1,4 +1,5 @@
 from uuid import UUID
+import logging
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
@@ -10,6 +11,7 @@ from app.models.user import User
 
 router = APIRouter(prefix="/ingestion", tags=["ingestion"])
 tasks_router = APIRouter(prefix="/tasks", tags=["tasks"])
+logger = logging.getLogger(__name__)
 
 security = HTTPBearer()
 
@@ -54,7 +56,8 @@ async def upload_document(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+        logger.exception("Document upload failed")
+        raise HTTPException(status_code=500, detail="Upload failed") from e
 
 
 @router.post("/upload-batch")
@@ -95,7 +98,7 @@ async def upload_documents_batch(
                 results.append({
                     "file_name": file.filename,
                     "success": False,
-                    "error": str(item_err)
+                    "error": "Document upload failed"
                 })
                 
         return {
@@ -104,7 +107,8 @@ async def upload_documents_batch(
             "results": results
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Batch upload failed: {str(e)}")
+        logger.exception("Batch document upload failed")
+        raise HTTPException(status_code=500, detail="Batch upload failed") from e
 
 
 @router.get("/events")
@@ -131,7 +135,8 @@ async def stream_ingestion_events(
             }
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to open event stream: {str(e)}")
+        logger.exception("Failed to open ingestion event stream")
+        raise HTTPException(status_code=500, detail="Failed to open event stream") from e
 
 
 @router.get("/status/{task_id}")
@@ -144,7 +149,7 @@ def get_ingestion_status(
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
         
-        status = ingestion_service.get_ingestion_status(task_id)
+        status = ingestion_service.get_ingestion_status(task_id, current_user.id)
 
         return {
             "success": True,
@@ -152,9 +157,9 @@ def get_ingestion_status(
         }
         
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail="Ingestion task not found") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get status: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get ingestion status") from e
 
 
 
@@ -177,7 +182,8 @@ def cancel_ingestion_task(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to cancel task: {str(e)}")
+        logger.exception("Failed to cancel ingestion task")
+        raise HTTPException(status_code=500, detail="Failed to cancel task") from e
 
 
 @router.post("/reindex/{document_id}")
@@ -198,9 +204,10 @@ def reindex_document(
             "data": res.model_dump()
         }
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail="Document not found") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to reindex document: {str(e)}")
+        logger.exception("Failed to reindex document")
+        raise HTTPException(status_code=500, detail="Failed to reindex document") from e
 
 
 @router.post("/reindex-project/{project_id}")
@@ -221,9 +228,10 @@ def reindex_project(
             "data": res.model_dump()
         }
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail="Project not found") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to reindex project: {str(e)}")
+        logger.exception("Failed to reindex project")
+        raise HTTPException(status_code=500, detail="Failed to reindex project") from e
 
 
 @router.get("/stats/{project_id}")
@@ -238,11 +246,13 @@ def get_project_stats(
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
-        res = ingestion_service.get_project_stats(project_id)
+        res = ingestion_service.get_project_stats(project_id, current_user.id)
         return {
             "success": True,
             "data": res.model_dump()
         }
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail="Project not found") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get project stats: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get project stats") from e
 

@@ -14,9 +14,10 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
     """OpenAI-based embedding provider."""
 
     def __init__(self):
+        proxy_configured = bool(settings.LITELLM_PROXY_URL and settings.LITELLM_PROXY_KEY)
         self._client = OpenAI(
-            api_key=settings.LITELLM_PROXY_KEY,
-            base_url=settings.LITELLM_PROXY_URL
+            api_key=settings.LITELLM_PROXY_KEY if proxy_configured else settings.OPENAI_API_KEY,
+            base_url=settings.LITELLM_PROXY_URL if proxy_configured else None,
         )
         self._model_name = settings.EMBEDDING_MODEL_NAME
         self._dimension = settings.EMBEDDING_DIMENSION

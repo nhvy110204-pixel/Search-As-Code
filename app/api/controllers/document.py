@@ -39,9 +39,11 @@ def create_document(
     service: DocumentService = Depends(get_document_service)
 ):
     try:
+        if not service.project_is_owned_by(payload.project_id, current_user.id):
+            raise HTTPException(status_code=404, detail="Project not found")
         client_ip = request.client.host if request.client else None
         user_agent = request.headers.get("user-agent")
-        return service.create(payload, ip_address=client_ip, user_agent=user_agent)
+        return service.create(payload.model_copy(update={"user_id": current_user.id}), ip_address=client_ip, user_agent=user_agent)
     except IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -59,7 +61,10 @@ def check_filename(
     """Check if a file with the given name exists in the active project"""
     filters = {"file_name": filename}
     if project_id:
+        if not service.project_is_owned_by(project_id, current_user.id):
+            raise HTTPException(status_code=404, detail="Project not found")
         filters["project_id"] = project_id
+    filters["user_id"] = current_user.id
     
     res = service.get_documents_paginated(page=1, page_size=1, filters=filters)
     exists = res.total > 0
@@ -73,6 +78,9 @@ def get_document_preview(
     service: DocumentService = Depends(get_document_service),
 ):
     """Get parsed Markdown content and summary preview for a document."""
+    document = service.get(id=document_id)
+    if not document or document.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Document not found")
     preview = service.get_document_preview(id=document_id)
     if not preview:
         raise HTTPException(
@@ -83,9 +91,9 @@ def get_document_preview(
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
-def get_document(document_id: uuid.UUID, service: DocumentService = Depends(get_document_service)):
+def get_document(document_id: uuid.UUID, current_user: User = Depends(get_current_user), service: DocumentService = Depends(get_document_service)):
     document = service.get(id=document_id)
-    if not document:
+    if not document or document.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found"
@@ -101,13 +109,13 @@ def list_documents(
     user_id: Optional[uuid.UUID] = Query(None),
     status: Optional[DocumentStatus] = Query(None),
     file_name: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service)
 ):
     filters = {}
     if project_id:
         filters["project_id"] = project_id
-    if user_id:
-        filters["user_id"] = user_id
+    filters["user_id"] = current_user.id
     if status:
         filters["status"] = status
     if file_name:
@@ -120,8 +128,12 @@ def list_documents(
 def update_document(
     document_id: uuid.UUID,
     payload: DocumentUpdate,
+    current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service)
 ):
+    existing = service.get(id=document_id)
+    if not existing or existing.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Document not found")
     document = service.update(id=document_id, obj_in=payload)
     if not document:
         raise HTTPException(

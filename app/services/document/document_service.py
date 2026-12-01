@@ -20,6 +20,13 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         super().__init__(repository, uow)
         self.doc_repo = repository
 
+    @service_boundary("Check Project Ownership")
+    def project_is_owned_by(self, project_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        if self.uow is None:
+            return False
+        project = self.uow.projects.get(project_id)
+        return bool(project and project.owner_user_id == user_id)
+
     def _invalidate_cache(self, project_id: uuid.UUID) -> None:
         if not redis_cache_service.redis:
             return

@@ -52,6 +52,7 @@ class AgentState(TypedDict):
 
     # --- Trạng thái sandbox ---
     state_dir: str                          # Đường dẫn đến thư mục trạng thái filesystem
+    evidence_dir: Optional[str]             # Trusted-only retrieval evidence storage
     state_files: List[str]                  # Các file trong state_dir
     selected_evidence: List[Any]
     selected_evidence_run_id: Optional[str]

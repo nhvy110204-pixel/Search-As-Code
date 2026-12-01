@@ -33,6 +33,22 @@ class DocumentChunkService(BaseService[DocumentChunk, DocumentChunkCreate, Docum
         """Domain method: get chunk by embedding ID."""
         return self.chunk_repo.get_by_embedding_id(embedding_id)
 
+    @service_boundary("Get Owned Document Chunk")
+    def get_owned(self, chunk_id: uuid.UUID, user_id: uuid.UUID) -> Optional[DocumentChunk]:
+        return self.chunk_repo.get_owned(chunk_id, user_id)
+
+    @service_boundary("List Owned Document Chunks")
+    def get_owned_chunks_paginated(self, *, user_id: uuid.UUID, page: int = 1, page_size: int = 100, filters=None):
+        chunks, total = self.chunk_repo.list_document_chunks(
+            page=page, page_size=page_size, filters=filters, user_id=user_id
+        )
+        return DocumentChunkListResponse(
+            items=[DocumentChunkResponse.model_validate(chunk) for chunk in chunks],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
     @service_boundary("Get Chunks by Document")
     def get_by_document(self, document_id: uuid.UUID, skip: int = 0, limit: int = 100) -> List[DocumentChunk]:
         """Domain method: get chunks by document."""

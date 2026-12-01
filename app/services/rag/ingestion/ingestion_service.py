@@ -164,10 +164,10 @@ class IngestionService:
         return hasher.hexdigest()
 
     @service_boundary("Get Ingestion Status")
-    def get_ingestion_status(self, task_id: UUID) -> IngestionTaskResponse:
+    def get_ingestion_status(self, task_id: UUID, user_id: UUID) -> IngestionTaskResponse:
         with self.uow_factory() as uow:  # type: UnitOfWork
             task = uow.ingestion_tasks.get(task_id)
-            if not task:
+            if not task or task.user_id != user_id:
                 raise ValueError(f"Task {task_id} not found")
 
             metadata = task.metadata_ or {}
@@ -392,9 +392,11 @@ class IngestionService:
         )
 
     @service_boundary("Get Project Ingestion Stats")
-    def get_project_stats(self, project_id: UUID) -> ProjectIngestionStatsResponse:
+    def get_project_stats(self, project_id: UUID, user_id: UUID) -> ProjectIngestionStatsResponse:
         """Lấy tổng hợp chỉ số tri thức & trạng thái RAG của một Project."""
         with self.uow_factory() as uow:
+            if not uow.projects.check_read_permission(user_id, project_id):
+                raise ValueError("Project not found")
             stats = uow.documents.get_project_stats(project_id)
             total_chunks = stats["total_chunks"]
             saved_chunks = max(0, int(total_chunks * 0.18)) if total_chunks > 0 else 0

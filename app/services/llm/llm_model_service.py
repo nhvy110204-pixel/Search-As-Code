@@ -1,10 +1,27 @@
 import httpx
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 from fastapi import HTTPException, status
 from openai import OpenAI
 from app.config.settings import settings
 from app.schemas.dto.models import ModelOption, ModelsResponse
 
 class ModelService:
+    @staticmethod
+    def _validate_ollama_endpoint(endpoint: str) -> str:
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            raise HTTPException(status_code=400, detail="Invalid Ollama endpoint")
+        if settings.APP_ENV == "prod":
+            try:
+                addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))}
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail="Ollama endpoint could not be resolved") from exc
+            if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+                raise HTTPException(status_code=400, detail="Private Ollama endpoints are disabled in production")
+        return endpoint.rstrip("/")
+
     @staticmethod
     def get_openai_models(api_key: str | None = None) -> ModelsResponse:
         key = api_key or settings.OPENAI_API_KEY
@@ -56,7 +73,8 @@ class ModelService:
     @staticmethod
     def get_ollama_models(endpoint: str = "http://localhost:11434") -> ModelsResponse:
         try:
-            res = httpx.get(f"{endpoint}/api/tags", timeout=5.0)
+            endpoint = ModelService._validate_ollama_endpoint(endpoint)
+            res = httpx.get(f"{endpoint}/api/tags", timeout=5.0, follow_redirects=False)
             if res.status_code == 200:
                 data = res.json()
                 models = data.get("models", [])
@@ -67,6 +85,8 @@ class ModelService:
                 if not lang_models:
                     lang_models = [ModelOption(value="llama3", label="Llama 3", default=True)]
                 return ModelsResponse(language_models=lang_models, embedding_models=[])
+        except HTTPException:
+            raise
         except Exception:
             pass
         return ModelsResponse(

@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+from langchain_core.messages import HumanMessage
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.config.settings import settings
+from app.core.database import SessionLocal, get_db
+from app.core.internal_sdk_auth import SDKTaskContext, get_sdk_task_context
+from app.core.llm_factory import get_llm_client
+from app.core.unit_of_work import UnitOfWork
+from app.rag.embeddings.manager import EmbeddingManager
+from app.sdk.low_level.retrieval import (
+    log_sdk_operation, retrieve as backend_retrieve,
+    list_document_summaries as backend_list_summaries, sdk_task_context,
+)
+from app.core.encryption import decrypt_api_keys
+from app.models.sac_task import SACTask
+from app.shared.enums import TaskStatus
+from app.shared.language import detect_response_language
+from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/internal/sdk", tags=["Internal SDK"])
+_translated_query_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+_translated_query_cache_lock = asyncio.Lock()
+_TRANSLATED_QUERY_CACHE_LIMIT = 512
+_CROSS_LANGUAGE_FALLBACK_SCORE = 0.42
+
+
+class RetrieveRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=12_000)
+    source: str = Field(default="index", max_length=30)
+    limit: int = Field(default=10, ge=1, le=100)
+    filters: dict[str, Any] | None = None
+
+
+class EmbedRequest(BaseModel):
+    texts: list[str] = Field(min_length=1, max_length=100)
+    model: str = Field(default="default", max_length=100)
+
+
+class LLMQueryRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=30_000)
+
+
+class ExtractManyRequest(BaseModel):
+    items: list[dict[str, Any]] = Field(min_length=1, max_length=50)
+    instruction: str = Field(min_length=1, max_length=8_000)
+    response_schema: dict[str, Any] = Field(alias="schema")
+    concurrency: int = Field(default=5, ge=1, le=16)
+
+
+def _context_manager(context: SDKTaskContext):
+    evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(context.task_id)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    return sdk_task_context(
+        task_id=str(context.task_id), user_id=str(context.user_id),
+        project_id=str(context.project_id), turn_number=context.turn_number,
+        evidence_dir=str(evidence_dir),
+    )
+
+
+def _resolve_user_keys(db: Session, context: SDKTaskContext) -> dict[str, Any]:
+    with UnitOfWork(db, read_only=True) as uow:
+        user = uow.users.get(context.user_id)
+        keys = decrypt_api_keys(user.encrypted_custom_api_keys) if user else {}
+        stored = uow.user_llm_keys.list_for_user(context.user_id)
+        selected_config = None
+        for item in stored:
+            if item.is_active:
+                raw = decrypt_api_keys(item.encrypted_api_key).get("api_key")
+                if raw:
+                    keys[item.provider] = raw
+                    if item.is_default or selected_config is None:
+                        selected_config = {
+                            "provider": item.provider, "api_key": raw,
+                            "base_url": item.base_url, "model": item.default_model,
+                        }
+        return {"user_api_keys": keys, "user_llm_config": selected_config}
+
+
+def _record_embedding_usage(context: SDKTaskContext, token_estimate: int) -> float:
+    cost = max(0, token_estimate) * settings.ESTIMATED_EMBEDDING_COST_PER_1K_TOKENS_USD / 1000
+    exceeded = record_task_usage(context.task_id, token_estimate, cost)
+    if record_platform_daily_usage(context.user_id, token_estimate, cost):
+        mark_task_budget_exceeded(context.task_id)
+        exceeded = True
+    if exceeded:
+        raise HTTPException(status_code=429, detail="Task usage budget exceeded")
+    return cost
+
+
+@router.post("/retrieve")
+async def retrieve(
+    payload: RetrieveRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+    db: Session = Depends(get_db),
+):
+    with _context_manager(context):
+        hits = await backend_retrieve(
+            payload.query, source=payload.source, limit=payload.limit, filters=payload.filters,
+        )
+    estimated_tokens = max(1, len(payload.query) // 4)
+    _record_embedding_usage(context, estimated_tokens)
+
+    # Multilingual embedding search can miss English passages for Vietnamese
+    # queries. Keep the original results and add an English query only when
+    # the first pass has no strong match. The translation contains no document
+    # content and uses the same configured provider/BYOK path as other SDK LLM calls.
+    best_score = max((hit.score for hit in hits), default=0.0)
+    if (
+        payload.source in {"index", "embedding_store"}
+        and detect_response_language(payload.query) == "vi"
+        and best_score < _CROSS_LANGUAGE_FALLBACK_SCORE
+    ):
+        cache_key = (str(context.project_id), payload.query.strip().casefold())
+        async with _translated_query_cache_lock:
+            english_query = _translated_query_cache.get(cache_key)
+            if english_query:
+                _translated_query_cache.move_to_end(cache_key)
+        if not english_query:
+            resolved_keys = _resolve_user_keys(db, context)
+            translation_prompt = (
+                "Translate the following Vietnamese information-retrieval query into concise English. "
+                "Preserve names, code identifiers, and technical terms. Return only the English query, "
+                "with no explanation or quotation marks.\n\n"
+                f"Query: {payload.query}"
+            )
+            try:
+                english_query, input_tokens, output_tokens = await _llm_response(
+                    resolved_keys, translation_prompt
+                )
+                english_query = english_query.strip().strip('"`')
+            except Exception:
+                logger.warning("Cross-language retrieval query translation failed", exc_info=True)
+                english_query = ""
+            if english_query and not english_query.startswith("LLM Error:"):
+                _record_llm_usage(
+                    context,
+                    input_tokens,
+                    output_tokens,
+                    platform_key=not bool(
+                        resolved_keys.get("user_llm_config")
+                        or any(resolved_keys.get("user_api_keys", {}).values())
+                    ),
+                )
+                async with _translated_query_cache_lock:
+                    _translated_query_cache[cache_key] = english_query
+                    _translated_query_cache.move_to_end(cache_key)
+                    while len(_translated_query_cache) > _TRANSLATED_QUERY_CACHE_LIMIT:
+                        _translated_query_cache.popitem(last=False)
+
+        if english_query and english_query.casefold() != payload.query.strip().casefold():
+            with _context_manager(context):
+                translated_hits = await backend_retrieve(
+                    english_query,
+                    source=payload.source,
+                    limit=payload.limit,
+                    filters=payload.filters,
+                )
+            translated_tokens = max(1, len(english_query) // 4)
+            _record_embedding_usage(context, translated_tokens)
+            by_id = {hit.id: hit for hit in hits}
+            for hit in translated_hits:
+                previous = by_id.get(hit.id)
+                if previous is None or hit.score > previous.score:
+                    by_id[hit.id] = hit
+            hits = sorted(by_id.values(), key=lambda hit: hit.score, reverse=True)[:payload.limit]
+    return [hit.model_dump(mode="json") for hit in hits]
+
+
+@router.get("/document-summaries")
+def document_summaries(context: SDKTaskContext = Depends(get_sdk_task_context)):
+    with _context_manager(context):
+        return backend_list_summaries()
+
+
+@router.post("/embed")
+async def embed(
+    payload: EmbedRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+):
+    started = time.perf_counter()
+    provider = EmbeddingManager.get_provider(async_mode=True)
+    if hasattr(provider, "embed_texts") and asyncio.iscoroutinefunction(provider.embed_texts):
+        vectors = await provider.embed_texts(payload.texts)
+    else:
+        provider = EmbeddingManager.get_provider(async_mode=False)
+        vectors = await asyncio.to_thread(provider.embed_texts, payload.texts)
+    token_estimate = sum(max(1, len(text) // 4) for text in payload.texts)
+    embedding_cost = _record_embedding_usage(context, token_estimate)
+    with _context_manager(context):
+        log_sdk_operation(
+            "embed", {"text_count": len(payload.texts), "model": payload.model},
+            len(vectors), int((time.perf_counter() - started) * 1000), embedding_cost,
+        )
+    return vectors
+
+
+async def _llm_response(resolved_keys: dict[str, Any], prompt: str) -> tuple[str, int, int]:
+    llm = get_llm_client(
+        config={"configurable": resolved_keys},
+        model_name=settings.CHAT_MODEL_NAME,
+        streaming=False,
+    )
+    response = await llm.ainvoke([HumanMessage(content=prompt)])
+    content = str(response.content or "")
+    usage = getattr(response, "usage_metadata", None) or {}
+    input_tokens = int(usage.get("input_tokens", max(1, len(prompt) // 4)))
+    output_tokens = int(usage.get("output_tokens", max(1, len(content) // 4)))
+    return content, input_tokens, output_tokens
+
+
+def _record_llm_usage(
+    context: SDKTaskContext,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    platform_key: bool,
+) -> float:
+    token_count = max(0, input_tokens) + max(0, output_tokens)
+    cost = (
+        max(0, input_tokens) * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
+        + max(0, output_tokens) * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
+    ) / 1000
+    exceeded = record_task_usage(context.task_id, token_count, cost)
+    if platform_key and record_platform_daily_usage(context.user_id, token_count, cost):
+        mark_task_budget_exceeded(context.task_id)
+        exceeded = True
+    if exceeded:
+        raise HTTPException(status_code=429, detail="Task usage budget exceeded")
+    return cost
+
+
+@router.post("/llm/query")
+async def query_llm(
+    payload: LLMQueryRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+    db: Session = Depends(get_db),
+):
+    started = time.perf_counter()
+    resolved_keys = _resolve_user_keys(db, context)
+    content, input_tokens, output_tokens = await _llm_response(resolved_keys, payload.prompt)
+    cost = _record_llm_usage(
+        context, input_tokens, output_tokens,
+        platform_key=not bool(
+            resolved_keys.get("user_llm_config")
+            or any(resolved_keys.get("user_api_keys", {}).values())
+        ),
+    )
+    with _context_manager(context):
+        log_sdk_operation(
+            "query_llm", {"prompt_length": len(payload.prompt)}, 1,
+            int((time.perf_counter() - started) * 1000), cost,
+        )
+    return {"content": content, "input_tokens": input_tokens, "output_tokens": output_tokens, "cost_usd": cost}
+
+
+@router.post("/llm/extract-many")
+async def extract_many(
+    payload: ExtractManyRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+    db: Session = Depends(get_db),
+):
+    started = time.perf_counter()
+    user_keys = _resolve_user_keys(db, context)
+    semaphore = asyncio.Semaphore(payload.concurrency)
+    async def extract(item):
+        prompt = (
+            f"{payload.instruction}\n\nItem:\n{json.dumps(item, ensure_ascii=False)}\n\n"
+            f"Return only one JSON object matching this schema:\n{json.dumps(payload.response_schema, ensure_ascii=False)}"
+        )
+        async with semaphore:
+            try:
+                content, input_tokens, output_tokens = await _llm_response(user_keys, prompt)
+                cost = _record_llm_usage(
+                    context, input_tokens, output_tokens,
+                    platform_key=not bool(
+                        user_keys.get("user_llm_config")
+                        or any(user_keys.get("user_api_keys", {}).values())
+                    ),
+                )
+                with _context_manager(context):
+                    log_sdk_operation(
+                        "llm_extract_item", {"input_tokens": input_tokens, "output_tokens": output_tokens},
+                        1, None, cost,
+                    )
+                return {"matches": True, "data": json.loads(content), "confidence": 1.0}
+            except Exception:
+                logger.exception("SDK structured extraction failed task_id=%s", context.task_id)
+                return {"matches": False, "error": "Extraction failed", "confidence": 0.0}
+    results = await asyncio.gather(*(extract(item) for item in payload.items))
+    with _context_manager(context):
+        log_sdk_operation(
+            "extract_many", {"instruction": payload.instruction, "items_count": len(payload.items)},
+            len(results), int((time.perf_counter() - started) * 1000),
+        )
+    return results

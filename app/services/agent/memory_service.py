@@ -109,6 +109,10 @@ class MemoryService:
                 limit=limit,
                 score_threshold=score_threshold
             )
+
+            if not results:
+                stmt = select(UserMemory.content).where(UserMemory.user_id == user_id).limit(limit)
+                return list(db.scalars(stmt).all())
             
             # Trả về nội dung được lưu trực tiếp trong vector payloads
             memories = []

@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, model_validator
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import URL
 
@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
     REDIS_DB: int = 0
+    REDIS_PASSWORD: Optional[str] = None
 
     # File upload configuration
     MAX_FILE_SIZE_BYTES: int = 100 * 1024 * 1024  # 100MB
@@ -94,6 +95,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: Optional[str] = None
 
     # Cross-encoder reranker
+    RERANKER_ENABLED: bool = False
     RERANKER_MODEL_NAME: Optional[str] = None
     RERANKER_CACHE_DIR: str = str(BASE_DIR / "storage" / "huggingface")
     RERANKER_PRELOAD: bool = False
@@ -113,6 +115,7 @@ class Settings(BaseSettings):
     CHAT_STREAM_RATE_LIMIT_PER_MINUTE: int = 20
     CHAT_STREAM_CONCURRENT_LIMIT: int = 3
     CHAT_STREAM_DAILY_LIMIT: int = 500
+    RATE_LIMIT_REGISTRATION_PER_MINUTE: int = 5
 
     # Qdrant Vector DB
     QDRANT_URL: str = "http://localhost:6333"
@@ -122,11 +125,35 @@ class Settings(BaseSettings):
     
     # Cấu hình Semantic Cache (Qdrant + Redis)
     QDRANT_COLLECTION_SEMANTIC_CACHE: str = "semantic_cache"
+    SEMANTIC_CACHE_ENABLED: bool = True
+    ENABLE_DIRECT_RAG_FALLBACK: bool = True
     SEMANTIC_CACHE_THRESHOLD: float = 0.92
     SEMANTIC_CACHE_TTL: int = 604800  # Thời gian lưu cache (7 ngày)
 
     # Sandbox configurations
-    SANDBOX_RUNTIME: str = "local"           # "local" or "docker"
+    # Production always executes generated Python through the isolated runner sidecar.
+    SANDBOX_RUNTIME: str = "local"           # "local", "docker" (legacy dev), or "runner"
+    SANDBOX_ALLOW_LOCAL_SUBPROCESS: bool = False
+    SANDBOX_RUNNER_URL: Optional[str] = None
+    SANDBOX_RUNNER_TOKEN: Optional[str] = None
+    SANDBOX_RUNNER_TIMEOUT_SECONDS: int = 120
+    SANDBOX_GLOBAL_CONCURRENCY_LIMIT: int = 8
+    SANDBOX_USER_CONCURRENCY_LIMIT: int = 2
+    SANDBOX_SLOT_TTL_SECONDS: int = 180
+    INTERNAL_SDK_BASE_URL: Optional[str] = None
+    INTERNAL_SDK_TOKEN_SECRET: Optional[str] = None
+    SANDBOX_WORKSPACE_ROOT: str = str(BASE_DIR / "storage" / "sandbox-workspaces")
+    EVIDENCE_STORAGE_ROOT: str = str(BASE_DIR / "storage" / "sac-evidence")
+    ARTIFACT_STORAGE_ROOT: str = str(BASE_DIR / "storage" / "task-artifacts")
+    MAX_TASK_ARTIFACT_BYTES: int = 25 * 1024 * 1024
+    MAX_TASK_ARTIFACT_COUNT: int = 20
+    MAX_TOKENS_PER_TASK: int = 60_000
+    MAX_COST_USD_PER_TASK: float = 2.0
+    MAX_PLATFORM_TOKENS_PER_USER_DAILY: int = 1_000_000
+    MAX_PLATFORM_COST_USD_PER_USER_DAILY: float = 10.0
+    ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD: float = 0.001
+    ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD: float = 0.002
+    ESTIMATED_EMBEDDING_COST_PER_1K_TOKENS_USD: float = 0.00002
     SANDBOX_DOCKER_IMAGE: str = "sac-sandbox:latest"
     SANDBOX_DOCKER_RUNTIME: Optional[str] = None  # "runsc" for gVisor
     SANDBOX_DOCKER_NETWORK: str = "host"     # "host" in dev, custom bridge in prod
@@ -134,11 +161,35 @@ class Settings(BaseSettings):
     SANDBOX_CPU: float = 0.5
     SANDBOX_USER: str = "sandbox"
     SANDBOX_DOCKER_TIMEOUT: int = 60
+    STRICT_TELEMETRY: bool = False
 
     # LiteLLM Proxy and Encryption
     LITELLM_PROXY_URL: Optional[str] = None
     LITELLM_PROXY_KEY: Optional[str] = None
     ENCRYPTION_KEY: Optional[str] = None
+
+    @model_validator(mode="after")
+    def require_independent_production_encryption_key(self):
+        if self.APP_ENV == "prod":
+            if not self.ENCRYPTION_KEY:
+                raise ValueError("ENCRYPTION_KEY is required in production")
+            from cryptography.fernet import Fernet
+            try:
+                Fernet(self.ENCRYPTION_KEY.encode("utf-8"))
+            except Exception as exc:
+                raise ValueError("ENCRYPTION_KEY must be a valid Fernet key in production") from exc
+            if self.ENCRYPTION_KEY == self.JWT_SECRET_KEY:
+                raise ValueError("ENCRYPTION_KEY must be independent from JWT_SECRET_KEY")
+            if self.SANDBOX_RUNTIME != "runner":
+                raise ValueError("SANDBOX_RUNTIME must be 'runner' in production")
+            if not self.SANDBOX_RUNNER_URL or not self.SANDBOX_RUNNER_TOKEN:
+                raise ValueError("SANDBOX_RUNNER_URL and SANDBOX_RUNNER_TOKEN are required in production")
+            if not self.INTERNAL_SDK_BASE_URL or not self.INTERNAL_SDK_TOKEN_SECRET:
+                raise ValueError("INTERNAL_SDK_BASE_URL and INTERNAL_SDK_TOKEN_SECRET are required in production")
+        elif self.SANDBOX_RUNTIME == "local" and not self.SANDBOX_ALLOW_LOCAL_SUBPROCESS:
+            # Kept opt-in for development/test only; production is rejected above.
+            raise ValueError("Set SANDBOX_ALLOW_LOCAL_SUBPROCESS=true to enable the local development runner")
+        return self
 
     # Optional cross-encoder reranking
     RERANKER_MODEL_NAME: Optional[str] = None

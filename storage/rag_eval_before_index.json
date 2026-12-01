@@ -1,0 +1,554 @@
+{
+  "dataset": "python_programming.jsonl",
+  "cases": 21,
+  "answerable_cases": 17,
+  "unanswerable_cases": 4,
+  "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+  "summary": {
+    "dense": {
+      "answerable_cases": 17,
+      "hit_rate_at_5": 0.5882,
+      "mrr_at_5": 0.4314,
+      "mean_latency_ms": 455.6
+    },
+    "hybrid": {
+      "answerable_cases": 17,
+      "hit_rate_at_5": 0.5882,
+      "mrr_at_5": 0.4314,
+      "mean_latency_ms": 486.0
+    },
+    "hybrid_rerank": {
+      "answerable_cases": 17,
+      "hit_rate_at_5": 0.4706,
+      "mrr_at_5": 0.2941,
+      "mean_latency_ms": 2923.3
+    }
+  },
+  "cases_detail": [
+    {
+      "id": "variables-assignment-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        119,
+        13,
+        13,
+        13,
+        129
+      ],
+      "hybrid_top5_pages": [
+        119,
+        13,
+        13,
+        13,
+        129
+      ],
+      "hybrid_rerank_top5_pages": [
+        143,
+        142,
+        2,
+        4,
+        44
+      ]
+    },
+    {
+      "id": "dynamic-typing-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        40,
+        21,
+        22,
+        137,
+        16
+      ],
+      "hybrid_top5_pages": [
+        40,
+        21,
+        22,
+        137,
+        16
+      ],
+      "hybrid_rerank_top5_pages": [
+        40,
+        40,
+        13,
+        10,
+        10
+      ]
+    },
+    {
+      "id": "string-methods-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        53,
+        9,
+        62,
+        71,
+        142
+      ],
+      "hybrid_top5_pages": [
+        53,
+        9,
+        62,
+        71,
+        142
+      ],
+      "hybrid_rerank_top5_pages": [
+        53,
+        55,
+        51,
+        52,
+        143
+      ]
+    },
+    {
+      "id": "standard-library-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        45,
+        138,
+        138,
+        11,
+        45
+      ],
+      "hybrid_top5_pages": [
+        45,
+        138,
+        138,
+        11,
+        45
+      ],
+      "hybrid_rerank_top5_pages": [
+        138,
+        11,
+        138,
+        45,
+        135
+      ]
+    },
+    {
+      "id": "if-else-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        55,
+        55,
+        11,
+        56,
+        62
+      ],
+      "hybrid_top5_pages": [
+        55,
+        55,
+        11,
+        56,
+        62
+      ],
+      "hybrid_rerank_top5_pages": [
+        55,
+        55,
+        10,
+        56,
+        11
+      ]
+    },
+    {
+      "id": "for-loop-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        119,
+        13,
+        118,
+        118,
+        13
+      ],
+      "hybrid_top5_pages": [
+        119,
+        13,
+        118,
+        118,
+        13
+      ],
+      "hybrid_rerank_top5_pages": [
+        111,
+        124,
+        118,
+        11,
+        118
+      ]
+    },
+    {
+      "id": "while-loop-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        62,
+        62,
+        11,
+        11,
+        119
+      ],
+      "hybrid_top5_pages": [
+        62,
+        62,
+        11,
+        11,
+        119
+      ],
+      "hybrid_rerank_top5_pages": [
+        61,
+        61,
+        111,
+        10,
+        53
+      ]
+    },
+    {
+      "id": "function-definition-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        11,
+        55,
+        80,
+        55,
+        142
+      ],
+      "hybrid_top5_pages": [
+        11,
+        55,
+        80,
+        55,
+        142
+      ],
+      "hybrid_rerank_top5_pages": [
+        3,
+        10,
+        119,
+        10,
+        14
+      ]
+    },
+    {
+      "id": "def-keyword-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        142,
+        4,
+        3,
+        1,
+        2
+      ],
+      "hybrid_top5_pages": [
+        142,
+        4,
+        3,
+        1,
+        2
+      ],
+      "hybrid_rerank_top5_pages": [
+        143,
+        2,
+        142,
+        4,
+        44
+      ]
+    },
+    {
+      "id": "multiple-returns-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        43,
+        142,
+        44,
+        2,
+        143
+      ],
+      "hybrid_top5_pages": [
+        43,
+        142,
+        44,
+        2,
+        143
+      ],
+      "hybrid_rerank_top5_pages": [
+        142,
+        4,
+        143,
+        2,
+        13
+      ]
+    },
+    {
+      "id": "class-init-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        70,
+        72,
+        71,
+        72,
+        70
+      ],
+      "hybrid_top5_pages": [
+        70,
+        72,
+        71,
+        72,
+        70
+      ],
+      "hybrid_rerank_top5_pages": [
+        10,
+        11,
+        54,
+        11,
+        11
+      ]
+    },
+    {
+      "id": "module-definition-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        142,
+        4,
+        11,
+        75,
+        87
+      ],
+      "hybrid_top5_pages": [
+        142,
+        4,
+        11,
+        75,
+        87
+      ],
+      "hybrid_rerank_top5_pages": [
+        44,
+        75,
+        11,
+        107,
+        11
+      ]
+    },
+    {
+      "id": "open-modes-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        78,
+        79,
+        79,
+        78,
+        85
+      ],
+      "hybrid_top5_pages": [
+        78,
+        79,
+        79,
+        78,
+        85
+      ],
+      "hybrid_rerank_top5_pages": [
+        11,
+        11,
+        11,
+        10,
+        11
+      ]
+    },
+    {
+      "id": "exception-handling-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        85,
+        85,
+        84,
+        10,
+        112
+      ],
+      "hybrid_top5_pages": [
+        85,
+        85,
+        84,
+        10,
+        112
+      ],
+      "hybrid_rerank_top5_pages": [
+        85,
+        84,
+        85,
+        84,
+        10
+      ]
+    },
+    {
+      "id": "package-definition-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        87,
+        87,
+        75,
+        11,
+        75
+      ],
+      "hybrid_top5_pages": [
+        87,
+        87,
+        75,
+        11,
+        75
+      ],
+      "hybrid_rerank_top5_pages": [
+        10,
+        11,
+        46,
+        11,
+        11
+      ]
+    },
+    {
+      "id": "canopy-platforms-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        95,
+        95,
+        12,
+        12,
+        89
+      ],
+      "hybrid_top5_pages": [
+        95,
+        95,
+        12,
+        12,
+        89
+      ],
+      "hybrid_rerank_top5_pages": [
+        95,
+        95,
+        12,
+        12,
+        89
+      ]
+    },
+    {
+      "id": "numpy-purpose-vi",
+      "answerable": true,
+      "dense_top5_pages": [
+        24,
+        47,
+        47,
+        24,
+        126
+      ],
+      "hybrid_top5_pages": [
+        24,
+        47,
+        47,
+        24,
+        126
+      ],
+      "hybrid_rerank_top5_pages": [
+        126,
+        24,
+        126,
+        129,
+        126
+      ]
+    },
+    {
+      "id": "tuple-abstain-vi",
+      "answerable": false,
+      "dense_top5_pages": [
+        142,
+        4,
+        143,
+        5,
+        2
+      ],
+      "hybrid_top5_pages": [
+        142,
+        4,
+        143,
+        5,
+        2
+      ],
+      "hybrid_rerank_top5_pages": [
+        2,
+        143,
+        10,
+        143,
+        2
+      ]
+    },
+    {
+      "id": "dictionary-abstain-vi",
+      "answerable": false,
+      "dense_top5_pages": [
+        143,
+        2,
+        22,
+        22,
+        13
+      ],
+      "hybrid_top5_pages": [
+        143,
+        2,
+        22,
+        22,
+        13
+      ],
+      "hybrid_rerank_top5_pages": [
+        143,
+        2,
+        138,
+        138,
+        142
+      ]
+    },
+    {
+      "id": "performance-abstain-vi",
+      "answerable": false,
+      "dense_top5_pages": [
+        16,
+        10,
+        98,
+        16,
+        98
+      ],
+      "hybrid_top5_pages": [
+        16,
+        10,
+        98,
+        16,
+        98
+      ],
+      "hybrid_rerank_top5_pages": [
+        17,
+        17,
+        5,
+        38,
+        143
+      ]
+    },
+    {
+      "id": "asyncio-abstain-vi",
+      "answerable": false,
+      "dense_top5_pages": [
+        6,
+        142,
+        9,
+        2,
+        143
+      ],
+      "hybrid_top5_pages": [
+        6,
+        142,
+        9,
+        2,
+        143
+      ],
+      "hybrid_rerank_top5_pages": [
+        38,
+        143,
+        9,
+        2,
+        10
+      ]
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -12,6 +13,16 @@ from typing import Any
 
 RETRIEVAL_ARTIFACT_SCHEMA_VERSION = 1
 logger = logging.getLogger(__name__)
+_sequence_lock = threading.Lock()
+_last_sequence = 0
+
+
+def _next_sequence() -> int:
+    """Return a process-wide monotonic sequence even on coarse Windows clocks."""
+    global _last_sequence
+    with _sequence_lock:
+        _last_sequence = max(time.monotonic_ns(), _last_sequence + 1)
+        return _last_sequence
 
 
 class RetrievalArtifactWriteError(RuntimeError):
@@ -23,7 +34,8 @@ def begin_retrieval_artifact(
     run_id: str,
     turn_id: int,
 ) -> tuple[Path, dict[str, Any]]:
-    sequence = time.time_ns()
+    # Monotonic time preserves call order if the wall clock is adjusted during a turn.
+    sequence = _next_sequence()
     retrieval_id = str(uuid.uuid4())
     artifact = {
         "schema_version": RETRIEVAL_ARTIFACT_SCHEMA_VERSION,
@@ -67,11 +79,16 @@ def fail_retrieval_artifact(
 def write_retrieval_artifact(path: Path, artifact: dict[str, Any]) -> None:
     temporary_path: Path | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # This trusted SDK writer runs inside the same process as generated code.
+        # The sandbox patches Path.is_dir() to block reads outside STATE_DIR, so
+        # Path.mkdir(exist_ok=True) would invoke that guard when the separately
+        # mounted evidence directory already exists. Use the OS primitive here;
+        # generated code still cannot inspect this private directory.
+        os.makedirs(os.fspath(path.parent), exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=path.parent,
+            dir=os.fspath(path.parent),
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
@@ -91,7 +108,8 @@ def write_retrieval_artifact(path: Path, artifact: dict[str, Any]) -> None:
                     extra={"error_type": type(exc).__name__},
                 )
         logger.error(
-            "Unable to persist retrieval artifact",
+            "Unable to persist retrieval artifact (%s)",
+            type(exc).__name__,
             extra={"error_type": type(exc).__name__},
         )
         raise RetrievalArtifactWriteError(

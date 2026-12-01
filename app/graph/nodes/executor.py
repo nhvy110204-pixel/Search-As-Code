@@ -10,6 +10,10 @@ from sqlalchemy import select, func
 from pathlib import Path
 import os
 import uuid
+import logging
+from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
+
+logger = logging.getLogger(__name__)
 
 async def executor_node(state: AgentState) -> dict:
     """
@@ -74,14 +78,21 @@ async def executor_node(state: AgentState) -> dict:
         }
 
     # Execute trong sandbox
-    executor = SandboxExecutor(
-        task_id=state["task_id"],
-        state_dir=state_dir,
-        project_id=state.get("project_id"),
-    )
+    executor_kwargs = {
+        "task_id": state["task_id"],
+        "state_dir": state_dir,
+        "evidence_dir": Path(state.get("evidence_dir") or state["state_dir"]),
+        "project_id": state.get("project_id"),
+    }
+    if state.get("user_id"):
+        executor_kwargs["user_id"] = state["user_id"]
+    executor = SandboxExecutor(**executor_kwargs)
     # Run execution with turn_number propagated
     result = await executor.execute(code, timeout=120, turn_number=turn_num)
-    if "RetrievalArtifactWriteError" in result.stderr:
+    if result.returncode == 429:
+        execution_status = "sandbox_capacity_limited"
+        safe_stderr = "Sandbox execution capacity reached; retry shortly."
+    elif "RetrievalArtifactWriteError" in result.stderr:
         execution_status = "artifact_write_error"
         safe_stderr = "Retrieval artifact persistence failed."
     elif "RetrievalProviderError" in result.stderr:
@@ -111,6 +122,10 @@ async def executor_node(state: AgentState) -> dict:
             )
             sdk_calls_count = db.scalar(query) or 0
         except Exception:
+            logger.exception("Unable to query SDK operation telemetry task_id=%s turn=%s", state.get("task_id"), turn_num)
+            SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="read").inc()
+            if settings.STRICT_TELEMETRY or settings.APP_ENV == "test":
+                raise
             sdk_calls_count = 0
         finally:
             db.close()

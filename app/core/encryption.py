@@ -13,8 +13,13 @@ def _get_encryption_key() -> bytes:
             key_bytes = settings.ENCRYPTION_KEY.encode("utf-8")
             Fernet(key_bytes)
             return key_bytes
-        except Exception:
-            logger.warning("Configured ENCRYPTION_KEY is invalid for Fernet. Falling back to JWT_SECRET_KEY derivation.")
+        except Exception as exc:
+            if settings.APP_ENV == "prod":
+                raise RuntimeError("Configured ENCRYPTION_KEY is invalid") from exc
+            logger.warning("Configured ENCRYPTION_KEY is invalid; deriving a development key.")
+
+    if settings.APP_ENV == "prod":
+        raise RuntimeError("ENCRYPTION_KEY is required in production")
             
     secret_bytes = settings.JWT_SECRET_KEY.encode("utf-8")
     hash_bytes = hashlib.sha256(secret_bytes).digest()

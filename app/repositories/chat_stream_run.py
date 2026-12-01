@@ -49,3 +49,11 @@ class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
             ChatStreamRun.is_deleted == False,
         )
         return self.db.execute(stmt).scalars().first()
+
+    def get_for_owner(self, run_id: UUID, user_id: UUID) -> Optional[ChatStreamRun]:
+        stmt = select(ChatStreamRun).where(
+            ChatStreamRun.id == run_id,
+            ChatStreamRun.user_id == user_id,
+            ChatStreamRun.is_deleted.is_(False),
+        )
+        return self.db.execute(stmt).scalars().first()

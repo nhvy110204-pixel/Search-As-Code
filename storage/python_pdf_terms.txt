@@ -1,0 +1,155 @@
+
+TERM tuple pages [] count 0
+
+TERM assignment operator pages [40] count 1
+PAGE 40 ts you do, right from the interpreter.
+Press q to close the help window and return to the Python prompt.
+4.2 Variables
+Variables are defined with the assignment operator, “=”. Python is dynamically
+typed, meaning that variables can be assigned without declaring their type, and
+that their type can change. Values can come from constants, from computation
+involving values of other variables, or from the output of a function.
+37
+
+TERM dynamically typed pages [] count 0
+
+TERM string input pages [11, 44] count 2
+PAGE 11 2.1 Numbers . . . . . . . . . . . . . . . . . . . . . . . . . . . 39
+4.2.2 Strings . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+4.2.3 String Input . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.3 Built-in Functions . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.4 Python Standard Library . . . . . . . . . . . . . . . . . . . . . . 42
+4.5 Using Python Libraries, Packages and Modules . . . . . . . . . . 43
+4.5.1 Python Packages . . . . . . . . . . . . . . . . . . . . . . . 45
+4.6 Pl
+
+TERM built-in functions pages [11, 44, 55, 64, 65, 127] count 6
+PAGE 11 .2 Strings . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+4.2.3 String Input . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.3 Built-in Functions . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.4 Python Standard Library . . . . . . . . . . . . . . . . . . . . . . 42
+4.5 Using Python Libraries, Packages and Modules . . . . . . . . . . 43
+4.5.1 Python Packages . . . . . . . . . . . . . . . . . . . . . . . 45
+4.6 Plotting in Python . . . . . . . . . . . . . . . . . . . . . . . . . . 45
+
+
+TERM for loop pages [11, 55, 58, 59, 60, 61, 62, 68] count 8
+PAGE 11  . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 52
+5.2 Arrays . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 53
+5.3 For Loops . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 55
+5.3.1 Nested For Loops . . . . . . . . . . . . . . . . . . . . . . . 58
+5.4 While Loops . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 59
+5.5 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 59
+6 Creating F unctions in Python 61
+6.1 Introduction . . . . . . .
+
+TERM while loop pages [11, 55, 62] count 3
+PAGE 11 or Loops . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 55
+5.3.1 Nested For Loops . . . . . . . . . . . . . . . . . . . . . . . 58
+5.4 While Loops . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 59
+5.5 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 59
+6 Creating F unctions in Python 61
+6.1 Introduction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 61
+6.2 Functions with multiple return values . . . . . . . . . . . . . . . 63
+6.3 Exercises . . . . . . 
+
+TERM dictionary pages [] count 0
+
+TERM list pages [7, 18, 31, 40, 41, 43, 44, 53, 56, 57, 58, 60, 61, 62, 65, 66, 67, 70, 71, 72, 73, 76, 79, 80, 81, 98, 105, 126, 127, 128, 129] count 31
+PAGE 7 /www.halvorsen.blog
+Python Resources:
+https://www.halvorsen.blog/documents/programming/python/
+Python Programming Videos:
+https://www.youtube.com/playlist?list=PLdb-TcK6Aqj2lH 1mtP qlOo−Y ki5U P zp4
+Python for Science and Engineering Videos:
+https://www.youtube.com/playlist?list=PLdb-TcK6Aqj2hlH55Bn5oxFIvyoVbXxQS
+Python for Control Engineering Videos:
+https://www.youtube.com/playlist?list=PLdb-TcK6Aqj1Kg6pV3zlrpUnPIRwG2Ox
+Python for Software Development Videos:
+https://www.youtube.com/playlist?list=PLdb-TcK6Aqj0E01
+
+TERM function pages [11, 13, 23, 24, 31, 40, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 58, 64, 65, 66, 67, 68, 69, 71, 72, 75, 76, 77, 78, 79, 89, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132] count 46
+PAGE 11 s . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+4.2.3 String Input . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.3 Built-in Functions . . . . . . . . . . . . . . . . . . . . . . . . . . 41
+4.4 Python Standard Library . . . . . . . . . . . . . . . . . . . . . . 42
+4.5 Using Python Libraries, Packages and Modules . . . . . . . . . . 43
+4.5.1 Python Packages . . . . . . . . . . . . . . . . . . . . . . . 45
+4.6 Plotting in Python . . . . . . . . . . . . . . . . . . . . . . . . . . 45
+4.6.1 Sub
+
+TERM class pages [11, 64, 70, 71, 72, 73, 74, 117, 131, 136] count 10
+PAGE 11 ith multiple return values . . . . . . . . . . . . . . . 63
+6.3 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 64
+7 Creating Classes in Python 67
+7.1 Introduction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 67
+7.2 The init () Function . . . . . . . . . . . . . . . . . . . . . . . . 68
+7.3 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 71
+8 Creating Python Modules 72
+8.1 Python Modules . . . . . . . . . . . . . . . . . . . . . . . . . . . 72
+8.2 Exerc
+
+TERM lambda pages [] count 0
+
+TERM exception pages [12, 72, 83, 84] count 4
+PAGE 12 roduction to Error Handling . . . . . . . . . . . . . . . . . . . 80
+10.1.1 Syntax Errors . . . . . . . . . . . . . . . . . . . . . . . . . 80
+10.1.2 Exceptions . . . . . . . . . . . . . . . . . . . . . . . . . . 80
+10.2 Exceptions Handling . . . . . . . . . . . . . . . . . . . . . . . . . 81
+11 Debugging in Python 83
+12 Installing and using Python Packages 84
+12.1 What is PIP? . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 84
+III Python Environments and Distributions 85
+13 Introduction to Python Environ
+
+TERM file pages [11, 22, 33, 35, 41, 45, 63, 66, 67, 73, 75, 77, 78, 79, 80, 81, 85, 87, 90, 102, 106, 107, 109, 120, 126, 130, 140] count 27
+PAGE 11 hon Modules . . . . . . . . . . . . . . . . . . . . . . . . . . . 72
+8.2 Exercises . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 73
+9 File Handling in Python 75
+9.1 Introduction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 75
+9.2 Write Data to a File . . . . . . . . . . . . . . . . . . . . . . . . . 75
+9.3 Read Data from a File . . . . . . . . . . . . . . . . . . . . . . . . 76
+9.4 Logging Data to File . . . . . . . . . . . . . . . . . . . . . . . . . 76
+9.5 Web Resources . . . . . . 
+
+TERM numpy pages [24, 25, 29, 46, 47, 50, 51, 52, 61, 95, 107, 126, 127, 128, 129, 131, 135, 140] count 18
+PAGE 24 them here.
+2.2.1 Python Packages for Science and Numerical Com-
+putations
+Some important Python Packages for Science and Numerical Computations are:
+•NumPy- NumPy is the fundamental package for scientific computing
+with Python [9]
+•SciPy- SciPy is a free and open-source Python library used for scientific
+computing and technical computing. SciPy contains modules for optimiza-
+tion, linear algebra, integration, interpolation, special functions, FFT, sig-
+nal and image processing, ODE solvers and other tasks common in
+
+TERM pandas pages [24, 95, 137] count 3
+PAGE 24 d image processing, ODE solvers and other tasks common in science
+and engineering. [9]
+•Matplotlib- Matplotlib is a Python 2D plotting library. [10]
+•Pandas- Pandas Python Data Analysis Library [11]
+These packages need to be downloaded and installed separately, or you choose
+to use, e.g., a distribution package like Anaconda, where you typically get the
+packages you need for scientific computing. With Anaconda you typically get
+the same features as with MATLAB.
+2.3 Anaconda
+Anaconda is a distribution package, where
+
+TERM performance pages [] count 0
+
+TERM memory pages [46, 86, 121] count 3
+PAGE 46 tions from many different modules or pack-
+ages. If you import the whole module instead of just the function(s) you need
+you use more of the computer memory.
+Very often we also need to import and use multiple libraries where the different
+libraries have some functions with the same name but different use.
+Other useful modules in thePython Standard Libraryarestatistics(where
+you have functions likemean(),stdev(), etc.)
+For more information about the functions in thePython Standard Library,
+see:
+https://docs.python.o
+
+TERM indentation pages [] count 0
+
+TERM boolean pages [] count 0

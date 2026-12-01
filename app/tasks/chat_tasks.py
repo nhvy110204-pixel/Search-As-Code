@@ -11,7 +11,10 @@ def save_semantic_cache(
     prompt_tokens: int,
     completion_tokens: int,
     query_hash: str | None = None,
-    project_id: str | None = None
+    project_id: str | None = None,
+    language: str | None = None,
+    citations: list[dict] | None = None,
+    citation_evidence: list[dict] | None = None,
 ) -> None:
     """
     Tác vụ chạy dưới nền (Celery worker) để lưu câu trả lời vào Semantic Cache.
@@ -25,7 +28,10 @@ def save_semantic_cache(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             query_hash=query_hash,
-            project_id=project_id
+            project_id=project_id,
+            language=language,
+            citations=citations,
+            citation_evidence=citation_evidence,
         )
     except Exception as e:
         logger.error(f"Lỗi xảy ra trong Celery task lưu semantic cache: {e}")

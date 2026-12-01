@@ -14,6 +14,10 @@ from app.repositories.chat_stream_run import ChatStreamRunRepository
 from app.repositories.audit_log import AuditLogRepository
 from app.repositories.api_key import APIKeyRepository
 from app.repositories.user_preference import UserPreferenceRepository
+from app.repositories.sac_task import SACTaskRepository
+from app.repositories.sdk_operation import SDKOperationRepository
+from app.repositories.task_artifact import TaskArtifactRepository
+from app.repositories.user_llm_key import UserLLMKeyRepository
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +41,10 @@ class UnitOfWork(AbstractContextManager):
         self.audit_logs = AuditLogRepository(self.db)
         self.api_keys = APIKeyRepository(self.db)
         self.user_preferences = UserPreferenceRepository(self.db)
+        self.sac_tasks = SACTaskRepository(self.db)
+        self.sdk_operations = SDKOperationRepository(self.db)
+        self.task_artifacts = TaskArtifactRepository(self.db)
+        self.user_llm_keys = UserLLMKeyRepository(self.db)
 
     def __call__(self):
         return self

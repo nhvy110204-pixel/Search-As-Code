@@ -6,6 +6,8 @@ import os
 import sys
 import time
 import uuid
+from contextvars import ContextVar
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,7 +19,9 @@ from app.core.database import SessionLocal
 from app.core.qdrant import qdrant_manager
 from app.core.unit_of_work import UnitOfWork
 from app.models.sdk_operation import SDKOperation
+from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
 from app.rag.embeddings.manager import EmbeddingManager
+from app.services.rag.hybrid_retrieval import hybrid_search_vectors
 from app.shared.retrieval_artifacts import (
     RetrievalArtifactWriteError,
     begin_retrieval_artifact,
@@ -28,6 +32,19 @@ from app.sdk.types import RetrievalFilters, SearchHit
 from app.sdk.utils import flatten, unique
 
 logger = logging.getLogger(__name__)
+_sdk_task_context: ContextVar[dict[str, Any] | None] = ContextVar("sdk_task_context", default=None)
+
+
+@contextmanager
+def sdk_task_context(*, task_id: str, user_id: str, project_id: str, turn_number: int, evidence_dir: str | None = None):
+    token = _sdk_task_context.set({
+        "task_id": task_id, "user_id": user_id, "project_id": project_id,
+        "turn_number": turn_number, "evidence_dir": evidence_dir,
+    })
+    try:
+        yield
+    finally:
+        _sdk_task_context.reset(token)
 
 MAX_RETRIEVAL_LIMIT = 100
 
@@ -80,9 +97,100 @@ def _build_query_filter(
     return Filter(must=conditions) if conditions else None
 
 
+def _retrieve_index_sync(
+    query: str,
+    project_id: str | None,
+    filters: RetrievalFilters | None,
+    limit: int,
+) -> list[SearchHit]:
+    """Run the blocking embedding, vector, and metadata lookups off the event loop."""
+    provider = EmbeddingManager.get_provider(async_mode=False)
+    query_vector = provider.embed_text(query)
+    query_filter = _build_query_filter(project_id, filters)
+    results = hybrid_search_vectors(
+        query=query,
+        query_vector=query_vector,
+        project_id=project_id,
+        limit=limit,
+        query_filter=query_filter,
+        document_id=filters.document_id if filters else None,
+        page_numbers=filters.page_number if filters else None,
+        asset_type=filters.asset_type if filters else None,
+        qdrant=qdrant_manager,
+        collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+    )
+
+    doc_id_to_name: dict[str, str] = {}
+    if project_id:
+        db = SessionLocal()
+        try:
+            with UnitOfWork(db, read_only=True) as uow:
+                documents = uow.documents.get_multi(
+                    filters={
+                        "project_id": uuid.UUID(project_id),
+                        "is_deleted": False,
+                    },
+                    limit=500,
+                )
+                doc_id_to_name = {str(document.id): document.file_name for document in documents}
+        except Exception as db_err:
+            logger.debug(
+                "Failed to query document names in retrieve via UOW: %s",
+                db_err,
+            )
+        finally:
+            db.close()
+
+    hits: list[SearchHit] = []
+    for result in results:
+        payload = result.get("payload", {})
+        doc_id = str(payload.get("document_id") or "")
+        file_name = (
+            doc_id_to_name.get(doc_id)
+            or payload.get("title")
+            or f"Tài liệu (Chunk {payload.get('chunk_index', 0)})"
+        )
+        page_index = payload.get("page_index")
+        page_num = (
+            page_index + 1
+            if type(page_index) is int and page_index >= 0
+            else payload.get("page_number")
+        )
+
+        result_url = payload.get("url")
+        if not isinstance(result_url, str) or not result_url.startswith(("https://", "http://")):
+            result_url = None
+        hits.append(
+            SearchHit(
+                id=str(result.get("embedding_id") or doc_id),
+                title=file_name,
+                content=payload.get("content", ""),
+                url=result_url,
+                score=float(result.get("score", 1.0)),
+                metadata={
+                    "document_id": doc_id,
+                    "project_id": payload.get("project_id"),
+                    "chunk_index": payload.get("chunk_index"),
+                    "chunk_id": payload.get("chunk_id"),
+                    "source_digest": payload.get("source_digest"),
+                    "page_index": page_index,
+                    "page_number": page_num,
+                    "crop": payload.get("crop"),
+                    "parser_signature": payload.get("parser_signature"),
+                    "asset_type": payload.get("asset_type"),
+                    "image_refs": payload.get("image_refs"),
+                    "source_schema_version": payload.get("source_schema_version"),
+                    "file_name": file_name,
+                },
+            )
+        )
+    return hits[:limit]
+
+
 def list_document_summaries() -> list[dict[str, Any]]:
     """Return summary status and fresh, generated summaries for the active project only."""
-    project_id = os.environ.get("PROJECT_ID")
+    context = _sdk_task_context.get() or {}
+    project_id = context.get("project_id") or os.environ.get("PROJECT_ID")
     if not project_id:
         raise ValueError("PROJECT_ID is required to list document summaries")
     try:
@@ -166,7 +274,8 @@ def log_sdk_operation(
     if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
         return
 
-    task_id_str = os.environ.get("TASK_ID")
+    context = _sdk_task_context.get() or {}
+    task_id_str = context.get("task_id") or os.environ.get("TASK_ID")
     if not task_id_str:
         return
     try:
@@ -176,7 +285,7 @@ def log_sdk_operation(
 
     turn_number_str = os.environ.get("TURN_NUMBER", "1")
     try:
-        turn_number = int(turn_number_str)
+        turn_number = int(context.get("turn_number", turn_number_str))
     except Exception:
         turn_number = 1
 
@@ -193,9 +302,12 @@ def log_sdk_operation(
         )
         db.add(op)
         db.commit()
-    except Exception as e:
-        logger.error("Error logging SDK operation to database: %s", e)
+    except Exception:
+        logger.exception("Unable to persist SDK operation telemetry task_id=%s operation=%s", task_id, operation_type)
+        SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="write").inc()
         db.rollback()
+        if settings.STRICT_TELEMETRY or settings.APP_ENV == "test":
+            raise
     finally:
         db.close()
 
@@ -220,7 +332,8 @@ async def retrieve(
         if filters is not None
         else None
     )
-    project_id_str = os.environ.get("PROJECT_ID")
+    context = _sdk_task_context.get() or {}
+    project_id_str = context.get("project_id") or os.environ.get("PROJECT_ID")
     if project_id_str:
         try:
             project_id_str = str(uuid.UUID(project_id_str))
@@ -231,11 +344,15 @@ async def retrieve(
     hits: list[SearchHit] = []
     artifact_path: Path | None = None
     artifact_record: dict[str, Any] | None = None
-    state_dir_str = os.environ.get("STATE_DIR")
+    state_dir_str = (
+        context.get("evidence_dir")
+        or os.environ.get("SAC_EVIDENCE_DIR")
+        or os.environ.get("STATE_DIR")
+    )
     if state_dir_str:
-        run_id = os.environ.get("TASK_ID")
+        run_id = context.get("task_id") or os.environ.get("TASK_ID")
         try:
-            turn_id = int(os.environ.get("TURN_NUMBER", "1"))
+            turn_id = int(context.get("turn_number", os.environ.get("TURN_NUMBER", "1")))
         except ValueError as exc:
             raise ValueError("TURN_NUMBER must be a positive integer") from exc
         if not run_id or turn_id < 1:
@@ -252,82 +369,13 @@ async def retrieve(
             effective_source = "index" if source == "web" else source
 
             if effective_source in {"index", "embedding_store"}:
-                provider = EmbeddingManager.get_provider(async_mode=False)
-                query_vector = provider.embed_text(query)
-                query_filter = _build_query_filter(project_id_str, validated_filters)
-                results = qdrant_manager.search_vectors(
-                    collection_name=settings.QDRANT_COLLECTION_CHUNKS,
-                    query_vector=query_vector,
-                    limit=limit,
-                    score_threshold=0.0,
-                    query_filter=query_filter,
+                hits = await asyncio.to_thread(
+                    _retrieve_index_sync,
+                    query,
+                    project_id_str,
+                    validated_filters,
+                    limit,
                 )
-
-                doc_id_to_name = {}
-                if project_id_str:
-                    db = SessionLocal()
-                    try:
-                        with UnitOfWork(db, read_only=True) as uow:
-                            docs = uow.documents.get_multi(
-                                filters={
-                                    "project_id": uuid.UUID(project_id_str),
-                                    "is_deleted": False,
-                                },
-                                limit=500,
-                            )
-                            doc_id_to_name = {str(d.id): d.file_name for d in docs}
-                    except Exception as db_err:
-                        logger.debug(
-                            "Failed to query document names in retrieve via UOW: %s",
-                            db_err,
-                        )
-                    finally:
-                        db.close()
-
-                for res in results:
-                    payload = res.get("payload", {})
-                    doc_id = str(payload.get("document_id") or "")
-                    file_name = (
-                        doc_id_to_name.get(doc_id)
-                        or payload.get("title")
-                        or f"Tài liệu (Chunk {payload.get('chunk_index', 0)})"
-                    )
-                    page_index = payload.get("page_index")
-                    page_num = (
-                        page_index + 1
-                        if type(page_index) is int and page_index >= 0
-                        else payload.get("page_number")
-                    )
-
-                    result_url = payload.get("url")
-                    if not isinstance(result_url, str) or not result_url.startswith(
-                        ("https://", "http://")
-                    ):
-                        result_url = None
-                    hits.append(
-                        SearchHit(
-                            id=str(res.get("embedding_id") or doc_id),
-                            title=file_name,
-                            content=payload.get("content", ""),
-                            url=result_url,
-                            score=float(res.get("score", 1.0)),
-                            metadata={
-                                "document_id": doc_id,
-                                "project_id": payload.get("project_id"),
-                                "chunk_index": payload.get("chunk_index"),
-                                "chunk_id": payload.get("chunk_id"),
-                                "source_digest": payload.get("source_digest"),
-                                "page_index": page_index,
-                                "page_number": page_num,
-                                "crop": payload.get("crop"),
-                                "parser_signature": payload.get("parser_signature"),
-                                "asset_type": payload.get("asset_type"),
-                                "image_refs": payload.get("image_refs"),
-                                "source_schema_version": payload.get("source_schema_version"),
-                                "file_name": file_name,
-                            },
-                        )
-                    )
             hits = hits[:limit]
         except Exception as exc:
             if artifact_path is not None and artifact_record is not None:
@@ -370,9 +418,10 @@ async def fanout(
     concurrency: int = 12
 ) -> List[SearchHit]:
     """
-    Fan-out: expand a query into variants, retrieve them in parallel, flatten and unique.
+    Fan-out: retrieve query variants concurrently, flatten, and deduplicate.
     """
-    semaphore = asyncio.Semaphore(concurrency)
+    bounded_concurrency = max(1, min(concurrency, 32))
+    semaphore = asyncio.Semaphore(bounded_concurrency)
 
     async def one_variant(variant: str) -> List[SearchHit]:
         async with semaphore:
@@ -381,10 +430,13 @@ async def fanout(
 
     results = await asyncio.gather(*[one_variant(v) for v in variants], return_exceptions=True)
 
-    clean_results = []
-    for r in results:
-        if isinstance(r, list):
-            clean_results.append(r)
+    failures = [result for result in results if isinstance(result, BaseException)]
+    if failures:
+        # A failed query also writes a failed retrieval artifact. Propagate the
+        # failure so codegen cannot mistake a partial fanout for complete evidence.
+        raise failures[0]
+
+    clean_results = [result for result in results if isinstance(result, list)]
 
     flat = flatten(clean_results)
 

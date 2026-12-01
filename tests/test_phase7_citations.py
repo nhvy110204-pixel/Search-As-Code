@@ -112,9 +112,17 @@ def _finalizer_state(tmp_path, project_id, hits, user_id=None):
     }
 
 
+def _async_chunks(text: str):
+    async def iterate():
+        for start in range(0, len(text), 12):
+            yield SimpleNamespace(content=text[start : start + 12])
+
+    return iterate()
+
+
 def _mock_finalizer(monkeypatch, response_text="Answer [1]"):
     llm = MagicMock()
-    llm.ainvoke = AsyncMock(return_value=SimpleNamespace(content=response_text))
+    llm.astream = MagicMock(return_value=_async_chunks(response_text))
     monkeypatch.setattr("app.graph.nodes.finalizer.get_llm_client", lambda *args, **kwargs: llm)
     monkeypatch.setattr(
         "app.services.core.redis_service.redis_cache_service",
@@ -222,7 +230,7 @@ async def test_finalizer_ignores_non_dict_items_and_keeps_original_evidence_inde
     )
 
     result = await finalizer_node(state)
-    prompt = llm.ainvoke.await_args.args[0][1].content
+    prompt = llm.astream.call_args.args[0][1].content
 
     assert "PRIVATE" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -261,7 +269,7 @@ async def test_finalizer_excludes_wrong_project_evidence_from_llm_prompt(
 
     state = _finalizer_state(tmp_path, project_id, [wrong_project_hit, valid_hit], user_id)
     result = await finalizer_node(state)
-    prompt = llm.ainvoke.await_args.args[0][1].content
+    prompt = llm.astream.call_args.args[0][1].content
 
     assert "FOREIGN PROJECT SECRET EVIDENCE" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -291,7 +299,7 @@ async def test_finalizer_excludes_evidence_missing_identity_or_locator(
     state = _finalizer_state(tmp_path, project_id, [invalid_hit], user_id)
     result = await finalizer_node(state)
 
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
     assert "MUST NOT REACH LLM" not in result["final_answer"]
     assert result["evidence"] == []
 
@@ -313,7 +321,7 @@ async def test_finalizer_excludes_duplicate_ambiguous_sources_from_prompt(
     state = _finalizer_state(tmp_path, project_id, [first_hit, duplicate_hit], user_id)
     result = await finalizer_node(state)
 
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
     assert "AMBIGUOUS SOURCE FIRST COPY" not in result["final_answer"]
     assert "AMBIGUOUS SOURCE SECOND COPY" not in result["final_answer"]
     assert result["evidence"] == []
@@ -336,7 +344,7 @@ async def test_finalizer_refuses_when_no_valid_evidence_remains(tmp_path, monkey
         _finalizer_state(tmp_path, project_id, [hit], user_id)
     )
 
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
     validate.assert_not_called()
     assert result["stop_reason"] == "insufficient_evidence"
     assert "INVALID EVIDENCE THAT MUST NOT REACH LLM" not in result["final_answer"]
@@ -360,7 +368,7 @@ async def test_finalizer_keeps_original_numeric_index_for_valid_evidence(
     result = await finalizer_node(
         _finalizer_state(tmp_path, project_id, [invalid_hit, valid_hit], user_id)
     )
-    prompt = llm.ainvoke.await_args.args[0][1].content
+    prompt = llm.astream.call_args.args[0][1].content
 
     assert "INVALID FIRST ITEM" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -476,7 +484,7 @@ async def test_finalizer_ignores_legacy_files_without_graph_selected_evidence(
 
     result = await finalizer_node(state)
 
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
     assert "Authoritative source chunk content." not in result["final_answer"]
     assert result["evidence"] == []
 
@@ -515,7 +523,7 @@ async def test_finalizer_can_rewrite_prior_answer_with_revalidated_citations(
     )
 
     result = await finalizer_node(state)
-    prompt = llm.ainvoke.await_args.args[0][1].content
+    prompt = llm.astream.call_args.args[0][1].content
     validation = await citation_validator_node(
         {
             **state,
@@ -527,7 +535,7 @@ async def test_finalizer_can_rewrite_prior_answer_with_revalidated_citations(
     )
 
     assert "The answer explains three design principles [1]." in prompt
-    assert "only when those same markers map to" in llm.ainvoke.await_args.args[0][0].content
+    assert "only when those same markers map to" in llm.astream.call_args.args[0][0].content
     assert "Authoritative source chunk content." in prompt
     assert result["final_answer"] == "Ba nguyên tắc thiết kế [1]."
     assert [record.evidence_index for record in result["evidence"]] == [1]
@@ -549,13 +557,13 @@ async def test_finalizer_does_not_send_unauthorized_or_stale_chunk_content_to_ll
     repos["projects"].get_project = lambda _id: None
 
     await finalizer_node(state)
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
 
     repos["projects"].get_project = lambda _id: SimpleNamespace(owner_user_id=user_id)
     chunk.source_digest = "f" * 64
     second_state = _finalizer_state(tmp_path / "second", project_id, [hit], user_id)
     await finalizer_node(second_state)
-    assert llm.ainvoke.await_count == 0
+    assert llm.astream.call_count == 0
 
 
 def test_live_pdf_digest_page_and_project_owner_validation():
@@ -653,6 +661,49 @@ async def test_validator_rejects_unknown_index_and_preserves_no_citation_behavio
     )
     assert no_citation["unverified_claims"] is None
     assert no_citation["citation_overall_status"] == CitationValidationStatus.UNSUPPORTED.value
+
+
+@pytest.mark.anyio
+async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch):
+    service, _, user_id, project_id, _, _, raw_hit = _setup()
+    monkeypatch.setattr(
+        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        lambda: service,
+    )
+    verifier = MagicMock()
+    verifier.ainvoke = AsyncMock(
+        return_value=SimpleNamespace(
+            content='{"supported_markers": [], "unsupported_markers": ["1"]}'
+        )
+    )
+    monkeypatch.setattr(
+        "app.graph.nodes.citation_validator.get_llm_client",
+        lambda *_args, **_kwargs: verifier,
+    )
+    evidence, _ = service.prepare_evidence([raw_hit], project_id=str(project_id))
+    result = await citation_validator_node(
+        {
+            "task_id": "citation-semantic-check",
+            "directive": "Does a tuple stay immutable after creation?",
+            "user_id": str(user_id),
+            "project_id": str(project_id),
+            "final_answer": "A tuple stays immutable [1].",
+            "evidence": evidence,
+            "selected_evidence": [raw_hit],
+            "selected_evidence_run_id": "citation-semantic-check",
+            "selected_evidence_turn": 1,
+            "current_turn": 1,
+            "evidence_reuse_approved": False,
+            "history_reuse_approved": False,
+            "evidence_issues": [],
+            "citation_retry_counter": 0,
+        },
+        config={},
+    )
+
+    assert result["unverified_claims"] == ["1"]
+    assert result["citation_validation_results"][0].status == CitationValidationStatus.UNSUPPORTED
+    verifier.ainvoke.assert_awaited_once()
 
 
 @pytest.mark.anyio

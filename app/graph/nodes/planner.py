@@ -1,4 +1,3 @@
-import tempfile
 import logging
 import uuid
 from pathlib import Path
@@ -22,7 +21,7 @@ async def planner_node(state: AgentState) -> dict:
         raise ValueError("task_id is required in AgentState")
 
     # Use a system-independent temporary directory for cross-platform support
-    state_dir_path = Path(tempfile.gettempdir()) / "sac_states" / str(task_id)
+    state_dir_path = Path(state.get("state_dir") or (Path("storage/sandbox-workspaces") / str(task_id)))
     state_dir_path.mkdir(parents=True, exist_ok=True)
     state_dir = str(state_dir_path)
 
@@ -54,7 +53,8 @@ async def planner_node(state: AgentState) -> dict:
         "or `{'page_number': [3, 4]}`; page numbers are one-based. Filters combine with project isolation.\n"
         "   - `sdk.list_document_summaries() -> List[dict]` returns summary status and only generated summaries "
         "whose source digest matches the current parsed document, scoped to this project.\n"
-        "   - `await sdk.fanout(queries: List[str], source: str = 'index', limit_per_query: int = 5) -> List[List[SearchHit]]`\n"
+        "   - `await sdk.fanout(base_query: str, variants: List[str], concurrency: int = 12) -> List[SearchHit]`\n"
+        "     Runs each variant concurrently (bounded by `concurrency`), then flattens and deduplicates the hits.\n"
         "   - `sdk.rank(hits: List[SearchHit], method: str = 'hybrid', top_k: int = 20) -> List[SearchHit]`\n"
         "   - `sdk.dedupe(hits: List[SearchHit]) -> List[SearchHit]`\n"
         "   - `await sdk.embed(texts: List[str]) -> List[List[float]]`\n"
@@ -68,19 +68,42 @@ async def planner_node(state: AgentState) -> dict:
         "   - `sdk.summarize(texts: List[str], max_words: int = 100) -> str`\n"
         "   - `sdk.infer_vendor(text: str) -> str`\n"
         "   - `sdk.official_vendor_advisory(vendor: str) -> str`\n\n"
+        "### Retrieval quality requirements:\n"
+        "- The user's language may differ from the document language. For Vietnamese questions over English documents, "
+        "search with both a concise Vietnamese query and an English translation of the key concepts. Use `sdk.fanout` "
+        "for these variants, then deduplicate and rank the combined hits. Preserve exact technical terms in at least one query.\n"
+        "- For a multi-part question, use one `sdk.fanout(base_query, variants=[...], concurrency=4)` call for the distinct "
+        "subtopics instead of awaiting several `sdk.retrieve()` calls one after another. `fanout` returns a flat, deduplicated "
+        "list of `SearchHit` objects.\n"
+        "- Build query variants only from the facts the user asks about. Exclude instructions about citation format, "
+        "answer style, or what to do when information is missing; those are not retrieval topics.\n"
+        "- Use at most one concise retrieval query for each independently answerable factual subtopic. Do not create "
+        "variants from phrasing such as 'answer in order', 'for each item', 'cite the source', or 'do not guess'; "
+        "these are response constraints, not search queries. If there are four factual subtopics, use about four "
+        "focused variants, not a separate variant for every clause or formatting instruction.\n"
+        "- For questions about whether a detail is missing, retrieve the complete relevant section when possible and "
+        "state absence only within the evidence actually inspected (for example, 'not specified in the retrieved "
+        "passage'), unless the full document was searched.\n"
+        "- For a specific definition or comparison, include the exact concept names and likely source wording in the search "
+        "query (for example, `tuple immutable`, `list mutable`, or `assignment operator variables`).\n"
+        "- Inspect the retrieved `content` before deciding there is enough evidence. Do not treat a merely nearby topic, "
+        "file title, or weak vector match as support. If no retrieved excerpt directly answers the question, report that "
+        "the retrieved passages do not contain enough information. Keep rules, exceptions, procedures, deadlines, and "
+        "penalties separate; do not infer one from another.\n\n"
         "### Types:\n"
         "All hits are `SearchHit` instances with fields: `id`, `title`, `content`, `url`, `score`, and `metadata`.\n\n"
         "### Sandbox Rules & Workspace Isolation:\n"
         "- The workspace path is pre-defined and exposed as the global `STATE_DIR` (Path instance).\n"
         "- Retrieval results are recorded automatically by the SDK as run- and turn-scoped artifacts. "
-        "Do not create, overwrite, or read `final_results.json` or guess a retrieval artifact filename. "
-        "The graph selects and validates evidence; only call retrieval for the current directive and use its returned hits for analysis.\n"
+        "Do not create, overwrite, open, or guess a retrieval artifact filename. The graph selects and validates evidence. "
+        "Use the `SearchHit` objects returned by retrieval directly in the same turn; if a later turn needs more evidence, "
+        "call retrieval again rather than reading workspace files.\n"
         "- You may write non-evidence intermediate outputs inside `STATE_DIR` using `pathlib` and `json`; "
         "never treat a manually written file as authoritative citation evidence.\n"
         "- When you have gathered sufficient search hits to answer the directive, write "
         "`STATE_DIR / 'completion_signal.json'` with `{'is_complete': True, 'coverage_score': 1.0, 'confidence_score': 1.0}`.\n"
         "- If you generate deliverables (e.g., summaries, reports, tables), write them directly to files inside `STATE_DIR` (e.g. `summary.md` or `data.csv`).\n"
-        "- Code execution is sandbox-validated. Bare `open`, `eval`, `exec`, `sys`, and `subprocess` imports or dangerous OS calls (`os.system`) are BLOCKED. "
+        "- Code execution is sandbox-validated. Calls to `open`, `eval`, `exec`, `sys`, and `subprocess` imports or dangerous OS calls (`os.system`) are BLOCKED. "
         "You can import standard allowed modules: `json`, `re`, `math`, `datetime`, `collections`, `itertools`, "
         "`functools`, `pathlib`, `typing`, `asyncio`, `os`, and `app.sdk`.\n"
         "- Ensure you write code inside standard Python markdown fences like:\n"
@@ -100,8 +123,9 @@ async def planner_node(state: AgentState) -> dict:
         "# The SDK persists retrieval artifacts; do not write final_results.json.\n"
         "(STATE_DIR / 'completion_signal.json').write_text(json.dumps({'is_complete': True, 'coverage_score': 1.0, 'confidence_score': 1.0}))\n"
         "```\n\n"
-        "Think step-by-step. Break the problem into incremental turns. "
-        "At each turn, execute code, observe results from the output files in `STATE_DIR`, and refine your strategy."
+        "Plan independent evidence searches together in one turn using `sdk.fanout` when it improves coverage. "
+        "Use another turn only when retrieved evidence shows a specific unresolved gap, and use returned `SearchHit` objects "
+        "rather than reading retrieval artifacts from `STATE_DIR`."
     )
 
     # 3. Recall Long-Term Memories (LTM) based on User Directive
@@ -149,6 +173,7 @@ async def planner_node(state: AgentState) -> dict:
         "current_turn": 0,
         "max_turns": state.get("max_turns") or 10,
         "state_dir": state_dir,
+        "evidence_dir": state.get("evidence_dir"),
         "state_files": state.get("state_files") or [],
         "turn_summaries": state.get("turn_summaries") or [],
         "coverage_score": state.get("coverage_score") or 0.0,

@@ -2,6 +2,7 @@ import asyncio
 import functools
 import logging
 from typing import Any, Callable
+from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +16,8 @@ def service_boundary(operation_name: str):
                     result = await func(*args, **kwargs)
                     logger.info(f"Successfully completed operation: {operation_name}")
                     return result
+                except HTTPException:
+                    raise
                 except Exception as e:
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                     raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
@@ -27,6 +30,8 @@ def service_boundary(operation_name: str):
                     result = func(*args, **kwargs)
                     logger.info(f"Successfully completed operation: {operation_name}")
                     return result
+                except HTTPException:
+                    raise
                 except Exception as e:
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                     raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e

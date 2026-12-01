@@ -1,0 +1,4 @@
+fastapi>=0.115,<0.120
+uvicorn>=0.22,<1
+pydantic>=2.7,<3
+httpx>=0.27,<1

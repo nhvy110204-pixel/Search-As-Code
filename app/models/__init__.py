@@ -2,6 +2,7 @@ from .base import Base
 from .user import User
 from .audit_log import AuditLog
 from .api_key import APIKey
+from .user_llm_key import UserLLMKey
 from .auth_refresh_token import AuthRefreshToken
 from .user_preference import UserPreference
 from .user_memory import UserMemory, MemoryType
@@ -25,6 +26,7 @@ __all__ = [
     "User",
     "AuditLog",
     "APIKey",
+    "UserLLMKey",
     "AuthRefreshToken",
     "UserPreference",
     "UserMemory",

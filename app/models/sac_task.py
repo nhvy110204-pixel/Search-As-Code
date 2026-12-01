@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .task_artifact import TaskArtifact
     from .project import Project
     from .user import User
+    from .chat_stream_run import ChatStreamRun
 
 class SACTask(AIEntityMixin, Base):
     """
@@ -37,6 +38,7 @@ class SACTask(AIEntityMixin, Base):
     
     # Metrics cộng dồn theo thời gian thực (Cập nhật ở cuối mỗi Turn bởi Worker)
     total_steps: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     total_duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     total_cost_usd: Mapped[Decimal] = mapped_column(DECIMAL(10, 6), default=Decimal("0.0"), server_default=text("0.0"), nullable=False)
 
@@ -48,6 +50,7 @@ class SACTask(AIEntityMixin, Base):
     api_key: Mapped[Optional["APIKey"]] = relationship("APIKey", back_populates="tasks")
     operations: Mapped[List["SDKOperation"]] = relationship("SDKOperation", back_populates="task", cascade="all, delete-orphan", order_by="SDKOperation.turn_number")
     artifacts: Mapped[List["TaskArtifact"]] = relationship("TaskArtifact", back_populates="task", cascade="all, delete-orphan")
+    stream_run: Mapped[Optional["ChatStreamRun"]] = relationship("ChatStreamRun", back_populates="sac_task", uselist=False)
 
     __table_args__ = (
         Index("idx_tasks_user_status", "user_id", "status"),

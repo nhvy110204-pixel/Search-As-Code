@@ -79,6 +79,7 @@ class ChatStreamPreparer:
         content: str,
         user_id: uuid.UUID,
         cached_content: str,
+        citation_evidence: list[dict[str, Any]] | None = None,
     ) -> tuple[ChatMessage, ChatMessage]:
         """
         Chuẩn bị và lưu trực tiếp tin nhắn User và Assistant vào database ở trạng thái COMPLETED
@@ -126,6 +127,17 @@ class ChatStreamPreparer:
                 )
             )
             uow.chat_messages.update(assistant_message, {"status": MessageStatus.COMPLETED})
+            if citation_evidence:
+                valid_evidence = []
+                for item in citation_evidence:
+                    try:
+                        valid_evidence.append(EvidenceRecord.model_validate(item).model_dump(mode="json"))
+                    except (TypeError, ValueError):
+                        continue
+                if valid_evidence:
+                    metadata = dict(assistant_message.metadata_) if isinstance(assistant_message.metadata_, dict) else {}
+                    metadata["citation_evidence"] = valid_evidence
+                    uow.chat_messages.update(assistant_message, {"metadata_": metadata})
 
             # Xóa cache lịch sử cũ để cập nhật lịch sử chat mới
             redis_cache_service.invalidate_history(session_id)
