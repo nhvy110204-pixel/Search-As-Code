@@ -47,6 +47,11 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
             "data": {}
         }
         yield {
+            "event": "on_llm_stream",
+            "metadata": {"langgraph_node": "reasoner"},
+            "data": {"chunk": "Internal reasoning before the script"},
+        }
+        yield {
             "event": "on_chain_end",
             "metadata": {"langgraph_node": "reasoner"},
             "data": {"output": {"_pending_code": "print('Code')"}}
@@ -62,7 +67,7 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
             "metadata": {"langgraph_node": "executor"},
             "data": {"output": {"turns": [{"stdout": "Output", "stderr": "", "returncode": 0}]}}
         }
-        # 4. Invalid first draft must remain buffered until citation validation.
+        # 4. Unverified drafts stay buffered and are discarded on validation failure.
         yield {
             "event": "on_chain_start",
             "metadata": {"langgraph_node": "finalizer"},
@@ -91,12 +96,22 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
         yield {
             "event": "on_llm_stream",
             "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Final response [1]"}
+            "data": {"chunk": "Final "}
+        }
+        yield {
+            "event": "on_llm_stream",
+            "metadata": {"langgraph_node": "finalizer"},
+            "data": {"chunk": "response "}
+        }
+        yield {
+            "event": "on_llm_stream",
+            "metadata": {"langgraph_node": "finalizer"},
+            "data": {"chunk": "[1]"}
         }
         yield {
             "event": "on_chain_end",
             "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": None}}
+            "data": {"output": {"unverified_claims": None, "final_answer": "Final response [1]"}}
         }
     
     mock_astream_events.side_effect = mock_events_generator
@@ -209,6 +224,12 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
     assert "message.created" in event_names
     assert "agent.plan" in event_names
     assert "agent.code" in event_names
+    assert "agent.code.delta" not in event_names
+    assert all(
+        "Internal reasoning before the script" not in event["data"]
+        and "Invalid draft [2]" not in event["data"]
+        for event in events
+    )
     assert "agent.sandbox_output" in event_names
     assert "message.delta" in event_names
     assert "message.done" in event_names
@@ -219,7 +240,8 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
     # Check contents
     plan_event = [e for e in events if e["event"] == "agent.plan" and "completed" in e["data"]][0]
     plan_data = json.loads(plan_event["data"])
-    assert "Planning to search." in plan_data["plan"]
+    assert "plan" not in plan_data
+    assert "Planning to search." not in plan_event["data"]
     assert "duration_ms" in plan_data
 
     code_event = [e for e in events if e["event"] == "agent.code" and "completed" in e["data"]][0]
@@ -233,13 +255,22 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
     done_event = [e for e in events if e["event"] == "message.done"][0]
     done_data = json.loads(done_event["data"])
     assert done_data["content"] == "Final response [1]"
-    delta_content = "".join(
-        json.loads(event["data"])["content"]
-        for event in events
-        if event["event"] == "message.delta"
+    assert "sac_final_state_load" in done_data["stage_timings_ms"]
+    assert "sac_response_persistence" in done_data["stage_timings_ms"]
+    assert "message.reset" not in event_names
+    validated_idx = max(
+        i
+        for i, event in enumerate(events)
+        if event["event"] == "agent.validating_citations"
+        and json.loads(event["data"]).get("status") == "completed"
     )
-    assert delta_content == "Final response [1]"
-    assert "Invalid draft" not in delta_content
+    answer_deltas = [
+        json.loads(event["data"])["content"]
+        for event in events[validated_idx + 1:]
+        if event["event"] == "message.delta"
+    ]
+    assert answer_deltas == ["Final ", "response ", "[1]"]
+    assert "".join(answer_deltas) == "Final response [1]"
     retrieval_events = [e for e in events if e["event"] == "agent.retrieval"]
     assert len(retrieval_events) == 1
     retrieval_event = json.loads(retrieval_events[0]["data"])

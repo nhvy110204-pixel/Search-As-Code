@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from app.schemas.dto.source import EvidenceRecord
+from app.services.chat.streamer import extract_text_content
 
 _SECRET_TEXT_PATTERN = re.compile(
     r"(?i)\b(?:bearer\s+)[A-Za-z0-9._~+/-]+=*|"
@@ -87,17 +88,24 @@ class SACGraphStreamer:
         self.message_id = message_id
         self.next_event_id = event_id
         self.node_start_times: dict[str, float] = {}
-        self.content_deltas: list[str] = []
         self.pending_finalizer_content: list[str] = []
+        self.validated_finalizer_content: list[str] = []
+        self.has_validated_answer = False
 
     def _event(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = self.streamer._create_event(self.next_event_id, name, payload)
         self.next_event_id += 1
         return result
 
-    def pop_content_deltas(self) -> list[str]:
-        deltas, self.content_deltas = self.content_deltas, []
-        return deltas
+    def _buffer_finalizer_content(self, content: str) -> None:
+        self.pending_finalizer_content.append(content)
+
+    def take_validated_answer_chunks(self, answer: str) -> list[str]:
+        buffered = self.validated_finalizer_content
+        if "".join(buffered) != answer:
+            buffered = [answer] if answer else []
+        self.validated_finalizer_content = []
+        return buffered
 
     def map_event(self, event: dict[str, Any]) -> list[dict[str, Any]]:
         mapped: list[dict[str, Any]] = []
@@ -109,7 +117,13 @@ class SACGraphStreamer:
             self.node_start_times[node_name] = time.perf_counter()
             if node_name == "finalizer":
                 self.pending_finalizer_content = []
-            if node_name != "finalizer":
+                self.validated_finalizer_content = []
+                mapped.append(self._event("agent.thinking", {
+                    "message_id": self.message_id,
+                    "status": "started",
+                    "content": "Đang soạn câu trả lời từ tài liệu truy xuất...",
+                }))
+            else:
                 event_names = {
                     "planner": "agent.plan",
                     "reasoner": "agent.code",
@@ -128,25 +142,23 @@ class SACGraphStreamer:
             if not isinstance(output, dict):
                 return mapped
             if node_name == "planner":
-                messages = output.get("messages", [])
-                plan = getattr(messages[-1], "content", str(messages[-1])) if messages else ""
                 mapped.append(self._event("agent.plan", {
                     "message_id": self.message_id, "status": "completed",
-                    "plan": plan, "duration_ms": duration_ms,
+                    "content": "Đang tìm và đối chiếu tài liệu...",
+                    "duration_ms": duration_ms,
                 }))
             elif node_name == "finalizer":
-                stop_reason = output.get("stop_reason")
-                if getattr(stop_reason, "value", stop_reason) == "internal_error":
-                    self.pending_finalizer_content = []
-                    mapped.append(self._event("message.reset", {
-                        "message_id": self.message_id,
-                    }))
-                    fallback_answer = output.get("final_answer") or ""
-                    if fallback_answer:
-                        self.content_deltas.append(fallback_answer)
-                        mapped.append(self._event("message.delta", {
-                            "message_id": self.message_id, "content": fallback_answer,
-                        }))
+                final_answer = output.get("final_answer") or ""
+                buffered_text = "".join(self.pending_finalizer_content)
+                if final_answer != buffered_text:
+                    if buffered_text and final_answer.startswith(buffered_text):
+                        self._buffer_finalizer_content(
+                            final_answer[len(buffered_text):]
+                        )
+                    else:
+                        self.pending_finalizer_content = (
+                            [final_answer] if final_answer else []
+                        )
             elif node_name == "reasoner":
                 mapped.append(self._event("agent.code", {
                     "message_id": self.message_id, "status": "completed",
@@ -167,49 +179,41 @@ class SACGraphStreamer:
                 if turns and turns[-1].get("returncode", 0) != 0:
                     mapped.append(self._event("agent.debugging", {
                         "message_id": self.message_id, "retry_count": len(turns),
-                        "error": safe_debug_text(turns[-1].get("stderr", "Unknown sandbox error")),
+                        "status": "retrying",
                     }))
             elif node_name == "citation_validator":
                 unverified = output.get("unverified_claims")
                 if unverified:
                     self.pending_finalizer_content = []
-                    mapped.append(self._event("message.reset", {
-                        "message_id": self.message_id,
-                    }))
                     mapped.append(self._event("agent.debugging", {
                         "message_id": self.message_id,
                         "retry_count": output.get("citation_retry_counter", 1),
-                        "error": f"Invalid citations detected: {unverified}. Retrying finalizer node...",
+                        "status": "retrying",
                     }))
-                elif self.pending_finalizer_content:
-                    verified_content = (
-                        output.get("final_answer")
-                        or "".join(self.pending_finalizer_content)
-                    )
-                    self.pending_finalizer_content = []
-                    self.content_deltas.append(verified_content)
-                    mapped.append(self._event("message.delta", {
+                else:
+                    verified_content = output.get("final_answer")
+                    if not isinstance(verified_content, str):
+                        verified_content = "".join(self.pending_finalizer_content)
+                    mapped.append(self._event("agent.validating_citations", {
                         "message_id": self.message_id,
-                        "content": verified_content,
+                        "status": "completed",
                     }))
+                    buffered = self.pending_finalizer_content
+                    if "".join(buffered) != verified_content:
+                        buffered = [verified_content] if verified_content else []
+                    self.validated_finalizer_content = buffered
+                    self.pending_finalizer_content = []
+                    self.has_validated_answer = True
         elif event_name in {"on_llm_stream", "on_chat_model_stream"}:
             chunk = event.get("data", {}).get("chunk", "")
             if hasattr(chunk, "content"):
                 chunk = chunk.content
             elif isinstance(chunk, dict):
                 chunk = chunk.get("content", "")
-            if isinstance(chunk, list):
-                chunk = "".join(
-                    part.get("text", "") if isinstance(part, dict) else ""
-                    for part in chunk
-                )
+            chunk = extract_text_content(chunk)
             if not isinstance(chunk, str) or not chunk:
                 return mapped
 
-            if node_name == "reasoner":
-                mapped.append(self._event("agent.code.delta", {
-                    "message_id": self.message_id, "delta": chunk,
-                }))
-            elif node_name == "finalizer":
-                self.pending_finalizer_content.append(chunk)
+            if node_name == "finalizer":
+                self._buffer_finalizer_content(chunk)
         return mapped

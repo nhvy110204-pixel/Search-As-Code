@@ -14,7 +14,11 @@ from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.providers import ChatStreamChunk
 from app.services.chat.stream import ChatStreamService, _retrieval_event_payload
-from app.services.chat.streamer import ChatStreamer
+from app.services.chat.streamer import (
+    ChatStreamer,
+    extract_text_content,
+    sanitize_user_facing_content,
+)
 from app.shared.enums import ChatStreamStatus, CitationValidationStatus
 
 
@@ -92,6 +96,24 @@ def test_stream_events_emit_timeout_error(monkeypatch):
 
     assert [event["event"] for event in events] == ["message.created", "error"]
     assert _event_data(events[1])["code"] == "provider_timeout"
+
+
+def test_sanitize_user_facing_content_removes_tagged_private_reasoning():
+    assert sanitize_user_facing_content(
+        "Answer <think>private reasoning</think> [1]"
+    ) == "Answer  [1]"
+    assert sanitize_user_facing_content(
+        "Answer <think>unfinished private reasoning"
+    ) == "Answer "
+
+
+def test_extract_text_content_ignores_non_text_model_blocks():
+    assert extract_text_content(
+        [
+            {"type": "reasoning", "text": "private reasoning"},
+            {"type": "text", "text": "Visible answer"},
+        ]
+    ) == "Visible answer"
 
 
 def test_idempotency_rejects_different_payload():

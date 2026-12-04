@@ -204,20 +204,45 @@ def _missing_answer_facets(directive: str, answer: str) -> list[str]:
         and re.search(r"\bkhac\b", question)
     )
     if comparison_requested:
-        has_comparison = (
-            bool(re.search(r"\bdieu\s+17\b", response))
-            and bool(re.search(r"\bdieu\s+(?:20|21)\b", response))
-            and bool(re.search(r"\b(?:hanh vi bi cam|hanh vi cam|prohibited acts)\b", response))
-            and bool(re.search(r"\b(?:khac nhau|khac voi|phan biet|trong khi|con|whereas|while|unlike)\b", response))
+        is_article_comparison = bool(
+            re.search(r"\bdieu\s+17\b", question)
+            and re.search(r"\bdieu\s+(?:20|21)\b", question)
         )
-        says_comparison_unavailable = any(
-            re.search(r"\b(?:khong|chua|not|no)\b", sentence)
-            and re.search(r"\b(?:truy xuat|tim thay|co doan|available|retrieved)\b", sentence)
-            and re.search(r"\b(?:dieu\s+17|hanh vi bi cam|article\s+17|prohibited acts)\b", sentence)
-            for sentence in response_sentences
-        )
-        if not has_comparison and not says_comparison_unavailable:
-            missing.append("đối chiếu các điều khoản được hỏi")
+        if is_article_comparison:
+            has_comparison = (
+                bool(re.search(r"\bdieu\s+17\b", response))
+                and bool(re.search(r"\bdieu\s+(?:20|21)\b", response))
+                and bool(re.search(r"\b(?:hanh vi bi cam|hanh vi cam|prohibited acts)\b", response))
+                and bool(re.search(r"\b(?:khac nhau|khac voi|phan biet|trong khi|con|whereas|while|unlike)\b", response))
+            )
+            says_comparison_unavailable = any(
+                re.search(r"\b(?:khong|chua|not|no)\b", sentence)
+                and re.search(r"\b(?:truy xuat|tim thay|co doan|available|retrieved)\b", sentence)
+                and re.search(r"\b(?:dieu\s+17|hanh vi bi cam|article\s+17|prohibited acts)\b", sentence)
+                for sentence in response_sentences
+            )
+            if not has_comparison and not says_comparison_unavailable:
+                missing.append("đối chiếu các điều khoản được hỏi")
+        else:
+            has_general_comparison = bool(
+                re.search(
+                    r"\b(?:khac nhau|khac voi|phan biet|trong khi|con|so voi|tuong tu|giong nhau|nguoc lai|trai lai|doi lap|whereas|while|unlike|contrast|compared to|both|respectively)\b",
+                    response,
+                )
+            ) or len(
+                [
+                    ln
+                    for ln in (answer or "").splitlines()
+                    if re.match(r"^\s*(?:[-*•]|\d+[.)])\s+\S+", ln)
+                ]
+            ) >= 2
+            says_unavailable = any(
+                re.search(r"\b(?:khong|chua|not|no)\b", sentence)
+                and re.search(r"\b(?:truy xuat|tim thay|co doan|du thong tin|specif|available|retrieved)\b", sentence)
+                for sentence in response_sentences
+            )
+            if not has_general_comparison and not says_unavailable:
+                missing.append("nội dung so sánh được hỏi")
 
     if re.search(r"\b(?:trang nao|trang may|so trang|trang so may|page number|which page)\b", question):
         if not re.search(r"\b(?:trang|page)\s+\d{1,4}\b", response):
@@ -593,7 +618,17 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
     uncited: list[str] = []
     lines = answer.splitlines()
     index = 0
+    in_fence = False
     while index < len(lines):
+        stripped = lines[index].strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            index += 1
+            continue
+        if in_fence:
+            index += 1
+            continue
+
         if re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", lines[index]):
             end = index
             while end + 1 < len(lines) and re.match(
@@ -602,7 +637,7 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
                 end += 1
             bullet_block = "\n".join(lines[index:end + 1])
             marker_count = len(list(_CITATION_PATTERN.finditer(bullet_block)))
-            if marker_count == 1:
+            if marker_count >= 1:
                 index = end + 1
                 continue
             block_lines = lines[index:end + 1]
@@ -642,16 +677,29 @@ def _remove_unverified_sentences(
             unsupported_lines.add(line_index)
 
     lines = answer.splitlines()
+    fenced_lines: set[int] = set()
+    in_fence = False
+    for line_index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fenced_lines.add(line_index)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            fenced_lines.add(line_index)
+
     bullet_shared_citation_lines: set[int] = set()
     index = 0
     while index < len(lines):
-        if not re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", lines[index]):
+        if index in fenced_lines or not re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", lines[index]):
             index += 1
             continue
         block_start = index
         block_end = index
-        while block_end + 1 < len(lines) and re.match(
-            r"^\s*(?:[-*•]|\d+[.)])\s+", lines[block_end + 1]
+        while (
+            block_end + 1 < len(lines)
+            and (block_end + 1) not in fenced_lines
+            and re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", lines[block_end + 1])
         ):
             block_end += 1
         block_markers = list(
@@ -671,10 +719,18 @@ def _remove_unverified_sentences(
                 unsupported_lines.update(range(block_start, block_end + 1))
             else:
                 bullet_shared_citation_lines.update(range(block_start, block_end + 1))
+        elif len(block_markers) > 1:
+            # In a multi-bullet block with mixed citations, keep lines that aren't explicitly unsupported
+            for b_idx in range(block_start, block_end + 1):
+                if b_idx not in unsupported_lines:
+                    bullet_shared_citation_lines.add(b_idx)
         index = block_end + 1
 
     kept_lines: list[str] = []
     for line_index, line in enumerate(lines):
+        if line_index in fenced_lines:
+            kept_lines.append(line)
+            continue
         if line_index in unsupported_lines:
             continue
         kept = []
@@ -1201,7 +1257,7 @@ async def citation_validator_node(
                     from app.graph.nodes.finalizer import _append_grounded_scope_repairs
 
                     repair_evidence = list(evidence_by_index.values())
-                    repair_statuses, repair_contents = evidence_service.validate_evidence_with_content(
+                    repair_statuses, repair_contents = create_citation_evidence_service().validate_evidence_with_content(
                         repair_evidence,
                         user_id=state.get("user_id"),
                         project_id=state.get("project_id"),

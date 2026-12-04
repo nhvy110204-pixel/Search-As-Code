@@ -9,6 +9,7 @@ from langchain_openai import ChatOpenAI
 from app.config.settings import settings
 from app.graph.state.agent_state import AgentState
 from app.core.llm_factory import get_llm_client
+from app.services.chat.streamer import extract_text_content
 from app.shared.enums import StopReason
 
 logger = logging.getLogger(__name__)
@@ -284,15 +285,9 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
     try:
         response_parts: list[str] = []
         async for chunk in llm.astream(messages_payload, config=config):
-            content = getattr(chunk, "content", "")
-            if isinstance(content, str):
+            content = extract_text_content(getattr(chunk, "content", ""))
+            if content:
                 response_parts.append(content)
-            elif isinstance(content, list):
-                response_parts.extend(
-                    block["text"]
-                    for block in content
-                    if isinstance(block, dict) and isinstance(block.get("text"), str)
-                )
         response_text = "".join(response_parts)
     except Exception as e:
         model_call_failed = True

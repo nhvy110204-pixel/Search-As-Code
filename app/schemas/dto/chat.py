@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -32,3 +32,4 @@ class PreparedChatStream:
     query_hash: Optional[str] = None
     response_language: str = "en"
     conversation_history: list[dict[str, Any]] | None = None
+    stage_timings_ms: dict[str, float] = field(default_factory=dict)

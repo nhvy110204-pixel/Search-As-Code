@@ -79,6 +79,13 @@ CHAT_STREAM_TIME_TO_FIRST_DELTA_SECONDS = Histogram(
     buckets=AI_LATENCY_BUCKETS,
 )
 
+CHAT_PIPELINE_STAGE_DURATION_SECONDS = Histogram(
+    "chat_pipeline_stage_duration_seconds",
+    "Duration of individual chat pipeline stages",
+    ["stage"],
+    buckets=AI_LATENCY_BUCKETS,
+)
+
 # Ingestion pipeline metrics
 UPLOAD_REQUESTS_TOTAL = Counter(
     'upload_requests_total',
@@ -300,6 +307,13 @@ def record_chat_stream_failed(duration_seconds: float):
 def record_chat_stream_disconnected(duration_seconds: float):
     CHAT_STREAMS_TOTAL.labels(status="disconnected").inc()
     CHAT_STREAM_DURATION_SECONDS.labels(status="disconnected").observe(duration_seconds)
+
+
+def record_chat_pipeline_stage(stage: str, duration_seconds: float) -> None:
+    CHAT_PIPELINE_STAGE_DURATION_SECONDS.labels(stage=stage).observe(
+        max(duration_seconds, 0.0)
+    )
+
 
 # Ingestion metric helper functions
 def track_upload_status(status: str):

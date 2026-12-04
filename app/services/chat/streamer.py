@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
+from typing import Any
 
 from app.config.settings import settings
 from app.observability.metrics import (
@@ -16,6 +18,33 @@ from app.services.chat.providers import ChatCompletionProvider
 from app.services.chat.stream_state import stream_state_manager
 
 logger = logging.getLogger(__name__)
+
+_THINK_BLOCK_PATTERN = re.compile(
+    r"<think\b[^>]*>.*?</think\s*>|<think\b[^>]*>.*\Z",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+
+def extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") in {None, "text", "output_text"}
+            and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def sanitize_user_facing_content(content: str) -> str:
+    """Remove explicitly tagged private reasoning from assistant output."""
+    without_thinking = _THINK_BLOCK_PATTERN.sub("", content)
+    return re.sub(
+        r"</think\s*>", "", without_thinking, flags=re.IGNORECASE
+    )
 
 
 class ChatStreamer:

@@ -21,6 +21,11 @@ from app.rag.embeddings.manager import EmbeddingManager
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.shared.enums import CitationValidationStatus
 from app.services.chat.sac_graph_streamer import retrieval_event_payload as _retrieval_event_payload
+from app.services.chat.stage_timing import ChatStageTimings
+from app.services.chat.streamer import (
+    extract_text_content,
+    sanitize_user_facing_content,
+)
 from app.guardrails.alignment import build_proactive_refusal
 from app.shared.language import detect_response_language, response_language_instruction
 from app.services.rag.hybrid_retrieval import hybrid_search_vectors
@@ -115,6 +120,7 @@ class DirectRAGFallbackService:
         fallback_reason: str,
         execution_mode: str = "direct_rag_fallback",
         is_fallback: bool = True,
+        timings: ChatStageTimings | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         return self._stream_events(
             prepared=prepared,
@@ -128,6 +134,7 @@ class DirectRAGFallbackService:
             fallback_reason=fallback_reason,
             execution_mode=execution_mode,
             is_fallback=is_fallback,
+            timings=timings,
         )
 
     async def _stream_events(
@@ -144,7 +151,12 @@ class DirectRAGFallbackService:
         fallback_reason: str,
         execution_mode: str = "direct_rag_fallback",
         is_fallback: bool = True,
+        timings: ChatStageTimings | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        owns_timings = timings is None
+        if timings is None:
+            timings = ChatStageTimings(str(prepared.run_id), execution_mode)
+        timings.set_execution_mode(execution_mode)
         try:
             response_language = detect_response_language(directive_text)
             self.chat._mark_execution_mode(prepared, execution_mode, fallback_reason)
@@ -157,19 +169,21 @@ class DirectRAGFallbackService:
 
             # 1. Direct Qdrant Search
             provider = EmbeddingManager.get_provider(async_mode=False)
-            query_vector = provider.embed_text(directive_text)
+            with timings.measure("simple_rag_query_embedding"):
+                query_vector = provider.embed_text(directive_text)
             q_filter = Filter(must=[FieldCondition(key="project_id", match=MatchValue(value=str(project_id)))]) if project_id else None
 
             retrieval_limit = _retrieval_limit(execution_mode, is_fallback)
-            search_results = hybrid_search_vectors(
-                query=directive_text,
-                query_vector=query_vector,
-                project_id=str(project_id) if project_id else None,
-                limit=retrieval_limit,
-                query_filter=q_filter,
-                qdrant=qdrant_manager,
-                collection_name=settings.QDRANT_COLLECTION_CHUNKS,
-            )
+            with timings.measure("simple_rag_retrieval"):
+                search_results = hybrid_search_vectors(
+                    query=directive_text,
+                    query_vector=query_vector,
+                    project_id=str(project_id) if project_id else None,
+                    limit=retrieval_limit,
+                    query_filter=q_filter,
+                    qdrant=qdrant_manager,
+                    collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+                )
             best_dense_score = max(
                 (
                     float((result.get("retrieval_metadata") or {}).get("dense_score") or 0.0)
@@ -179,22 +193,26 @@ class DirectRAGFallbackService:
             )
             if response_language == "vi" and best_dense_score < _CROSS_LANGUAGE_FALLBACK_SCORE:
                 try:
-                    english_query = await _translate_retrieval_query(
-                        directive_text,
-                        str(project_id),
-                        decrypted_keys,
-                        personal_llm_config,
-                    )
-                    if english_query and english_query.casefold() != directive_text.casefold():
-                        translated_results = hybrid_search_vectors(
-                            query=english_query,
-                            query_vector=provider.embed_text(english_query),
-                            project_id=str(project_id),
-                            limit=retrieval_limit,
-                            query_filter=q_filter,
-                            qdrant=qdrant_manager,
-                            collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+                    with timings.measure("simple_rag_query_translation"):
+                        english_query = await _translate_retrieval_query(
+                            directive_text,
+                            str(project_id),
+                            decrypted_keys,
+                            personal_llm_config,
                         )
+                    if english_query and english_query.casefold() != directive_text.casefold():
+                        with timings.measure("simple_rag_translated_embedding"):
+                            translated_vector = provider.embed_text(english_query)
+                        with timings.measure("simple_rag_translated_retrieval"):
+                            translated_results = hybrid_search_vectors(
+                                query=english_query,
+                                query_vector=translated_vector,
+                                project_id=str(project_id),
+                                limit=retrieval_limit,
+                                query_filter=q_filter,
+                                qdrant=qdrant_manager,
+                                collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+                            )
                         # The original Vietnamese pass triggered translation because
                         # it had no strong match. Do not blend its noisy top results
                         # back into the translated ranking.
@@ -205,6 +223,7 @@ class DirectRAGFallbackService:
             # Query document file_name map via UnitOfWork
             doc_name_map = {}
             db_lookup = self.chat.session_factory()
+            document_lookup_started = time.perf_counter()
             try:
                 with UnitOfWork(db_lookup, read_only=True) as uow:
                     docs_found = uow.documents.get_multi(
@@ -216,6 +235,7 @@ class DirectRAGFallbackService:
                 logger.debug("Failed to query documents via UOW in fallback: %s", doc_lookup_err)
             finally:
                 db_lookup.close()
+                timings.record("simple_rag_document_lookup", document_lookup_started)
 
             fallback_citations = []
             fallback_citation_events = []
@@ -254,18 +274,19 @@ class DirectRAGFallbackService:
                 result_by_index[evidence_index] = (res, payload)
 
             evidence_service = create_citation_evidence_service()
-            evidence_records, _evidence_issues = evidence_service.prepare_evidence(
-                raw_evidence,
-                project_id=str(project_id) if project_id else None,
-            )
-            if evidence_records:
-                validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
-                    evidence_records,
-                    user_id=str(prepared.user_id),
+            with timings.measure("simple_rag_evidence_validation"):
+                evidence_records, _evidence_issues = evidence_service.prepare_evidence(
+                    raw_evidence,
                     project_id=str(project_id) if project_id else None,
                 )
-            else:
-                validation_statuses, source_contents = {}, {}
+                if evidence_records:
+                    validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
+                        evidence_records,
+                        user_id=str(prepared.user_id),
+                        project_id=str(project_id) if project_id else None,
+                    )
+                else:
+                    validation_statuses, source_contents = {}, {}
             for evidence in evidence_records:
                 if validation_statuses.get(evidence.evidence_id) != CitationValidationStatus.SUPPORTED:
                     continue
@@ -300,6 +321,16 @@ class DirectRAGFallbackService:
             # 2. Synthesize answer with LLM
             fb_parts = []
             if evidence_lines:
+                yield self.chat.streamer._create_event(
+                    event_id,
+                    "agent.thinking",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "status": "started",
+                        "content": "Đang soạn câu trả lời từ các đoạn trích đã kiểm tra...",
+                    },
+                )
+                event_id += 1
                 llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys, "user_llm_config": personal_llm_config}}, streaming=True)
                 sys_prompt = (
                     "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
@@ -330,40 +361,33 @@ class DirectRAGFallbackService:
                     f"Các đoạn trích từ tài liệu dự án:\n{evidence_block}"
                 )
 
-                async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
-                    c_text = chunk.content if hasattr(chunk, "content") else str(chunk)
-                    if c_text:
-                        fb_parts.append(c_text)
-                        yield self.chat.streamer._create_event(
-                            event_id,
-                            "message.delta",
-                            {"message_id": str(prepared.assistant_message_id), "content": c_text}
+                llm_started_at = time.perf_counter()
+                first_token_recorded = False
+                try:
+                    async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
+                        c_text = extract_text_content(
+                            getattr(chunk, "content", str(chunk))
                         )
-                        event_id += 1
+                        if c_text:
+                            if not first_token_recorded:
+                                timings.record("simple_rag_llm_ttft", llm_started_at)
+                                first_token_recorded = True
+                            fb_parts.append(c_text)
+                finally:
+                    timings.record("simple_rag_llm_generation", llm_started_at)
             else:
                 refusal = build_proactive_refusal(list(doc_name_map.values()), response_language)
                 fb_parts.append(refusal)
-                yield self.chat.streamer._create_event(
-                    event_id,
-                    "message.delta",
-                    {
-                        "message_id": str(prepared.assistant_message_id),
-                        "content": fb_parts[0],
-                    },
-                )
-                event_id += 1
 
-            final_fb_text = "".join(fb_parts)
+            raw_fb_text = "".join(fb_parts)
+            final_fb_text = sanitize_user_facing_content(raw_fb_text)
+            if final_fb_text != raw_fb_text:
+                fb_parts = [final_fb_text] if final_fb_text else []
             is_abstention = _is_abstention_answer(final_fb_text)
             if fallback_evidence_records and not is_abstention:
                 if not re.search(r"\[1\]", final_fb_text):
                     final_fb_text = final_fb_text.rstrip() + " [1]"
-                    yield self.chat.streamer._create_event(
-                        event_id,
-                        "message.delta",
-                        {"message_id": str(prepared.assistant_message_id), "content": " [1]"},
-                    )
-                    event_id += 1
+                    fb_parts.append(" [1]")
                 for public_citation in fallback_citation_events:
                     yield self.chat.streamer._create_event(
                         event_id,
@@ -376,20 +400,36 @@ class DirectRAGFallbackService:
                 # finished answer when synthesis abstains.
                 fallback_citations = []
                 fallback_evidence_records = []
+            if "".join(fb_parts) != final_fb_text:
+                fb_parts = [final_fb_text] if final_fb_text else []
             elapsed_fb = time.perf_counter() - started_at
             fb_duration_ms = int(elapsed_fb * 1000)
             fb_tokens = max(1, len(final_fb_text.split())) * 2
             fb_tps = round(fb_tokens / (elapsed_fb or 1))
+            first_delta_at = time.perf_counter() if final_fb_text else None
 
-            self.chat.outcome.mark_completed(
-                prepared,
-                final_fb_text,
-                fb_tokens,
-                fb_tokens,
-                started_at,
-                started_at,
-                citation_evidence=fallback_evidence_records,
-            )
+            with timings.measure("simple_rag_response_persistence"):
+                self.chat.outcome.mark_completed(
+                    prepared,
+                    final_fb_text,
+                    fb_tokens,
+                    fb_tokens,
+                    started_at,
+                    first_delta_at,
+                    citation_evidence=fallback_evidence_records,
+                )
+
+            for content_chunk in fb_parts:
+                if content_chunk:
+                    yield self.chat.streamer._create_event(
+                        event_id,
+                        "message.delta",
+                        {
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": content_chunk,
+                        },
+                    )
+                    event_id += 1
 
             yield self.chat.streamer._create_event(
                 event_id,
@@ -405,6 +445,7 @@ class DirectRAGFallbackService:
                     "tps": fb_tps,
                     "is_fallback": is_fallback,
                     "execution_mode": execution_mode,
+                    "stage_timings_ms": dict(timings.stage_timings_ms),
                 }
             )
             return
@@ -428,3 +469,6 @@ class DirectRAGFallbackService:
                     "message": "Không thể xử lý câu trả lời lúc này. Vui lòng thử lại.",
                 }
             )
+        finally:
+            if owns_timings:
+                timings.log_summary()

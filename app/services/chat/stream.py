@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,11 @@ from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
 from app.services.chat.semantic_cache import semantic_cache, semantic_query_hash
+from app.services.chat.stage_timing import (
+    ChatStageTimings,
+    observe_async_stage,
+    observe_chat_stage,
+)
 from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
 from app.services.chat.sac_graph_streamer import (
@@ -59,6 +65,20 @@ from app.services.agent.budget_service import record_task_usage, record_platform
 from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
+
+_SAC_GRAPH_NODES = frozenset(
+    {
+        "planner",
+        "reasoner",
+        "executor",
+        "execution_validator",
+        "observer",
+        "finalizer",
+        "citation_validator",
+        "memory_extractor",
+    }
+)
+
 
 def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
     latest_assistant = next(
@@ -170,7 +190,10 @@ class ChatStreamService:
         self.outcome = ChatStreamOutcomeHandler(session_factory, self.stream_run_repo)
 
     @service_boundary("Prepare Chat Stream")
+    @observe_async_stage("chat_prepare")
     async def prepare_stream(self, payload: ChatStreamRequest, user: User) -> PreparedChatStream:
+        prepare_started_at = time.perf_counter()
+        prepare_stage_timings_ms: dict[str, float] = {}
         content = payload.message.strip()
         self.validator.validate_message(content)
 
@@ -183,9 +206,10 @@ class ChatStreamService:
                 content,
             )
             replay_data = self.idempotency.prepare_idempotent_response(idempotent_run)
-            return self._create_prepared_stream_for_replay(
-                idempotent_run,
-                replay_data,
+            return self._attach_prepare_timings(
+                self._create_prepared_stream_for_replay(idempotent_run, replay_data),
+                prepare_started_at,
+                prepare_stage_timings_ms,
             )
 
         self.validator.enforce_rate_limits(user.id)
@@ -208,13 +232,25 @@ class ChatStreamService:
 
         response_language = detect_response_language(content)
         query_hash = semantic_query_hash(content, response_language)
-        cached_answer, lock_acquired = await semantic_cache.get_or_lock(
-            content,
-            project_id=str(project_id),
-            language=response_language,
-        )
+        cache_lookup_started = time.perf_counter()
+        try:
+            cached_answer, lock_acquired = await semantic_cache.get_or_lock(
+                content,
+                project_id=str(project_id),
+                language=response_language,
+            )
+        finally:
+            cache_lookup_duration = time.perf_counter() - cache_lookup_started
+            prepare_stage_timings_ms["semantic_cache_lookup"] = round(
+                cache_lookup_duration * 1000, 2
+            )
+            observe_chat_stage(
+                "semantic_cache_lookup",
+                cache_lookup_duration,
+            )
 
         if cached_answer:
+            cache_validation_started = time.perf_counter()
             try:
                 cached_evidence = [
                     EvidenceRecord.model_validate(item)
@@ -235,6 +271,15 @@ class ChatStreamService:
             except Exception:
                 logger.exception("Unable to validate cached citations; bypassing cache")
                 cached_answer = None
+            finally:
+                cache_validation_duration = time.perf_counter() - cache_validation_started
+                prepare_stage_timings_ms["semantic_cache_evidence_validation"] = round(
+                    cache_validation_duration * 1000, 2
+                )
+                observe_chat_stage(
+                    "semantic_cache_evidence_validation",
+                    cache_validation_duration,
+                )
 
         if cached_answer:
             # Cache Hit: Tạo nhanh tin nhắn ở trạng thái COMPLETED trong DB
@@ -261,21 +306,25 @@ class ChatStreamService:
                 f"Semantic Cache Hit hoàn tất: session_id={payload.session_id}, user_id={user.id}"
             )
 
-            return PreparedChatStream(
-                run_id=run.id,
-                user_id=user.id,
-                project_id=project_id,
-                session_id=payload.session_id,
-                user_message_id=user_message.id,
-                assistant_message_id=assistant_message.id,
-                messages=[],
-                client_request_id=payload.client_request_id,
-                replay_content=cached_answer["content"],
-                replay_citations=cached_answer.get("citations", []),
-                replay_prompt_tokens=cached_answer.get("prompt_tokens", 0),
-                replay_completion_tokens=cached_answer.get("completion_tokens", 0),
-                query_hash=query_hash,
-                response_language=response_language,
+            return self._attach_prepare_timings(
+                PreparedChatStream(
+                    run_id=run.id,
+                    user_id=user.id,
+                    project_id=project_id,
+                    session_id=payload.session_id,
+                    user_message_id=user_message.id,
+                    assistant_message_id=assistant_message.id,
+                    messages=[],
+                    client_request_id=payload.client_request_id,
+                    replay_content=cached_answer["content"],
+                    replay_citations=cached_answer.get("citations", []),
+                    replay_prompt_tokens=cached_answer.get("prompt_tokens", 0),
+                    replay_completion_tokens=cached_answer.get("completion_tokens", 0),
+                    query_hash=query_hash,
+                    response_language=response_language,
+                ),
+                prepare_started_at,
+                prepare_stage_timings_ms,
             )
 
         user_message, assistant_message = self.preparer.prepare_messages(
@@ -316,20 +365,34 @@ class ChatStreamService:
             payload.client_request_id,
         )
 
-        return PreparedChatStream(
-            run_id=run.id,
-            sac_task_id=run.id,
-            user_id=user.id,
-            project_id=project_id,
-            session_id=payload.session_id,
-            user_message_id=user_message.id,
-            assistant_message_id=assistant_message.id,
-            messages=messages,
-            conversation_history=conversation_history,
-            client_request_id=payload.client_request_id,
-            query_hash=query_hash if lock_acquired else None,
-            response_language=response_language,
+        return self._attach_prepare_timings(
+            PreparedChatStream(
+                run_id=run.id,
+                sac_task_id=run.id,
+                user_id=user.id,
+                project_id=project_id,
+                session_id=payload.session_id,
+                user_message_id=user_message.id,
+                assistant_message_id=assistant_message.id,
+                messages=messages,
+                conversation_history=conversation_history,
+                client_request_id=payload.client_request_id,
+                query_hash=query_hash if lock_acquired else None,
+                response_language=response_language,
+            ),
+            prepare_started_at,
+            prepare_stage_timings_ms,
         )
+
+    @staticmethod
+    def _attach_prepare_timings(
+        prepared: PreparedChatStream,
+        started_at: float,
+        stage_timings_ms: dict[str, float],
+    ) -> PreparedChatStream:
+        timings = dict(stage_timings_ms)
+        timings["chat_prepare"] = round((time.perf_counter() - started_at) * 1000, 2)
+        return replace(prepared, stage_timings_ms=timings)
 
     @service_boundary("Cancel Owned Chat Stream")
     def cancel_owned_run(self, run_id: uuid.UUID, user_id: uuid.UUID) -> None:
@@ -403,15 +466,20 @@ class ChatStreamService:
                     "citations": prepared.replay_citations or [],
                     "prompt_tokens": prepared.replay_prompt_tokens,
                     "completion_tokens": prepared.replay_completion_tokens,
+                    "stage_timings_ms": prepared.stage_timings_ms,
                 },
             )
             return
 
+        stream_started_at = time.perf_counter()
+        timings = ChatStageTimings(str(prepared.run_id), "routing")
+        timings.stage_timings_ms.update(prepared.stage_timings_ms)
         # Look up project_id and encrypted_custom_api_keys via UnitOfWork
         project_id = None
         encrypted_keys = None
         personal_keys: dict[str, str] = {}
         personal_llm_config = None
+        context_load_started = time.perf_counter()
         db_session = self.session_factory()
         try:
             with UnitOfWork(db_session, read_only=True) as uow:
@@ -441,10 +509,13 @@ class ChatStreamService:
             logger.error("Failed to fetch chat session/user via UnitOfWork in stream_sac_events: %s", e)
         finally:
             db_session.close()
+            timings.record("request_context_load", context_load_started)
 
-        decrypted_keys = {**(decrypt_api_keys(encrypted_keys) or {}), **personal_keys}
+        with timings.measure("credential_decryption"):
+            decrypted_keys = {**(decrypt_api_keys(encrypted_keys) or {}), **personal_keys}
 
         if not project_id:
+            timings.log_summary()
             yield self.streamer._create_event(
                 1,
                 "error",
@@ -470,6 +541,7 @@ class ChatStreamService:
         event_id += 1
 
         # Establish state dir
+        graph_setup_started = time.perf_counter()
         state_dir = Path(settings.SANDBOX_WORKSPACE_ROOT) / str(prepared.run_id)
         state_dir.mkdir(parents=True, exist_ok=True)
         evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(prepared.run_id)
@@ -531,11 +603,15 @@ class ChatStreamService:
         graph_event_mapper = SACGraphStreamer(
             self.streamer, str(prepared.assistant_message_id), event_id
         )
-        node_start_times = graph_event_mapper.node_start_times
+        timings.record("graph_setup", graph_setup_started)
 
         try:
             history_for_route = prepared.conversation_history or []
-            if should_use_simple_rag(directive_text, history_for_route):
+            route_started = time.perf_counter()
+            use_simple_rag = should_use_simple_rag(directive_text, history_for_route)
+            timings.record("intent_route", route_started)
+            if use_simple_rag:
+                timings.set_execution_mode("simple_rag")
                 simple_events = await self.direct_rag_fallback.stream_events(
                     prepared=prepared,
                     project_id=uuid.UUID(project_id),
@@ -548,12 +624,17 @@ class ChatStreamService:
                     fallback_reason="single_document_fact_question",
                     execution_mode="simple_rag",
                     is_fallback=False,
+                    timings=timings,
                 )
                 async for simple_event in simple_events:
                     yield simple_event
                 return
 
             # Run LangGraph using astream_events
+            timings.set_execution_mode("sac")
+            chain_starts: dict[str, tuple[str, float]] = {}
+            llm_starts: dict[str, tuple[str, float]] = {}
+            llm_first_tokens: set[str] = set()
             async for event in agent_graph.astream_events(
                 initial_state,
                 version="v1",
@@ -589,6 +670,33 @@ class ChatStreamService:
                 event_name = event.get("event")
                 meta = event.get("metadata", {})
                 node_name = meta.get("langgraph_node")
+                run_key = str(event.get("run_id") or "")
+                if event_name == "on_chain_start" and node_name in _SAC_GRAPH_NODES and run_key:
+                    chain_starts[run_key] = (node_name, time.perf_counter())
+                elif event_name in {"on_chain_end", "on_chain_error"} and run_key in chain_starts:
+                    started_node, node_started_at = chain_starts.pop(run_key)
+                    timings.record(f"sac_node_{started_node}", node_started_at)
+
+                if event_name in {"on_llm_start", "on_chat_model_start"} and run_key:
+                    llm_node = node_name if node_name in _SAC_GRAPH_NODES else "other"
+                    llm_starts.setdefault(run_key, (llm_node, time.perf_counter()))
+                elif event_name in {"on_llm_stream", "on_chat_model_stream"} and run_key:
+                    llm_started = llm_starts.get(run_key)
+                    if llm_started and run_key not in llm_first_tokens:
+                        llm_first_tokens.add(run_key)
+                        timings.record(
+                            f"sac_llm_ttft_{llm_started[0]}",
+                            llm_started[1],
+                        )
+                elif event_name in {
+                    "on_llm_end",
+                    "on_chat_model_end",
+                    "on_llm_error",
+                    "on_chat_model_error",
+                } and run_key in llm_starts:
+                    llm_node, llm_started_at = llm_starts.pop(run_key)
+                    timings.record(f"sac_llm_total_{llm_node}", llm_started_at)
+
                 if event_name in {"on_llm_end", "on_chat_model_end"}:
                     input_tokens, output_tokens = _llm_event_usage(event)
                     used_tokens = input_tokens + output_tokens
@@ -614,25 +722,27 @@ class ChatStreamService:
 
                 event_id = graph_event_mapper.next_event_id
                 for mapped_event in graph_event_mapper.map_event(event):
-                    if mapped_event.get("event") == "message.reset":
-                        content_parts.clear()
                     yield mapped_event
-                content_parts.extend(graph_event_mapper.pop_content_deltas())
+
+            if not graph_event_mapper.has_validated_answer:
+                raise RuntimeError("Agent graph ended without a validated answer")
 
             event_id = graph_event_mapper.next_event_id
             # Fetch the final state of the graph to log outcome and return final answer
-            final_state = await agent_graph.aget_state(
-                config={
-                    "configurable": {
-                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
-                        "user_api_keys": decrypted_keys,
-                        "user_llm_config": personal_llm_config,
+            with timings.measure("sac_final_state_load"):
+                final_state = await agent_graph.aget_state(
+                    config={
+                        "configurable": {
+                            "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                            "user_api_keys": decrypted_keys,
+                            "user_llm_config": personal_llm_config,
+                        }
                     }
-                }
-            )
+                )
             final_answer = final_state.values.get("final_answer") or "".join(content_parts)
 
             # Only expose evidence references that passed the graph validator.
+            citation_validation_started = time.perf_counter()
             validated_evidence = final_state.values.get("validated_evidence", [])
             repair_evidence: list[EvidenceRecord] = []
             repair_contents: dict[str, str] = {}
@@ -640,6 +750,7 @@ class ChatStreamService:
                 final_state.values.get("directive") or directive_text or ""
             )
             try:
+                answer_repair_started = time.perf_counter()
                 from app.graph.nodes.citation_validator import _missing_answer_facets
                 from app.graph.nodes.finalizer import _append_grounded_scope_repairs
 
@@ -701,24 +812,6 @@ class ChatStreamService:
                                     "citation_count": len(validated_evidence),
                                 },
                             )
-                            if "".join(content_parts) != final_answer:
-                                yield self.streamer._create_event(
-                                    event_id,
-                                    "message.reset",
-                                    {"message_id": str(prepared.assistant_message_id)},
-                                )
-                                event_id += 1
-                                yield self.streamer._create_event(
-                                    event_id,
-                                    "message.delta",
-                                    {
-                                        "message_id": str(prepared.assistant_message_id),
-                                        "content": final_answer,
-                                    },
-                                )
-                                event_id += 1
-                                content_parts.clear()
-                                content_parts.append(final_answer)
             except Exception as repair_error:
                 logger.warning(
                     "Unable to apply final grounded answer repair",
@@ -727,6 +820,8 @@ class ChatStreamService:
                         "error_type": type(repair_error).__name__,
                     },
                 )
+            finally:
+                timings.record("sac_answer_repair", answer_repair_started)
 
             citations = []
             if validated_evidence:
@@ -816,6 +911,7 @@ class ChatStreamService:
                         "Unable to prepare validated citation retrieval events",
                         extra={"error_type": type(cit_err).__name__},
                     )
+            timings.record("sac_citation_validation", citation_validation_started)
 
             has_citation_marker = bool(re.search(r"\[(?:\d+|cit-[0-9a-f]{24})\]", final_answer))
             if has_citation_marker and not citations:
@@ -825,25 +921,6 @@ class ChatStreamService:
                     if prepared.response_language == "vi"
                     else "I could not verify this answer from the project documents."
                 )
-                content_parts.clear()
-                yield self.streamer._create_event(
-                    event_id,
-                    "message.reset",
-                    {"message_id": str(prepared.assistant_message_id)},
-                )
-                event_id += 1
-
-            if not content_parts and final_answer:
-                yield self.streamer._create_event(
-                    event_id,
-                    "message.delta",
-                    {
-                        "message_id": str(prepared.assistant_message_id),
-                        "content": final_answer,
-                    },
-                )
-                content_parts.append(final_answer)
-                event_id += 1
 
             # TODO: Re-enable user-facing file creation only when the user explicitly requests it.
             # produced_files = self._persist_task_outputs(prepared, state_dir, final_state.values)
@@ -856,17 +933,18 @@ class ChatStreamService:
             completion_tokens = max(1, len(final_answer.split()))
             total_tokens = prompt_tokens + completion_tokens if prompt_tokens else completion_tokens * 2
             tps = round(completion_tokens / (elapsed_sec or 1))
-            first_delta_at = node_start_times.get("finalizer")
+            first_delta_at = time.perf_counter() if final_answer else None
 
-            self.outcome.mark_completed(
-                prepared,
-                final_answer,
-                prompt_tokens,
-                completion_tokens,
-                started_at,
-                first_delta_at,
-                citation_evidence=validated_evidence,
-            )
+            with timings.measure("sac_response_persistence"):
+                self.outcome.mark_completed(
+                    prepared,
+                    final_answer,
+                    prompt_tokens,
+                    completion_tokens,
+                    started_at,
+                    first_delta_at,
+                    citation_evidence=validated_evidence,
+                )
 
             if prepared.query_hash and citations and final_answer.strip():
                 try:
@@ -888,6 +966,19 @@ class ChatStreamService:
                 except Exception:
                     logger.exception("Unable to enqueue semantic cache write task_id=%s", prepared.run_id)
 
+            for content_chunk in graph_event_mapper.take_validated_answer_chunks(final_answer):
+                if content_chunk:
+                    yield self.streamer._create_event(
+                        event_id,
+                        "message.delta",
+                        {
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": content_chunk,
+                        },
+                    )
+                    content_parts.append(content_chunk)
+                    event_id += 1
+
             # Yield final message.done event with rich stats
             yield self.streamer._create_event(
                 event_id,
@@ -904,6 +995,7 @@ class ChatStreamService:
                     "produced_files": produced_files,
                     "is_fallback": False,
                     "execution_mode": "sac",
+                    "stage_timings_ms": dict(timings.stage_timings_ms),
                 }
             )
 
@@ -943,6 +1035,7 @@ class ChatStreamService:
                 )
                 return
 
+            timings.set_execution_mode("direct_rag_fallback")
             fallback_events = await self.direct_rag_fallback.stream_events(
                 prepared=prepared,
                 project_id=project_id,
@@ -953,6 +1046,9 @@ class ChatStreamService:
                 content_parts=content_parts,
                 event_id=event_id,
                 fallback_reason=type(exc).__name__,
+                execution_mode="direct_rag_fallback",
+                is_fallback=True,
+                timings=timings,
             )
             async for fallback_event in fallback_events:
                 yield fallback_event
@@ -989,6 +1085,8 @@ class ChatStreamService:
                     shutil.rmtree(evidence_dir, ignore_errors=True)
                 except Exception:
                     logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
+            timings.record("stream_total", stream_started_at)
+            timings.log_summary()
 
     def _create_stream_run(
         self,

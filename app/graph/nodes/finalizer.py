@@ -10,6 +10,10 @@ from langchain_openai import ChatOpenAI
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.services.chat.streamer import (
+    extract_text_content,
+    sanitize_user_facing_content,
+)
 from app.models.document import Document
 from app.graph.state.agent_state import AgentState
 from app.shared.enums import CitationValidationStatus, StopReason
@@ -766,16 +770,10 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         
         response_parts: list[str] = []
         async for chunk in llm.astream(messages, config=config):
-            content = getattr(chunk, "content", "")
-            if isinstance(content, str):
+            content = extract_text_content(getattr(chunk, "content", ""))
+            if content:
                 response_parts.append(content)
-            elif isinstance(content, list):
-                response_parts.extend(
-                    block["text"]
-                    for block in content
-                    if isinstance(block, dict) and isinstance(block.get("text"), str)
-                )
-        final_answer = "".join(response_parts)
+        final_answer = sanitize_user_facing_content("".join(response_parts))
         final_answer = _append_grounded_scope_repairs(
             final_answer,
             str(directive or ""),

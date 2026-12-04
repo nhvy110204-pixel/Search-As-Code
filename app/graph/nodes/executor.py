@@ -9,9 +9,11 @@ from app.shared.enums import StopReason
 from sqlalchemy import select, func
 from pathlib import Path
 import os
+import time
 import uuid
 import logging
 from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
+from app.services.chat.stage_timing import observe_chat_stage
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +36,14 @@ async def executor_node(state: AgentState) -> dict:
     state_dir = Path(state["state_dir"])
 
     # AST validation trước khi chạm tới subprocess
-    validation_errors = validate_code(code)
+    validation_started = time.perf_counter()
+    try:
+        validation_errors = validate_code(code)
+    finally:
+        observe_chat_stage(
+            "sandbox_code_validation",
+            time.perf_counter() - validation_started,
+        )
     if validation_errors:
         error_msg = "AST validation failed:\n" + "\n".join(validation_errors)
         can_finalize_previous_evidence = (
@@ -88,7 +97,14 @@ async def executor_node(state: AgentState) -> dict:
         executor_kwargs["user_id"] = state["user_id"]
     executor = SandboxExecutor(**executor_kwargs)
     # Run execution with turn_number propagated
-    result = await executor.execute(code, timeout=120, turn_number=turn_num)
+    execution_started = time.perf_counter()
+    try:
+        result = await executor.execute(code, timeout=120, turn_number=turn_num)
+    finally:
+        observe_chat_stage(
+            "sandbox_execution",
+            time.perf_counter() - execution_started,
+        )
     if result.returncode == 429:
         execution_status = "sandbox_capacity_limited"
         safe_stderr = "Sandbox execution capacity reached; retry shortly."
