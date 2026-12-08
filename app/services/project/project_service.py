@@ -1,5 +1,9 @@
 import uuid
 from typing import Any, Dict, Optional
+
+from fastapi import HTTPException
+
+from app.config.plans import get_plan
 from app.models.project import Project
 from app.repositories.project import ProjectRepository
 from app.schemas.dto.project import ProjectCreate, ProjectUpdate, ProjectResponse, ProjectListResponse
@@ -21,6 +25,17 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
         user_agent: Optional[str] = None
     ) -> Project:
         """Create project and write audit log."""
+        plan = get_plan(self._resolve_plan(obj_in.owner_user_id))
+        if not plan.unlimited_projects:
+            owned_projects = self.project_repo.count_owned_projects(obj_in.owner_user_id)
+            if owned_projects >= plan.max_projects:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Project quota exceeded. You already have {owned_projects} projects, "
+                        f"limit: {plan.max_projects}"
+                    ),
+                )
         project = super().create(obj_in)
         if project and self.uow:
             log_audit_event(
@@ -34,6 +49,13 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
                 user_agent=user_agent
             )
         return project
+
+    def _resolve_plan(self, user_id: uuid.UUID):
+        """Lấy gói tài khoản của chủ sở hữu dự án; thiếu user thì dùng gói mặc định."""
+        if not self.uow:
+            return get_plan(None)
+        user = self.uow.users.get(user_id)
+        return get_plan(user.plan if user else None)
 
     @service_boundary("Get Project With Stats")
     def get_with_stats(self, id: uuid.UUID) -> Optional[ProjectResponse]:
@@ -56,8 +78,10 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
         if not project:
             return False
         owner_user_id = project.owner_user_id
-        success = super().delete(id, hard=hard)
-        if success and self.uow:      
+        # Audit log phải ghi TRƯỚC khi xoá: hard delete xoá hẳn row projects
+        # còn audit_logs.project_id có FK tới projects, nên ghi sau sẽ vi phạm
+        # FK và làm rollback cả việc xoá project.
+        if self.uow:
             log_audit_event(
                 uow=self.uow,
                 user_id=user_id or owner_user_id,
@@ -68,7 +92,7 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
                 ip_address=ip_address,
                 user_agent=user_agent
             )
-        return success
+        return super().delete(id, hard=hard)
 
     @service_boundary("Get Projects Paginated")
     def get_projects_paginated(

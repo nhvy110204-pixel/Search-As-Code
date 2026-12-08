@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+from typing import Any
 from uuid import UUID
 
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue
@@ -96,8 +97,9 @@ class SearchService:
                 else candidates[:limit]
             )
             citations = self.citation_manager.build(reranked)
+            document_meta = self._document_meta(uow, reranked)
             results = [
-                self._result_from_hit(hit, citations)
+                self._result_from_hit(hit, citations, document_meta)
                 for hit in reranked
                 if hit.project_id in {str(project_id) for project_id in project_ids}
             ]
@@ -105,6 +107,36 @@ class SearchService:
                 results=results,
                 aggregations=self._aggregations(results, owned_projects),
             )
+
+    @staticmethod
+    def _document_meta(uow, hits: list[SearchHit]) -> dict[str, dict[str, Any]]:
+        """Resolve tên file / mime / chủ sở hữu thật của document từ database."""
+        document_ids = []
+        for hit in hits:
+            try:
+                document_ids.append(UUID(hit.document_id))
+            except ValueError:
+                continue
+        if not document_ids:
+            return {}
+
+        documents = uow.documents.get_by_ids(list(set(document_ids)))
+        owner_ids = {document.user_id for document in documents}
+        owners = uow.users.get_multi(filters={"id__in": list(owner_ids)}) if owner_ids else []
+        owner_by_id = {owner.id: owner for owner in owners}
+
+        meta: dict[str, dict[str, Any]] = {}
+        for document in documents:
+            owner = owner_by_id.get(document.user_id)
+            meta[str(document.id)] = {
+                "file_name": document.file_name,
+                "mime_type": document.mime_type or "text/plain",
+                "owner": str(document.user_id),
+                "owner_name": (owner.email or "User").split("@")[0] if owner else None,
+                "owner_email": owner.email if owner else None,
+                "file_size": document.file_size_bytes or 0,
+            }
+        return meta
 
     @staticmethod
     def _owned_projects(uow, user_id: UUID):
@@ -211,20 +243,25 @@ class SearchService:
     def _result_from_hit(
         hit: SearchHit,
         citations: dict[str, object],
+        document_meta: dict[str, dict[str, Any]] | None = None,
     ) -> ChunkResultDTO:
         citation_id = None
         source_ref = None
         if hit.chunk_id and hit.source_digest:
             citation_id = CitationManager.identity(hit)
             source_ref = citations.get(citation_id)
+        meta = (document_meta or {}).get(hit.document_id, {})
         return ChunkResultDTO(
-            filename=hit.document_id,
-            mimetype="text/plain",
+            filename=meta.get("file_name") or hit.document_id,
+            mimetype=meta.get("mime_type") or "text/plain",
             page=hit.page_number or 1,
             text=hit.content,
             score=hit.rerank_score if hit.rerank_score is not None else hit.retrieval_score,
             source_url=CitationManager.preview_url(source_ref) if source_ref else None,
-            owner=hit.project_id,
+            owner=meta.get("owner") or hit.project_id,
+            owner_name=meta.get("owner_name"),
+            owner_email=meta.get("owner_email"),
+            file_size=meta.get("file_size") or 0,
             embedding_model=settings.EMBEDDING_MODEL_NAME,
             embedding_dimensions=settings.EMBEDDING_DIMENSION,
             index=0,
@@ -262,7 +299,13 @@ class SearchService:
 
     def _legacy_document_results(self, limit: int, current_user: User) -> SearchResponse:
         with self.uow_factory() as uow:
-            docs = uow.documents.get_active_documents(limit=limit)
+            _, project_ids = self._owned_projects(uow, current_user.id)
+            if not project_ids:
+                return self._empty_response()
+            docs = uow.documents.get_active_documents(limit=limit, project_ids=project_ids)
+            owner_ids = {doc.user_id for doc in docs}
+            owners = uow.users.get_multi(filters={"id__in": list(owner_ids)}) if owner_ids else []
+            owner_by_id = {owner.id: owner for owner in owners}
             results = [
                 ChunkResultDTO(
                     filename=doc.file_name,
@@ -272,8 +315,12 @@ class SearchService:
                     score=1.0,
                     source_url=doc.file_name,
                     owner=str(doc.user_id),
-                    owner_name=(current_user.email or "User").split("@")[0],
-                    owner_email=current_user.email,
+                    owner_name=(
+                        (owner_by_id[doc.user_id].email or "User").split("@")[0]
+                        if doc.user_id in owner_by_id
+                        else None
+                    ),
+                    owner_email=owner_by_id[doc.user_id].email if doc.user_id in owner_by_id else None,
                     file_size=doc.file_size_bytes or 0,
                     connector_type="local",
                     embedding_model=settings.EMBEDDING_MODEL_NAME,

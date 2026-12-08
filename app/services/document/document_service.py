@@ -27,6 +27,14 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         project = self.uow.projects.get(project_id)
         return bool(project and project.owner_user_id == user_id)
 
+    def _can_manage_document(self, doc: Document, user_id: Optional[uuid.UUID]) -> bool:
+        """Chỉ chủ sở hữu tài liệu hoặc chủ project mới được xóa tài liệu."""
+        if not user_id or not doc:
+            return False
+        if doc.user_id == user_id:
+            return True
+        return self.project_is_owned_by(doc.project_id, user_id)
+
     def _invalidate_cache(self, project_id: uuid.UUID) -> None:
         if not redis_cache_service.redis:
             return
@@ -101,8 +109,19 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
     ) -> bool:
 
         doc = self.repo.get(id, include_deleted=True)
-        
-        # Always attempt to clean up Qdrant vectors for this document_id
+
+        if not doc:
+            return False
+
+        if not self._can_manage_document(doc, user_id):
+            logger.warning(
+                "Rejected document delete for non-owner document_id=%s user_id=%s",
+                id,
+                user_id,
+            )
+            return False
+
+        # Chỉ dọn vector sau khi đã xác thực quyền sở hữu.
         try:
             filter_cond = Filter(
                 must=[
@@ -118,10 +137,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
             )
         except Exception as qerr:
             logger.warning(f"Failed to delete Qdrant vectors for doc {id}: {qerr}")
-
-        if not doc:
-            # Document is already not in DB (idempotent delete success)
-            return True
 
         project_id = doc.project_id
         success = super().delete(id, hard=hard)
@@ -143,7 +158,7 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
                 ip_address=ip_address,
                 user_agent=user_agent
             )
-        return success or True
+        return success
 
 
     @service_boundary("Batch Delete Documents")
@@ -157,15 +172,26 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
     ) -> Dict[str, Any]:
 
         deleted_ids = []
+        skipped_ids = []
         project_ids_to_invalidate = set()
 
         for doc_id in document_ids:
             doc = self.get(doc_id)
-            if doc:
-                if doc.project_id:
-                    project_ids_to_invalidate.add(doc.project_id)
-                if super().delete(doc_id, hard=hard):
-                    deleted_ids.append(doc_id)
+            if not doc:
+                skipped_ids.append(doc_id)
+                continue
+            if not self._can_manage_document(doc, user_id):
+                logger.warning(
+                    "Skipped document in batch delete for non-owner document_id=%s user_id=%s",
+                    doc_id,
+                    user_id,
+                )
+                skipped_ids.append(doc_id)
+                continue
+            if doc.project_id:
+                project_ids_to_invalidate.add(doc.project_id)
+            if super().delete(doc_id, hard=hard):
+                deleted_ids.append(doc_id)
 
         for pid in project_ids_to_invalidate:
             self._invalidate_cache(pid)
@@ -204,11 +230,15 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
                 user_agent=user_agent
             )
 
+        message = f"Successfully deleted {len(deleted_ids)} documents and cleaned vector indices"
+        if skipped_ids:
+            message += f"; skipped {len(skipped_ids)} documents not owned by the current user"
+
         return {
             "success": True,
             "deleted_count": len(deleted_ids),
             "deleted_document_ids": deleted_ids,
-            "message": f"Successfully deleted {len(deleted_ids)} documents and cleaned vector indices"
+            "message": message,
         }
 
 
@@ -249,28 +279,12 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         user_agent: Optional[str] = None
     ) -> Dict[str, Any]:
 
-        documents = self.doc_repo.get_by_filename(filename)
+        documents = self.doc_repo.get_by_filename(filename, user_id=user_id)
         deleted_chunks = 0
 
         for doc in documents:
             deleted_chunks += (doc.chunk_count or 1)
             self.delete(id=doc.id, user_id=user_id, ip_address=ip_address, user_agent=user_agent)
-
-        try:
-            filter_cond = Filter(
-                must=[
-                    FieldCondition(
-                        key="filename",
-                        match=MatchValue(value=filename)
-                    )
-                ]
-            )
-            qdrant_manager.delete_vectors_by_filter(
-                collection_name=settings.QDRANT_COLLECTION_CHUNKS,
-                filter_condition=filter_cond
-            )
-        except Exception as qerr:
-            logger.warning(f"Failed to delete Qdrant vectors for {filename}: {qerr}")
 
         return {
             "success": True,

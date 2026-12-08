@@ -26,6 +26,13 @@ class ChatSession(AIEntityMixin, Base):
     
     title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, comment="Tiêu đề gợi nhớ của hội thoại")
 
+    llm_key_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("user_llm_keys.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="Khóa LLM cá nhân (BYOK) được dùng cho phiên này; NULL = dùng khóa nền tảng",
+    )
+
     user: Mapped["User"] = relationship("User", back_populates="chat_sessions")
     project: Mapped["Project"] = relationship("Project", back_populates="chat_sessions")
     messages: Mapped[List["ChatMessage"]] = relationship(

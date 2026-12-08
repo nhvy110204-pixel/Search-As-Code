@@ -216,7 +216,14 @@ class IngestionPipeline:
                 
             except Exception as e:
                 logger.exception(f"Pipeline failed for document {document_id}: {e}")
-                
+
+                # Rollback trước khi ghi lỗi: nếu transaction đã bị PostgreSQL abort
+                # thì mọi lệnh ghi lỗi tiếp theo sẽ fail và che mất lỗi gốc.
+                try:
+                    uow.rollback()
+                except Exception:
+                    logger.exception("Rollback after pipeline failure failed")
+
                 current_task = uow.ingestion_tasks.get(task_id)
                 last_progress = current_task.progress if current_task else 0.0
 
@@ -278,6 +285,18 @@ class IngestionPipeline:
         pipeline_state: PipelineState
     ) -> None:
         uow.documents.update_pipeline_state(document_id, pipeline_state.to_dict())
+
+    def _try_save_pipeline_state(
+        self,
+        uow,
+        document_id: UUID,
+        pipeline_state: PipelineState
+    ) -> None:
+        """Lưu state khi đang xử lý lỗi: không được che mất lỗi gốc."""
+        try:
+            self._save_pipeline_state(uow, document_id, pipeline_state)
+        except Exception:
+            logger.exception("Failed to persist pipeline state while handling a step failure")
     
     async def _execute_pipeline(
         self,
@@ -390,7 +409,7 @@ class IngestionPipeline:
                     logger.error(f"Summary+Chunk step failed: {e}")
                     pipeline_state.mark_step_failed("summary", str(e))
                     pipeline_state.mark_step_failed("chunk", str(e))
-                    self._save_pipeline_state(uow, document_id, pipeline_state)
+                    self._try_save_pipeline_state(uow, document_id, pipeline_state)
                     
                     if step_state_summary.tries >= 3 or step_state_chunk.tries >= 3:
                         raise Exception(f"Summary+Chunk step failed after retries: {e}")
@@ -466,7 +485,7 @@ class IngestionPipeline:
                 except Exception as e:
                     logger.error(f"Step {step_name} failed: {e}")
                     pipeline_state.mark_step_failed(step_name, str(e))
-                    self._save_pipeline_state(uow, document_id, pipeline_state)
+                    self._try_save_pipeline_state(uow, document_id, pipeline_state)
                     
                     if step_state.tries >= 3:
                         raise Exception(f"Step {step_name} failed after {step_state.tries} attempts: {e}")

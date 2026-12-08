@@ -180,7 +180,11 @@ class _Uow:
         self.projects = SimpleNamespace(
             list_projects=lambda **kwargs: ([{"id": project_id}], 1)
         )
-        self.documents = SimpleNamespace(get_active_documents=lambda limit: [])
+        self.documents = SimpleNamespace(
+            get_active_documents=lambda limit, **kwargs: [],
+            get_by_ids=lambda document_ids: [],
+        )
+        self.users = SimpleNamespace(get_multi=lambda **kwargs: [])
 
     def __enter__(self):
         return self

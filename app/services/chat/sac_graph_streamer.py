@@ -91,6 +91,7 @@ class SACGraphStreamer:
         self.pending_finalizer_content: list[str] = []
         self.validated_finalizer_content: list[str] = []
         self.has_validated_answer = False
+        self.first_content_at: float | None = None
 
     def _event(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = self.streamer._create_event(self.next_event_id, name, payload)
@@ -98,6 +99,8 @@ class SACGraphStreamer:
         return result
 
     def _buffer_finalizer_content(self, content: str) -> None:
+        if content and self.first_content_at is None:
+            self.first_content_at = time.perf_counter()
         self.pending_finalizer_content.append(content)
 
     def take_validated_answer_chunks(self, answer: str) -> list[str]:

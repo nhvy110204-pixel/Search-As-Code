@@ -4,6 +4,8 @@ import json
 import uuid
 import logging
 import hashlib
+from datetime import datetime
+from typing import Any, Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
@@ -16,6 +18,32 @@ from app.services.core.redis_service import redis_cache_service
 
 bearer_scheme = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
+
+
+def _profile_checksum(user_data: dict[str, Any]) -> str:
+    """Checksum của toàn bộ profile được cache (không bao gồm secret)."""
+    parts = [
+        str(user_data.get("id")),
+        str(user_data.get("username")),
+        str(user_data.get("email")),
+        str(user_data.get("full_name")),
+        str(user_data.get("avatar_url")),
+        str(user_data.get("is_active")),
+        str(user_data.get("is_deleted")),
+        str(user_data.get("has_custom_keys")),
+        str(user_data.get("plan")),
+        str(user_data.get("updated_at")),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def get_current_user(
@@ -41,18 +69,21 @@ def get_current_user(
                 user_data = json.loads(cached_data)
 
                 # Verify checksum to ensure data integrity
-                expected_checksum = hashlib.sha256(
-                    f"{user_data['id']}:{user_data['username']}:{user_data['email']}:{user_data['is_active']}:{user_data['is_deleted']}:{user_data['has_custom_keys']}".encode("utf-8")
-                ).hexdigest()
-
-                if user_data.get("checksum") == expected_checksum:
+                if user_data.get("checksum") == _profile_checksum(user_data):
                     # Construct transient User model (never caches actual custom API keys)
                     user = User(
                         id=uuid.UUID(user_data["id"]),
                         username=user_data["username"],
                         email=user_data["email"],
-                        is_active=user_data["is_active"],
-                        is_deleted=user_data["is_deleted"],
+                        full_name=user_data.get("full_name"),
+                        avatar_url=user_data.get("avatar_url"),
+                        is_active=bool(user_data["is_active"]),
+                        is_deleted=bool(user_data["is_deleted"]),
+                        plan=user_data.get("plan") or "free",
+                        metadata_=user_data.get("metadata_") or {},
+                        deleted_at=_parse_datetime(user_data.get("deleted_at")),
+                        created_at=_parse_datetime(user_data.get("created_at")),
+                        updated_at=_parse_datetime(user_data.get("updated_at")),
                         encrypted_custom_api_keys=None
                     )
 
@@ -83,19 +114,22 @@ def get_current_user(
         if r is not None:
             has_custom_keys = user.encrypted_custom_api_keys is not None
 
-            state_checksum = hashlib.sha256(
-                f"{str(user.id)}:{user.username}:{user.email}:{user.is_active}:{user.is_deleted}:{has_custom_keys}".encode("utf-8")
-            ).hexdigest()
-
             user_data = {
                 "id": str(user.id),
                 "username": user.username,
                 "email": user.email,
+                "full_name": user.full_name,
+                "avatar_url": user.avatar_url,
                 "is_active": user.is_active,
                 "is_deleted": user.is_deleted,
+                "metadata_": user.metadata_ or {},
+                "plan": user.plan or "free",
+                "deleted_at": user.deleted_at.isoformat() if user.deleted_at else None,
+                "created_at": user.created_at.isoformat() if user.created_at else None,
+                "updated_at": user.updated_at.isoformat() if user.updated_at else None,
                 "has_custom_keys": has_custom_keys,
-                "checksum": state_checksum
             }
+            user_data["checksum"] = _profile_checksum(user_data)
 
             r.setex(cache_key, 300, json.dumps(user_data))
     except Exception as e:

@@ -3,8 +3,10 @@ import time
 import asyncio
 import urllib.request
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app_environment import AppEnvironment
@@ -96,6 +98,7 @@ if AppEnvironment.is_local_env(settings.APP_ENV):
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Error-Code"],
     )
 elif AppEnvironment.is_remote_env(settings.APP_ENV):
     app.add_middleware(
@@ -104,9 +107,21 @@ elif AppEnvironment.is_remote_env(settings.APP_ENV):
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Error-Code"],
     )
 
 app.include_router(routers.api_router)
+
+
+@app.exception_handler(ResponseValidationError)
+async def handle_response_validation_error(request: Request, exc: ResponseValidationError) -> JSONResponse:
+    """Trả lỗi 500 có CORS headers thay vì để exception nổi lên ServerErrorMiddleware."""
+    logger.error(
+        "Response validation failed: method=%s path=%s",
+        request.method,
+        request.url.path,
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 @app.get("/")

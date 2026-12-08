@@ -12,6 +12,10 @@ class ChatStreamRequest(BaseModel):
     message: str = Field(..., description="User message to stream a response for")
     parent_id: Optional[uuid.UUID] = Field(None, description="Optional parent message for branching")
     client_request_id: Optional[str] = Field(None, max_length=128, description="Client idempotency/debug identifier")
+    llm_key_id: Optional[uuid.UUID] = Field(
+        None,
+        description="Khóa LLM cá nhân (BYOK) dùng cho phiên này; bỏ trống = dùng khóa mặc định hoặc khóa nền tảng",
+    )
 
 
 @dataclass(frozen=True)
@@ -33,3 +37,4 @@ class PreparedChatStream:
     response_language: str = "en"
     conversation_history: list[dict[str, Any]] | None = None
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
+    llm_key_id: uuid.UUID | None = None

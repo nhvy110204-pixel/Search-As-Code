@@ -24,11 +24,11 @@ from app.sdk.low_level.retrieval import (
     log_sdk_operation, retrieve as backend_retrieve,
     list_document_summaries as backend_list_summaries, sdk_task_context,
 )
-from app.core.encryption import decrypt_api_keys
 from app.models.sac_task import SACTask
 from app.shared.enums import TaskStatus
 from app.shared.language import detect_response_language
 from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
+from app.services.user.llm_key_resolver import resolve_user_llm_config
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/internal/sdk", tags=["Internal SDK"])
@@ -73,21 +73,11 @@ def _context_manager(context: SDKTaskContext):
 
 def _resolve_user_keys(db: Session, context: SDKTaskContext) -> dict[str, Any]:
     with UnitOfWork(db, read_only=True) as uow:
-        user = uow.users.get(context.user_id)
-        keys = decrypt_api_keys(user.encrypted_custom_api_keys) if user else {}
-        stored = uow.user_llm_keys.list_for_user(context.user_id)
-        selected_config = None
-        for item in stored:
-            if item.is_active:
-                raw = decrypt_api_keys(item.encrypted_api_key).get("api_key")
-                if raw:
-                    keys[item.provider] = raw
-                    if item.is_default or selected_config is None:
-                        selected_config = {
-                            "provider": item.provider, "api_key": raw,
-                            "base_url": item.base_url, "model": item.default_model,
-                        }
-        return {"user_api_keys": keys, "user_llm_config": selected_config}
+        resolved = resolve_user_llm_config(uow, context.user_id)
+        return {
+            "user_api_keys": resolved.api_keys,
+            "user_llm_config": resolved.personal_config,
+        }
 
 
 def _record_embedding_usage(context: SDKTaskContext, token_estimate: int) -> float:

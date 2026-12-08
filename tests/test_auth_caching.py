@@ -1,10 +1,9 @@
 import json
 import uuid
 import pytest
-import hashlib
 from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, _profile_checksum
 from app.models.user import User
 from app.services.user.user_service import UserService
 from app.schemas.dto.user import UserUpdate
@@ -72,6 +71,13 @@ def test_cache_miss_populates_redis(
     assert saved_data["is_active"] is True
     assert saved_data["is_deleted"] is False
     assert saved_data["has_custom_keys"] is True
+    # Profile fields required by UserResponse must be cached as well
+    assert saved_data["full_name"] is None
+    assert saved_data["avatar_url"] is None
+    assert saved_data["metadata_"] == {}
+    assert saved_data["plan"] == "free"
+    assert "created_at" in saved_data
+    assert "updated_at" in saved_data
     # Verify sensitive actual key payload was NOT saved to Redis
     assert "encrypted_custom_api_keys" not in saved_data
     assert "checksum" in saved_data
@@ -87,19 +93,22 @@ def test_cache_hit_bypasses_db_query(
     
     # Prep cached payload
     has_custom_keys = False
-    state_checksum = hashlib.sha256(
-        f"{str(user_id)}:test_cached:cached@example.com:True:False:{has_custom_keys}".encode("utf-8")
-    ).hexdigest()
-    
     cached_payload = {
         "id": str(user_id),
         "username": "test_cached",
         "email": "cached@example.com",
+        "full_name": "Cached User",
+        "avatar_url": None,
         "is_active": True,
         "is_deleted": False,
+        "metadata_": {},
+        "plan": "pro",
+        "deleted_at": None,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
         "has_custom_keys": has_custom_keys,
-        "checksum": state_checksum
     }
+    cached_payload["checksum"] = _profile_checksum(cached_payload)
     
     mock_redis = MagicMock()
     mock_redis.get.return_value = json.dumps(cached_payload)
@@ -122,6 +131,12 @@ def test_cache_hit_bypasses_db_query(
     assert user.is_active is True
     assert user.is_deleted is False
     assert user.encrypted_custom_api_keys is None
+    # Profile fields required by UserResponse must survive the cache round-trip
+    assert user.full_name == "Cached User"
+    assert user.metadata_ == {}
+    assert user.plan == "pro"
+    assert user.created_at is not None
+    assert user.updated_at is not None
     
     # DB get_user must NEVER be called
     mock_repo_inst.get_user.assert_not_called()

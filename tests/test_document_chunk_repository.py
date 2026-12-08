@@ -146,7 +146,7 @@ def test_batch_dedup_refreshes_same_document_page_metadata() -> None:
         meta_data={"page_locator_status": "unlocated"},
     )
     repository, db = _repository([])
-    repository.find_by_chunk_hash = lambda _chunk_hash: existing
+    repository.find_by_chunk_hash = lambda _chunk_hash, _document_id=None: existing
     refreshed_metadata = {
         "page_locator_status": "located",
         "page_index": 2,

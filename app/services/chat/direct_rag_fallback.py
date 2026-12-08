@@ -17,6 +17,7 @@ from app.core.logger import service_boundary
 from app.core.qdrant import qdrant_manager
 from app.core.llm_factory import get_llm_client
 from app.core.unit_of_work import UnitOfWork
+from app.core.utils import count_tokens
 from app.rag.embeddings.manager import EmbeddingManager
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.shared.enums import CitationValidationStatus
@@ -320,6 +321,10 @@ class DirectRAGFallbackService:
 
             # 2. Synthesize answer with LLM
             fb_parts = []
+            first_delta_at = None
+            usage_input_tokens = 0
+            usage_output_tokens = 0
+            prompt_text = ""
             if evidence_lines:
                 yield self.chat.streamer._create_event(
                     event_id,
@@ -363,8 +368,20 @@ class DirectRAGFallbackService:
 
                 llm_started_at = time.perf_counter()
                 first_token_recorded = False
+                usage_input_tokens = 0
+                usage_output_tokens = 0
                 try:
                     async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
+                        usage_metadata = getattr(chunk, "usage_metadata", None)
+                        if isinstance(usage_metadata, dict):
+                            usage_input_tokens = max(
+                                usage_input_tokens,
+                                int(usage_metadata.get("input_tokens", 0) or 0),
+                            )
+                            usage_output_tokens = max(
+                                usage_output_tokens,
+                                int(usage_metadata.get("output_tokens", 0) or 0),
+                            )
                         c_text = extract_text_content(
                             getattr(chunk, "content", str(chunk))
                         )
@@ -375,9 +392,15 @@ class DirectRAGFallbackService:
                             fb_parts.append(c_text)
                 finally:
                     timings.record("simple_rag_llm_generation", llm_started_at)
+                # Fallback chỉ phát delta sau khi câu trả lời đã được tổng hợp,
+                # nên thời điểm delta đầu tiên là lúc phát hành, không phải lúc
+                # LLM trả về token đầu tiên.
+                first_delta_at = time.perf_counter()
+                prompt_text = f"{sys_prompt}\n\n{human_text}"
             else:
                 refusal = build_proactive_refusal(list(doc_name_map.values()), response_language)
                 fb_parts.append(refusal)
+                first_delta_at = time.perf_counter()
 
             raw_fb_text = "".join(fb_parts)
             final_fb_text = sanitize_user_facing_content(raw_fb_text)
@@ -404,16 +427,17 @@ class DirectRAGFallbackService:
                 fb_parts = [final_fb_text] if final_fb_text else []
             elapsed_fb = time.perf_counter() - started_at
             fb_duration_ms = int(elapsed_fb * 1000)
-            fb_tokens = max(1, len(final_fb_text.split())) * 2
-            fb_tps = round(fb_tokens / (elapsed_fb or 1))
-            first_delta_at = time.perf_counter() if final_fb_text else None
+            fb_prompt_tokens = usage_input_tokens or count_tokens(prompt_text)
+            fb_completion_tokens = usage_output_tokens or count_tokens(final_fb_text)
+            fb_tokens = fb_prompt_tokens + fb_completion_tokens
+            fb_tps = round(fb_completion_tokens / (elapsed_fb or 1))
 
             with timings.measure("simple_rag_response_persistence"):
                 self.chat.outcome.mark_completed(
                     prepared,
                     final_fb_text,
-                    fb_tokens,
-                    fb_tokens,
+                    fb_prompt_tokens,
+                    fb_completion_tokens,
                     started_at,
                     first_delta_at,
                     citation_evidence=fallback_evidence_records,
@@ -438,8 +462,8 @@ class DirectRAGFallbackService:
                     "message_id": str(prepared.assistant_message_id),
                     "content": final_fb_text,
                     "citations": fallback_citations,
-                    "prompt_tokens": fb_tokens,
-                    "completion_tokens": fb_tokens,
+                    "prompt_tokens": fb_prompt_tokens,
+                    "completion_tokens": fb_completion_tokens,
                     "total_tokens": fb_tokens,
                     "duration_ms": fb_duration_ms,
                     "tps": fb_tps,

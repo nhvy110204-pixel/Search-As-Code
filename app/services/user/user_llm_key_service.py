@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from app.core.audit import log_audit_event
-from app.core.encryption import decrypt_api_keys, encrypt_api_keys
+from app.core.encryption import encrypt_api_keys
 from app.core.logger import service_boundary
 from app.config.settings import settings
 from app.models.user_llm_key import UserLLMKey
@@ -85,29 +85,6 @@ class UserLLMKeyService:
             context={"provider": provider, "key_hint": hint},
         )
 
-    @service_boundary("Resolve Effective User LLM Config")
-    def resolve_effective_llm_config(
-        self, user_id: UUID, requested_provider: str | None = None, requested_model: str | None = None
-    ) -> dict | None:
-        candidates = self.repository.list_for_user(user_id)
-        provider = requested_provider.lower() if requested_provider else None
-        candidates = [item for item in candidates if item.is_active and (provider is None or item.provider == provider)]
-        item = next((key for key in candidates if key.is_default), candidates[0] if candidates else None)
-        if item is None:
-            return None
-        decrypted = decrypt_api_keys(item.encrypted_api_key)
-        key = decrypted.get("api_key")
-        if not key:
-            logger.error("Unable to resolve encrypted LLM key user_id=%s provider=%s", user_id, item.provider)
-            return None
-        return {
-            "provider": item.provider,
-            "api_key": key,
-            "base_url": item.base_url,
-            "model": requested_model or item.default_model,
-            "key_id": str(item.id),
-        }
-
     def _owned(self, user_id: UUID, key_id: UUID) -> UserLLMKey:
         item = self.repository.get(key_id)
         if item is None or item.user_id != user_id:
@@ -129,6 +106,8 @@ class UserLLMKeyService:
             raise HTTPException(status_code=400, detail="Provider base URL cannot include query or fragment")
         if settings.APP_ENV != "prod":
             return
+        if parsed.scheme != "https":
+            raise HTTPException(status_code=400, detail="Provider base URL must use HTTPS in production")
         try:
             addresses = {
                 item[4][0]

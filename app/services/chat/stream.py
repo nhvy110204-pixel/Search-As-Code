@@ -18,9 +18,9 @@ from fastapi import HTTPException, status
 from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.config.plans import get_plan
 from app.config.settings import settings
 from app.core.database import SessionLocal
-from app.core.encryption import decrypt_api_keys
 from app.core.langfuse_tracing import get_langfuse_callback
 from app.core.llm_factory import get_llm_client
 from app.core.logger import service_boundary
@@ -34,6 +34,8 @@ from app.observability.metrics import record_chat_stream_started
 from app.repositories.chat_message import ChatMessageRepository
 from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
+from app.repositories.project import ProjectRepository
+from app.repositories.user_llm_key import UserLLMKeyRepository
 from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
 from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
@@ -58,6 +60,7 @@ from app.services.chat.direct_rag_fallback import DirectRAGFallbackService
 from app.services.chat.simple_rag import should_use_simple_rag
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.services.chat.validators import ChatStreamValidator
+from app.services.user.llm_key_resolver import resolve_user_llm_config
 from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import ChatStreamStatus, CitationValidationStatus, TaskStatus
 from app.tasks.chat_tasks import save_semantic_cache
@@ -145,7 +148,9 @@ def _safe_debug_text(value: Any, limit: int = 2000) -> str:
 
 
 class TaskBudgetExceeded(RuntimeError):
-    pass
+    def __init__(self, message: str, reason: str = "task_budget"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _llm_event_usage(event: dict[str, Any]) -> tuple[int, int]:
@@ -181,6 +186,8 @@ class ChatStreamService:
         self.stream_run_repo = ChatStreamRunRepository(db)
         self.message_repo = ChatMessageRepository(db)
         self.session_repo = ChatSessionRepository(db)
+        self.project_repo = ProjectRepository(db)
+        self.llm_key_repo = UserLLMKeyRepository(db)
 
         self.validator = ChatStreamValidator(self.stream_run_repo)
         self.idempotency = ChatStreamIdempotencyHandler(self.stream_run_repo, self.message_repo)
@@ -212,7 +219,9 @@ class ChatStreamService:
                 prepare_stage_timings_ms,
             )
 
-        self.validator.enforce_rate_limits(user.id)
+        user_keys = self.llm_key_repo.list_for_user(user.id)
+        uses_user_key = any(item.is_active for item in user_keys)
+        self.validator.enforce_rate_limits(user.id, get_plan(user.plan), uses_user_key)
 
         # Tải ChatSession qua repository để xác định project_id và kiểm tra quyền sở hữu
         chat_session = self.session_repo.get(payload.session_id)
@@ -227,6 +236,14 @@ class ChatStreamService:
                 detail="Chat session does not belong to user"
             )
         project_id = chat_session.project_id
+        project = self.project_repo.get(project_id)
+        if not project or project.owner_user_id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chat session project is not accessible"
+            )
+
+        effective_key_id = self._resolve_session_llm_key(user.id, chat_session, payload.llm_key_id)
 
         # Kiểm tra Semantic Cache (Lock và đọc cache)
 
@@ -379,10 +396,35 @@ class ChatStreamService:
                 client_request_id=payload.client_request_id,
                 query_hash=query_hash if lock_acquired else None,
                 response_language=response_language,
+                llm_key_id=effective_key_id,
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
         )
+
+    def _resolve_session_llm_key(
+        self,
+        user_id: uuid.UUID,
+        chat_session: ChatSession,
+        requested_key_id: uuid.UUID | None,
+    ) -> uuid.UUID | None:
+        """Chốt khóa BYOK của phiên và lưu lại để các lượt sau dùng nhất quán."""
+        effective_key_id = requested_key_id or chat_session.llm_key_id
+        if effective_key_id is None:
+            return None
+        key = self.llm_key_repo.get(effective_key_id)
+        if key is None or key.user_id != user_id:
+            if requested_key_id is not None:
+                raise HTTPException(status_code=400, detail="LLM key not found")
+            effective_key_id = None
+        elif not key.is_active:
+            if requested_key_id is not None:
+                raise HTTPException(status_code=400, detail="LLM key is inactive")
+            effective_key_id = None
+        if effective_key_id != chat_session.llm_key_id:
+            chat_session.llm_key_id = effective_key_id
+            self.db.commit()
+        return effective_key_id
 
     @staticmethod
     def _attach_prepare_timings(
@@ -474,9 +516,8 @@ class ChatStreamService:
         stream_started_at = time.perf_counter()
         timings = ChatStageTimings(str(prepared.run_id), "routing")
         timings.stage_timings_ms.update(prepared.stage_timings_ms)
-        # Look up project_id and encrypted_custom_api_keys via UnitOfWork
+        # Resolve BYOK credentials (personal key or platform key) via UnitOfWork
         project_id = None
-        encrypted_keys = None
         personal_keys: dict[str, str] = {}
         personal_llm_config = None
         context_load_started = time.perf_counter()
@@ -486,25 +527,11 @@ class ChatStreamService:
                 session_obj = uow.chat_sessions.get(prepared.session_id)
                 if session_obj:
                     project_id = str(session_obj.project_id)
-                user_obj = uow.users.get(prepared.user_id)
-                if user_obj:
-                    encrypted_keys = user_obj.encrypted_custom_api_keys
-                for stored_key in uow.user_llm_keys.list_for_user(prepared.user_id):
-                    if not stored_key.is_active:
-                        continue
-                    if stored_key.provider in personal_keys and not stored_key.is_default:
-                        continue
-                    values = decrypt_api_keys(stored_key.encrypted_api_key)
-                    raw_key = values.get("api_key")
-                    if raw_key:
-                        personal_keys[stored_key.provider] = raw_key
-                        if stored_key.is_default or personal_llm_config is None:
-                            personal_llm_config = {
-                                "provider": stored_key.provider,
-                                "api_key": raw_key,
-                                "base_url": stored_key.base_url,
-                                "model": stored_key.default_model,
-                            }
+                resolved = resolve_user_llm_config(
+                    uow, prepared.user_id, prepared.llm_key_id
+                )
+                personal_keys = resolved.api_keys
+                personal_llm_config = resolved.personal_config
         except Exception as e:
             logger.error("Failed to fetch chat session/user via UnitOfWork in stream_sac_events: %s", e)
         finally:
@@ -512,7 +539,7 @@ class ChatStreamService:
             timings.record("request_context_load", context_load_started)
 
         with timings.measure("credential_decryption"):
-            decrypted_keys = {**(decrypt_api_keys(encrypted_keys) or {}), **personal_keys}
+            decrypted_keys = dict(personal_keys)
 
         if not project_id:
             timings.log_summary()
@@ -635,6 +662,8 @@ class ChatStreamService:
             chain_starts: dict[str, tuple[str, float]] = {}
             llm_starts: dict[str, tuple[str, float]] = {}
             llm_first_tokens: set[str] = set()
+            input_tokens_total = 0
+            output_tokens_total = 0
             async for event in agent_graph.astream_events(
                 initial_state,
                 version="v1",
@@ -699,6 +728,8 @@ class ChatStreamService:
 
                 if event_name in {"on_llm_end", "on_chat_model_end"}:
                     input_tokens, output_tokens = _llm_event_usage(event)
+                    input_tokens_total += input_tokens
+                    output_tokens_total += output_tokens
                     used_tokens = input_tokens + output_tokens
                     if used_tokens:
                         estimated_cost = (
@@ -718,7 +749,10 @@ class ChatStreamService:
                         if task_exceeded or daily_exceeded:
                             if daily_exceeded and not task_exceeded:
                                 mark_task_budget_exceeded(prepared.sac_task_id or prepared.run_id)
-                            raise TaskBudgetExceeded("Task usage budget exceeded")
+                            raise TaskBudgetExceeded(
+                                "Task usage budget exceeded",
+                                "daily_platform_budget" if daily_exceeded else "task_budget",
+                            )
 
                 event_id = graph_event_mapper.next_event_id
                 for mapped_event in graph_event_mapper.map_event(event):
@@ -929,11 +963,11 @@ class ChatStreamService:
             # Mark complete in database
             elapsed_sec = time.perf_counter() - started_at
             duration_ms = int(elapsed_sec * 1000)
-            prompt_tokens = final_state.values.get("total_tokens", 0)
-            completion_tokens = max(1, len(final_answer.split()))
-            total_tokens = prompt_tokens + completion_tokens if prompt_tokens else completion_tokens * 2
+            prompt_tokens = input_tokens_total
+            completion_tokens = output_tokens_total
+            total_tokens = prompt_tokens + completion_tokens
             tps = round(completion_tokens / (elapsed_sec or 1))
-            first_delta_at = time.perf_counter() if final_answer else None
+            first_delta_at = graph_event_mapper.first_content_at
 
             with timings.measure("sac_response_persistence"):
                 self.outcome.mark_completed(
@@ -1001,7 +1035,7 @@ class ChatStreamService:
 
         except asyncio.CancelledError:
             raise
-        except TaskBudgetExceeded:
+        except TaskBudgetExceeded as exc:
             self.outcome.mark_failed(
                 prepared, "".join(content_parts), "budget_exceeded",
                 "Task usage budget exceeded", started_at, None,
@@ -1012,6 +1046,7 @@ class ChatStreamService:
                 {
                     "message_id": str(prepared.assistant_message_id),
                     "code": "budget_exceeded",
+                    "reason": exc.reason,
                     "stop_reason": "budget_exceeded",
                     "message": "Đã đạt giới hạn sử dụng cho tác vụ này.",
                 },

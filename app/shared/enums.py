@@ -1,5 +1,11 @@
 import enum
 
+class UserPlan(str, enum.Enum):
+    """Gói tài khoản quyết định hạn mức sử dụng miễn phí của nền tảng."""
+    FREE = "free"
+    PRO = "pro"
+    ENTERPRISE = "enterprise"
+
 class MessageRole(str, enum.Enum):
     SYSTEM = "system"
     USER = "user"

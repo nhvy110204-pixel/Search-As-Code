@@ -122,7 +122,13 @@ class DocumentChunk(AIEntityMixin, Base):
         Index("idx_chunks_document_id", "document_id"),
         Index("idx_document_chunks_document_page_index", "document_id", "page_index"),
         Index("idx_document_chunks_document_asset_type", "document_id", "asset_type"),
-        Index("idx_chunks_hash_unique", "chunk_hash", unique=True),
+        Index(
+            "idx_chunks_document_hash_unique",
+            "document_id",
+            "chunk_hash",
+            unique=True,
+            postgresql_where=text("is_deleted IS FALSE"),
+        ),
         Index(
             "ix_document_chunks_content_fts",
             func.to_tsvector(literal_column("'simple'::regconfig"), content),

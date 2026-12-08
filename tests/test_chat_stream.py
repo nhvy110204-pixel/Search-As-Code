@@ -19,6 +19,7 @@ from app.services.chat.streamer import (
     extract_text_content,
     sanitize_user_facing_content,
 )
+from app.services.user.llm_key_resolver import ResolvedLLMConfig
 from app.shared.enums import ChatStreamStatus, CitationValidationStatus
 
 
@@ -298,7 +299,10 @@ async def test_direct_fallback_streams_only_supported_evidence():
             return_value=FakeEvidenceService(),
         ),
         patch("app.services.chat.direct_rag_fallback.get_llm_client", return_value=FakeLLM()),
-        patch("app.services.chat.stream.decrypt_api_keys", return_value=None),
+        patch(
+            "app.services.chat.stream.resolve_user_llm_config",
+            return_value=ResolvedLLMConfig(),
+        ),
         patch("app.services.chat.stream.get_langfuse_callback", return_value=None),
     ):
         uow_type.return_value.__enter__.return_value = uow

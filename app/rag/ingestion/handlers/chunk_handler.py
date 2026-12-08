@@ -494,17 +494,20 @@ async def chunk_handler(
         chunk_data_list.append(chunk_data)
     
     pipeline_state.chunk_hashes = chunk_hashes
-    pipeline_state.expected_chunk_count = len(chunk_data_list)
+    # Một tài liệu chỉ sở hữu một chunk row cho mỗi chunk_hash, nên số chunk
+    # mong đợi của Reconciliation Gate phải bằng số hash duy nhất.
+    unique_chunk_count = len(dict.fromkeys(chunk_hashes))
+    pipeline_state.expected_chunk_count = unique_chunk_count
     pipeline_state.chunk.metadata["chunk_data_list"] = chunk_data_list
-    
+
     logger.info(
         f"Generated {len(chunk_data_list)} chunks for document {document_id} "
         f"(expected_chunk_count={pipeline_state.expected_chunk_count})"
     )
-    
+
     return {
-        "chunk_count": len(chunk_data_list),
-        "expected_chunk_count": len(chunk_data_list),
+        "chunk_count": unique_chunk_count,
+        "expected_chunk_count": unique_chunk_count,
         "chunk_hashes": chunk_hashes,
         "chunk_data_list": chunk_data_list,
     }

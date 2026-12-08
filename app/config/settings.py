@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from cryptography.fernet import Fernet
 from pydantic import ConfigDict, model_validator
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import URL
@@ -79,6 +80,35 @@ class Settings(BaseSettings):
         "text/markdown"
     ]
     ALLOWED_FILE_EXTENSIONS: list[str] = [".pdf", ".docx", ".txt", ".md"]
+
+    # --- Gói tài khoản & hạn mức sử dụng miễn phí ---
+    # Gói Pro dùng các giá trị mặc định ở nhóm Chat/Budget bên dưới nên không cần khai báo riêng.
+    # Số liệu thực tế (103 task `sac_tasks`): trung bình ~2.000 token/câu hỏi, cao nhất ~5.200,
+    # chi phí trung bình ~$0.002/câu hỏi. 30 câu/ngày ≈ 60K token ≈ $0.06 nên hạn mức token
+    # và chi phí ngày đặt rộng hơn nhiều so với hạn mức số tin nhắn, vốn là chốt chặn thật.
+    PLAN_FREE_STORAGE_BYTES: int = 1 * 1024 * 1024 * 1024  # 1GB
+    PLAN_FREE_MAX_PROJECTS: int = 3
+    PLAN_FREE_MAX_DOCUMENTS_PER_PROJECT: int = 20
+    PLAN_FREE_DAILY_MESSAGES: int = 30
+    PLAN_FREE_DAILY_MESSAGES_BYOK: int = 200
+    PLAN_FREE_MESSAGES_PER_MINUTE: int = 5
+    PLAN_FREE_CONCURRENT_STREAMS: int = 1
+    PLAN_FREE_DAILY_PLATFORM_TOKENS: int = 500_000
+    PLAN_FREE_DAILY_PLATFORM_COST_USD: float = 0.5
+    PLAN_FREE_MAX_TOKENS_PER_TASK: int = 60_000
+    PLAN_FREE_MAX_COST_USD_PER_TASK: float = 0.5
+
+    PLAN_ENTERPRISE_STORAGE_BYTES: int = 500 * 1024 * 1024 * 1024  # 500GB
+    PLAN_ENTERPRISE_MAX_PROJECTS: int = 0  # 0 = không giới hạn
+    PLAN_ENTERPRISE_MAX_DOCUMENTS_PER_PROJECT: int = 0  # 0 = không giới hạn
+    PLAN_ENTERPRISE_DAILY_MESSAGES: int = 5_000
+    PLAN_ENTERPRISE_DAILY_MESSAGES_BYOK: int = 0  # 0 = không giới hạn
+    PLAN_ENTERPRISE_MESSAGES_PER_MINUTE: int = 60
+    PLAN_ENTERPRISE_CONCURRENT_STREAMS: int = 5
+    PLAN_ENTERPRISE_DAILY_PLATFORM_TOKENS: int = 10_000_000
+    PLAN_ENTERPRISE_DAILY_PLATFORM_COST_USD: float = 50.0
+    PLAN_ENTERPRISE_MAX_TOKENS_PER_TASK: int = 200_000
+    PLAN_ENTERPRISE_MAX_COST_USD_PER_TASK: float = 10.0
 
     # Rate limiting
     RATE_LIMIT_USER_UPLOADS_PER_MINUTE: int = 10
@@ -173,7 +203,6 @@ class Settings(BaseSettings):
         if self.APP_ENV == "prod":
             if not self.ENCRYPTION_KEY:
                 raise ValueError("ENCRYPTION_KEY is required in production")
-            from cryptography.fernet import Fernet
             try:
                 Fernet(self.ENCRYPTION_KEY.encode("utf-8"))
             except Exception as exc:

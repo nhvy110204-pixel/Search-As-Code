@@ -57,20 +57,27 @@ class UnitOfWork(AbstractContextManager):
             try:
                 if exc_type is not None:
                     logger.debug("UnitOfWork exiting with exception; rolling back")
-                    self.db.rollback()
+                    self._safe_rollback()
                     return False 
 
                 if self.read_only:
                     logger.debug("UnitOfWork read-only: rolling back to discard changes")
-                    self.db.rollback()
+                    self._safe_rollback()
                 else:
                     logger.debug("UnitOfWork committing transaction")
                     self.db.commit()
                     self._committed = True
             except Exception:
                 logger.exception("Error occurred during UnitOfWork exit processing")
-                self.db.rollback()
+                self._safe_rollback()
                 raise
+
+    def _safe_rollback(self) -> None:
+        """Rollback không được làm mất lỗi gốc đang được xử lý."""
+        try:
+            self.db.rollback()
+        except Exception:
+            logger.exception("UnitOfWork rollback failed")
 
     def commit(self):
         logger.debug("UnitOfWork explicit commit")

@@ -1,14 +1,15 @@
 from uuid import UUID
 from typing import Optional
+import asyncio
 import blake3
 import logging
+from fastapi import HTTPException, status
 from app.core.unit_of_work import UnitOfWork
 
 logger = logging.getLogger(__name__)
 from app.core.logger import service_boundary
 from app.core.validators import validate_file_size, validate_file_type
 from app.core.rate_limiter import rate_limiter
-from app.core.quota_checker import check_user_quota
 from app.core.compression import compress_data, get_compression_ratio
 from app.observability.metrics import (
     track_upload_status,
@@ -26,6 +27,7 @@ from app.schemas.dto.ingestion import (
     ProjectIngestionStatsResponse,
 )
 from app.services.core.redis_service import redis_cache_service
+from app.services.user.quota_service import check_upload_quota
 from app.shared.enums import IngestionTaskStatus, DocumentStatus
 from app.core.audit import log_audit_event
 
@@ -57,18 +59,21 @@ class IngestionService:
             allowed, error_msg = rate_limiter.check_rate_limit(user_id, project_id)
             if not allowed:
                 track_rate_limit_exceeded("user")
-                raise Exception(f"Rate limit exceeded: {error_msg}")
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=error_msg)
 
             try:
-                check_user_quota(self.uow_factory, user_id, project_id, file_size)
-            except Exception as e:
-                if "quota" in str(e).lower():
+                check_upload_quota(self.uow_factory, user_id, project_id, file_size)
+            except HTTPException as quota_err:
+                if quota_err.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
                     track_quota_exceeded(str(user_id), str(project_id))
                 raise
 
-            with self.uow_factory() as uow:  
+            with self.uow_factory() as uow:
                 if not uow.projects.check_write_permission(user_id, project_id):
-                    raise Exception(f"User {user_id} does not have write permission on project {project_id}")
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="You do not have write permission on this project",
+                    )
 
             file_hash = self._calculate_file_hash(file_content)
 
@@ -206,10 +211,9 @@ class IngestionService:
                 "last_error_step": task.last_error_step,
             })
 
+    @service_boundary("Stream Project Ingestion Events")
     async def stream_project_ingestion_events(self, project_id: UUID, user_id: UUID):
         """Streams realtime ingestion events for all active tasks in a project via Redis Pub/Sub."""
-        import asyncio
-
         with self.uow_factory() as uow:
             if not uow.projects.check_read_permission(user_id, project_id):
                 yield f": error: unauthorized\n\n"
@@ -302,7 +306,10 @@ class IngestionService:
                 raise ValueError(f"Document {document_id} not found")
 
             if not uow.projects.check_write_permission(user_id, document.project_id):
-                raise Exception(f"User {user_id} does not have write permission on project {document.project_id}")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not have write permission on this project",
+                )
 
             # Create new ingestion task
             task = uow.ingestion_tasks.create_task(
@@ -348,7 +355,10 @@ class IngestionService:
         """Kích hoạt nạp lại toàn bộ tài liệu trong một dự án."""
         with self.uow_factory() as uow:
             if not uow.projects.check_write_permission(user_id, project_id):
-                raise Exception(f"User {user_id} does not have write permission on project {project_id}")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not have write permission on this project",
+                )
 
             docs = uow.documents.get_by_project(project_id, skip=0, limit=500)
             if not docs:
@@ -396,7 +406,10 @@ class IngestionService:
         """Lấy tổng hợp chỉ số tri thức & trạng thái RAG của một Project."""
         with self.uow_factory() as uow:
             if not uow.projects.check_read_permission(user_id, project_id):
-                raise ValueError("Project not found")
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Project not found",
+                )
             stats = uow.documents.get_project_stats(project_id)
             total_chunks = stats["total_chunks"]
             saved_chunks = max(0, int(total_chunks * 0.18)) if total_chunks > 0 else 0

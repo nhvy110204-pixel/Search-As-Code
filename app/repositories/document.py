@@ -51,22 +51,40 @@ class DocumentRepository(BaseRepository[Document, DocumentCreate, DocumentUpdate
     def get_by_project(self, project_id: uuid.UUID, skip: int = 0, limit: int = 100) -> list[Document]:
         return self.get_multi(filters={"project_id": project_id}, skip=skip, limit=limit)
 
-    def get_active_documents(self, limit: int = 100) -> list[Document]:
-        """Lấy danh sách các tài liệu active chưa bị xóa."""
-        query = (
-            select(Document)
-            .where(Document.is_deleted.is_(False))
-            .order_by(Document.created_at.desc())
-            .limit(limit)
-        )
+    def get_active_documents(
+        self,
+        limit: int = 100,
+        project_ids: Optional[list[uuid.UUID]] = None,
+        user_id: Optional[uuid.UUID] = None,
+    ) -> list[Document]:
+        """Lấy danh sách các tài liệu active chưa bị xóa, giới hạn theo phạm vi sở hữu."""
+        query = select(Document).where(Document.is_deleted.is_(False))
+        if project_ids is not None:
+            if not project_ids:
+                return []
+            query = query.where(Document.project_id.in_(project_ids))
+        if user_id is not None:
+            query = query.where(Document.user_id == user_id)
+        query = query.order_by(Document.created_at.desc()).limit(limit)
         return list(self.db.execute(query).scalars().all())
 
-    def get_by_filename(self, filename: str) -> list[Document]:
+    def get_by_filename(
+        self,
+        filename: str,
+        user_id: Optional[uuid.UUID] = None,
+        project_ids: Optional[list[uuid.UUID]] = None,
+    ) -> list[Document]:
         """Lấy danh sách các tài liệu theo file_name chính xác và chưa bị xóa."""
         query = select(Document).where(
             Document.file_name == filename,
             Document.is_deleted.is_(False)
         )
+        if user_id is not None:
+            query = query.where(Document.user_id == user_id)
+        if project_ids is not None:
+            if not project_ids:
+                return []
+            query = query.where(Document.project_id.in_(project_ids))
         return list(self.db.execute(query).scalars().all())
 
     def find_by_hash(self, file_hash: str, project_id: uuid.UUID, include_deleted: bool = False) -> Optional[Document]:
@@ -146,19 +164,30 @@ class DocumentRepository(BaseRepository[Document, DocumentCreate, DocumentUpdate
         return document, True
 
 
-    def check_user_quota(self, user_id: uuid.UUID, project_id: uuid.UUID) -> Tuple[bool, int, int]:
-        quota_limit = 100 * 1024 * 1024 * 1024  # 100GB default
-        
+    def get_user_storage_usage(self, user_id: uuid.UUID) -> int:
+        """Tổng dung lượng đang lưu của toàn bộ tài liệu (chưa xóa) của người dùng."""
         result = self.db.execute(
             select(func.sum(Document.storage_size_bytes))
             .where(Document.user_id == user_id)
+            .where(Document.is_deleted.is_(False))
+        )
+        return int(result.scalar() or 0)
+
+    def count_project_documents(self, project_id: uuid.UUID) -> int:
+        result = self.db.execute(
+            select(func.count(Document.id))
             .where(Document.project_id == project_id)
             .where(Document.is_deleted.is_(False))
         )
-        current_usage = result.scalar() or 0
-        
-        quota_ok = current_usage <= quota_limit
-        return quota_ok, current_usage, quota_limit
+        return int(result.scalar() or 0)
+
+    def count_user_documents(self, user_id: uuid.UUID) -> int:
+        result = self.db.execute(
+            select(func.count(Document.id))
+            .where(Document.user_id == user_id)
+            .where(Document.is_deleted.is_(False))
+        )
+        return int(result.scalar() or 0)
 
     def update_pipeline_state(self, document_id: uuid.UUID, state: Dict[str, Any]) -> None:
         stmt = update(Document).where(Document.id == document_id).values(pipeline_state=state)

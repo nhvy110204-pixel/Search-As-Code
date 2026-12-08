@@ -15,7 +15,7 @@ router = APIRouter(prefix="/chat-sessions", tags=["Chat Sessions"])
 
 def get_chat_session_service(db=Depends(get_db)):
     with UnitOfWork(db) as uow:
-        yield ChatSessionService(repository=uow.chat_sessions)
+        yield ChatSessionService(repository=uow.chat_sessions, uow=uow)
 
 @router.post("/", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
 def create_chat_session(
@@ -23,6 +23,8 @@ def create_chat_session(
     current_user: User = Depends(get_current_user),
     service: ChatSessionService = Depends(get_chat_session_service)
 ):
+    if not service.project_is_accessible(payload.project_id, current_user.id):
+        raise HTTPException(status_code=404, detail="Project not found")
     try:
         return service.create_with_user(payload, current_user.id)
     except IntegrityError:
@@ -82,7 +84,7 @@ def update_chat_session(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to update this session"
         )
-    return service.update(id=session_id, obj_in=payload)
+    return service.update_owned(session_id=session_id, user_id=current_user.id, payload=payload)
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

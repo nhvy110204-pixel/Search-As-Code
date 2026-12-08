@@ -15,3 +15,9 @@ class SACTaskRepository(BaseRepository[SACTask, None, None]):
         return self.db.execute(
             select(SACTask).where(SACTask.id == task_id, SACTask.user_id == user_id)
         ).scalar_one_or_none()
+
+    def get_for_update(self, task_id: UUID) -> SACTask | None:
+        """Lấy task kèm row lock để cập nhật bộ đếm token/chi phí an toàn."""
+        return self.db.execute(
+            select(SACTask).where(SACTask.id == task_id).with_for_update()
+        ).scalar_one_or_none()

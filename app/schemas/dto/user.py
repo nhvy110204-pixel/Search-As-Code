@@ -72,6 +72,7 @@ class UserResponse(BaseModel):
     full_name: str | None
     avatar_url: str | None
     is_active: bool
+    plan: str = "free"
     metadata_: dict[str, Any]
     is_deleted: bool
     deleted_at: datetime | None

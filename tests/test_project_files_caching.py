@@ -163,8 +163,9 @@ def test_document_service_invalidates_cache(mock_redis_service):
     mock_redis_service.redis = mock_redis
     project_id = uuid.uuid4()
     doc_id = uuid.uuid4()
-    
-    mock_doc = Document(id=doc_id, project_id=project_id)
+    owner_id = uuid.uuid4()
+
+    mock_doc = Document(id=doc_id, project_id=project_id, user_id=owner_id)
     
     mock_repo = MagicMock()
     # Mock repository methods instead of mocking BaseService class
@@ -193,7 +194,7 @@ def test_document_service_invalidates_cache(mock_redis_service):
     
     # Reset mock and Exec Delete
     mock_redis.delete.reset_mock()
-    service.delete(doc_id)
+    service.delete(doc_id, user_id=owner_id)
     mock_redis.delete.assert_any_call(f"project:{project_id}:documents_metadata")
 
 

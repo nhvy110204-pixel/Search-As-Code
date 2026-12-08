@@ -1,6 +1,7 @@
 from uuid import UUID
 import logging
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
 from app.core.database import get_db
@@ -94,10 +95,19 @@ async def upload_documents_batch(
                     "success": True,
                     "data": res.model_dump()
                 })
-            except Exception as item_err:
+            except HTTPException as item_err:
                 results.append({
                     "file_name": file.filename,
                     "success": False,
+                    "status_code": item_err.status_code,
+                    "error": item_err.detail
+                })
+            except Exception:
+                logger.exception("Batch item upload failed: %s", file.filename)
+                results.append({
+                    "file_name": file.filename,
+                    "success": False,
+                    "status_code": 500,
                     "error": "Document upload failed"
                 })
                 
@@ -121,7 +131,6 @@ async def stream_ingestion_events(
     Server-Sent Events (SSE) stream for real-time Ingestion updates of a project.
     """
     try:
-        from fastapi.responses import StreamingResponse
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
         
@@ -251,6 +260,8 @@ def get_project_stats(
             "success": True,
             "data": res.model_dump()
         }
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail="Project not found") from e
     except Exception as e:

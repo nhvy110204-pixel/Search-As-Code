@@ -14,13 +14,17 @@ class ChatSessionCreate(ChatSessionBase):
 
 
 class ChatSessionUpdate(ChatSessionBase):
-    pass
+    llm_key_id: Optional[uuid.UUID] = Field(
+        None,
+        description="Khóa LLM cá nhân (BYOK) dùng cho phiên; null = dùng khóa mặc định hoặc khóa nền tảng",
+    )
 
 
 class ChatSessionResponse(ChatSessionBase):
     id: uuid.UUID
     user_id: uuid.UUID
     project_id: uuid.UUID
+    llm_key_id: Optional[uuid.UUID] = None
     created_at: datetime
     updated_at: datetime
 

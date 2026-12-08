@@ -1,4 +1,7 @@
 from typing import Optional
+from uuid import UUID
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.user import User
@@ -13,6 +16,10 @@ class UserRepository(BaseRepository[User, object, object]):
 
     def get_by_username(self, username: str) -> Optional[User]:
         return self.get_by(username=username)
+
+    def get_plan(self, user_id: UUID) -> Optional[str]:
+        """Gói tài khoản hiện tại; None nếu không tìm thấy user."""
+        return self.db.scalar(select(User.plan).where(User.id == user_id))
 
     def create_user(self, internal_model) -> User:
         return super().create(internal_model)
