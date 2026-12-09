@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
@@ -60,4 +61,26 @@ class SearchQuery(BaseModel):
     limit: int = 10
 
 
-__all__ = ["ExtractionResult", "RetrievalFilters", "SearchHit", "SearchQuery"]
+@dataclass(frozen=True)
+class FanoutOutcome:
+    """Detailed fanout result that keeps partial evidence explicitly marked."""
+
+    hits: List[SearchHit] = field(default_factory=list)
+    variant_status: Dict[str, str] = field(default_factory=dict)
+    degraded: bool = False
+    total_before_dedup: int = 0
+
+    @property
+    def status(self) -> str:
+        if not self.degraded:
+            return "completed"
+        return "partial" if self.hits else "failed"
+
+
+__all__ = [
+    "ExtractionResult",
+    "FanoutOutcome",
+    "RetrievalFilters",
+    "SearchHit",
+    "SearchQuery",
+]

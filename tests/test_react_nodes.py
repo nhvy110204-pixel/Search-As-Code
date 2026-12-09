@@ -86,7 +86,7 @@ def test_build_working_memory():
     assert "SyntaxError: invalid syntax" in memory
 
 
-def test_working_memory_explains_safe_file_io_after_open_rejection():
+def test_working_memory_forbids_file_api_bypass_after_open_rejection():
     memory = build_working_memory(
         {
             "directive": "Summarize the document",
@@ -94,8 +94,12 @@ def test_working_memory_explains_safe_file_io_after_open_rejection():
             "last_error": "AST validation failed:\nBlocked call: open()",
         }
     )
-    assert "Path.read_text()" in memory
-    assert "Path.write_text()" in memory
+    # The recovery rule must forbid bypassing the blocked open() call.
+    assert "do not replace open() with Path.read_text()" in memory
+    # It must not suggest another file API as a safe workaround.
+    assert "Path.write_text()" not in memory
+    # The original validation failure remains visible to the reasoner.
+    assert "Blocked call: open()" in memory
 
 
 @pytest.mark.anyio

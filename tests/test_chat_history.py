@@ -220,8 +220,16 @@ def test_completed_answer_persists_only_validated_citation_records(monkeypatch):
             for name, value in values.items():
                 setattr(message, name, value)
 
+    class EmptyRuns:
+        def get(self, _run_id):
+            return None
+
+        def update(self, *_args):
+            return None
+
     class Uow:
         chat_messages = ChatMessages()
+        chat_stream_runs = EmptyRuns()
 
         def __enter__(self):
             return self

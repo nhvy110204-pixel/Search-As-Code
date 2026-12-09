@@ -56,6 +56,8 @@ Thumbs.db
 .cache
 storage/huggingface/
 /storage/parse_cache/
+# Runtime SaC evidence artifacts are task-local and must never be committed.
+/storage/sac-evidence/
 
 # Test
 test

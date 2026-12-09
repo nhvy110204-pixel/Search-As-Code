@@ -1,5 +1,5 @@
-from typing import List, Any, Dict
-from app.sdk.types import SearchHit
+from typing import List, Any, Dict, Sequence
+from app.sdk.types import FanoutOutcome, SearchHit
 
 def join_result_fields(hits: List[SearchHit], field: str = "content", separator: str = "\n\n") -> str:
     """Joins a specific field of hits together into a single string."""
@@ -44,6 +44,43 @@ def unique(lst: List[Any]) -> List[Any]:
         if is_new:
             result.append(item)
     return result
+
+def dedupe_hits_by_id(hits: List[Any]) -> List[Any]:
+    """Deduplicate search hits by id while preserving first-seen order."""
+    seen = set()
+    result = []
+    for hit in hits:
+        hit_id = hit.get("id") if isinstance(hit, dict) else getattr(hit, "id", None)
+        if hit_id in seen:
+            continue
+        seen.add(hit_id)
+        result.append(hit)
+    return result
+
+
+def build_fanout_outcome(
+    variants: Sequence[str],
+    results: Sequence[Any],
+) -> FanoutOutcome:
+    """Classify per-variant fanout results into a partial-aware outcome."""
+    variant_status: Dict[str, str] = {}
+    successful: list[list[Any]] = []
+    for variant, result in zip(variants, results):
+        if isinstance(result, TimeoutError):
+            variant_status[variant] = "timeout"
+        elif isinstance(result, BaseException):
+            variant_status[variant] = "failed"
+        else:
+            variant_status[variant] = "completed"
+            successful.append(result if isinstance(result, list) else [])
+    flat = [hit for group in successful for hit in group]
+    return FanoutOutcome(
+        hits=dedupe_hits_by_id(flat),
+        variant_status=variant_status,
+        degraded=any(status != "completed" for status in variant_status.values()),
+        total_before_dedup=len(flat),
+    )
+
 
 def summarize(text: str, max_chars: int = 500) -> str:
     """Returns a simple truncated summary of a given string."""

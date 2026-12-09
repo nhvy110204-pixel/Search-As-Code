@@ -1,0 +1,233 @@
+{
+  "event_types": [
+    "agent.code",
+    "agent.debugging",
+    "agent.executing",
+    "agent.plan",
+    "agent.retrieval",
+    "agent.sandbox_output",
+    "agent.thinking",
+    "agent.validating_citations",
+    "message.created",
+    "message.delta",
+    "message.done"
+  ],
+  "final_citations": [
+    {
+      "asset_type": "text",
+      "chunk_id": "<uuid>",
+      "crop": null,
+      "document_id": "<uuid>",
+      "evidence_id": "<evidence_id>",
+      "evidence_index": 1,
+      "file_name": "document.pdf",
+      "id": "<evidence_id>",
+      "image_refs": [],
+      "page_number": 1,
+      "preview_url": "/api/v1/source-preview/documents/<uuid>/pages/0?source_digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "score": 0.9,
+      "snippet": "Validated source text [redacted]",
+      "source_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "title": "document.pdf"
+    }
+  ],
+  "final_content": "Final response [1]",
+  "payloads": {
+    "agent.code": {
+      "keys": [
+        "code",
+        "duration_ms",
+        "message_id",
+        "status"
+      ],
+      "values": {
+        "code": "print('Code')",
+        "duration_ms": "<volatile>",
+        "message_id": "<uuid>"
+      }
+    },
+    "agent.debugging": {
+      "keys": [
+        "message_id",
+        "retry_count",
+        "status"
+      ],
+      "values": {
+        "message_id": "<uuid>",
+        "retry_count": 1,
+        "status": "retrying"
+      }
+    },
+    "agent.executing": {
+      "keys": [
+        "message_id",
+        "status"
+      ],
+      "values": {
+        "message_id": "<uuid>",
+        "status": "started"
+      }
+    },
+    "agent.plan": {
+      "keys": [
+        "content",
+        "duration_ms",
+        "message_id",
+        "status"
+      ],
+      "values": {
+        "content": "Đang tìm và đối chiếu tài liệu...",
+        "duration_ms": "<volatile>",
+        "message_id": "<uuid>"
+      }
+    },
+    "agent.retrieval": {
+      "keys": [
+        "asset_type",
+        "chunk_id",
+        "crop",
+        "document_id",
+        "evidence_id",
+        "evidence_index",
+        "file_name",
+        "id",
+        "image_refs",
+        "page_number",
+        "preview_url",
+        "score",
+        "snippet",
+        "source_digest",
+        "title"
+      ],
+      "values": {
+        "asset_type": "text",
+        "chunk_id": "<uuid>",
+        "crop": null,
+        "document_id": "<uuid>",
+        "evidence_id": "<evidence_id>",
+        "evidence_index": 1,
+        "file_name": "document.pdf",
+        "id": "<evidence_id>",
+        "image_refs": [],
+        "page_number": 1,
+        "preview_url": "/api/v1/source-preview/documents/<uuid>/pages/0?source_digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "score": 0.9,
+        "snippet": "Validated source text [redacted]",
+        "source_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "title": "document.pdf"
+      }
+    },
+    "agent.sandbox_output": {
+      "keys": [
+        "duration_ms",
+        "exit_code",
+        "message_id",
+        "stderr",
+        "stdout"
+      ],
+      "values": {
+        "duration_ms": "<volatile>",
+        "exit_code": 0,
+        "message_id": "<uuid>",
+        "stderr": "",
+        "stdout": "Output"
+      }
+    },
+    "agent.thinking": {
+      "keys": [
+        "content",
+        "message_id",
+        "status"
+      ],
+      "values": {
+        "content": "Đang soạn câu trả lời từ tài liệu truy xuất...",
+        "message_id": "<uuid>",
+        "status": "started"
+      }
+    },
+    "agent.validating_citations": {
+      "keys": [
+        "message_id",
+        "status"
+      ],
+      "values": {
+        "message_id": "<uuid>",
+        "status": "completed"
+      }
+    },
+    "message.created": {
+      "keys": [
+        "message_id"
+      ],
+      "values": {
+        "message_id": "<uuid>"
+      }
+    },
+    "message.delta": {
+      "keys": [
+        "content",
+        "message_id"
+      ],
+      "values": {
+        "message_id": "<uuid>"
+      }
+    },
+    "message.done": {
+      "keys": [
+        "citations",
+        "completion_tokens",
+        "content",
+        "duration_ms",
+        "execution_mode",
+        "is_fallback",
+        "message_id",
+        "produced_files",
+        "prompt_tokens",
+        "stage_timings_ms",
+        "total_tokens",
+        "tps"
+      ],
+      "values": {
+        "citations": [
+          {
+            "asset_type": "text",
+            "chunk_id": "<uuid>",
+            "crop": null,
+            "document_id": "<uuid>",
+            "evidence_id": "<evidence_id>",
+            "evidence_index": 1,
+            "file_name": "document.pdf",
+            "id": "<evidence_id>",
+            "image_refs": [],
+            "page_number": 1,
+            "preview_url": "/api/v1/source-preview/documents/<uuid>/pages/0?source_digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "score": 0.9,
+            "snippet": "Validated source text [redacted]",
+            "source_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "title": "document.pdf"
+          }
+        ],
+        "completion_tokens": "<volatile>",
+        "content": "Final response [1]",
+        "duration_ms": "<volatile>",
+        "execution_mode": "sac",
+        "is_fallback": false,
+        "message_id": "<uuid>",
+        "produced_files": [],
+        "prompt_tokens": "<volatile>",
+        "stage_timings_ms": {
+          "credential_decryption": "<volatile>",
+          "graph_setup": "<volatile>",
+          "intent_route": "<volatile>",
+          "request_context_load": "<volatile>",
+          "sac_answer_repair": "<volatile>",
+          "sac_citation_validation": "<volatile>",
+          "sac_final_state_load": "<volatile>",
+          "sac_response_persistence": "<volatile>"
+        },
+        "total_tokens": "<volatile>",
+        "tps": "<volatile>"
+      }
+    }
+  }
+}

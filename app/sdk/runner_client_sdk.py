@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from app.sdk.types import RetrievalFilters, SearchHit
+from app.sdk.types import FanoutOutcome, RetrievalFilters, SearchHit
 from app.sdk.utils import (
     flatten, infer_vendor, join_result_fields, official_vendor_advisory,
     summarize, unique,
@@ -61,14 +61,32 @@ def list_document_summaries() -> list[dict[str, Any]]:
     return _RPC.call_sync("GET", "/document-summaries")
 
 
+async def fanout_detailed(
+    base_query: str,
+    variants: list[str],
+    concurrency: int = 12,
+    timeout_s: float | None = None,
+) -> FanoutOutcome:
+    """Delegate fanout to the backend so runner and local SDK share semantics."""
+    if not variants:
+        raise ValueError("variants must not be empty")
+    result = await _RPC.call("POST", "/fanout", {
+        "base_query": base_query,
+        "variants": variants,
+        "concurrency": max(1, min(concurrency, 32)),
+        "timeout_s": timeout_s,
+    })
+    return FanoutOutcome(
+        hits=[SearchHit.model_validate(hit) for hit in result.get("hits", [])],
+        variant_status=dict(result.get("variant_status") or {}),
+        degraded=bool(result.get("degraded")),
+        total_before_dedup=int(result.get("total_before_dedup", 0) or 0),
+    )
+
+
 async def fanout(base_query: str, variants: list[str], concurrency: int = 12) -> list[SearchHit]:
-    semaphore = asyncio.Semaphore(max(1, min(concurrency, 32)))
-    async def one(variant: str):
-        async with semaphore:
-            query = variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
-            return await retrieve(query)
-    groups = await asyncio.gather(*(one(v) for v in variants), return_exceptions=True)
-    return _unique_by(flatten([group for group in groups if isinstance(group, list)]), "id")
+    outcome = await fanout_detailed(base_query, variants, concurrency=concurrency)
+    return outcome.hits
 
 
 async def embed(texts: list[str], model: str = "default") -> list[list[float]]:
@@ -132,6 +150,7 @@ class SDK:
     retrieve = staticmethod(retrieve)
     list_document_summaries = staticmethod(list_document_summaries)
     fanout = staticmethod(fanout)
+    fanout_detailed = staticmethod(fanout_detailed)
     embed = staticmethod(embed)
     rank = staticmethod(lambda hits, method="hybrid", top_k=20: sorted(hits, key=lambda hit: hit.score, reverse=True)[:top_k])
     dedupe = staticmethod(lambda items, key="url": _unique_by(items, key))

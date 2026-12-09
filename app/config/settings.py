@@ -175,6 +175,12 @@ class Settings(BaseSettings):
     SANDBOX_WORKSPACE_ROOT: str = str(BASE_DIR / "storage" / "sandbox-workspaces")
     EVIDENCE_STORAGE_ROOT: str = str(BASE_DIR / "storage" / "sac-evidence")
     ARTIFACT_STORAGE_ROOT: str = str(BASE_DIR / "storage" / "task-artifacts")
+    # Graph-level policy: partial fanout evidence is usable only when the run is
+    # explicitly allowed to continue on degraded retrieval coverage.
+    ALLOW_PARTIAL_EVIDENCE: bool = True
+    # The API process owns backend retrieval; keep the fanout endpoint bounded
+    # independently of the sandbox SDK's own default concurrency.
+    SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY: int = 4
     MAX_TASK_ARTIFACT_BYTES: int = 25 * 1024 * 1024
     MAX_TASK_ARTIFACT_COUNT: int = 20
     MAX_TOKENS_PER_TASK: int = 60_000

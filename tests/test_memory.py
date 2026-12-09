@@ -1,7 +1,8 @@
 import pytest
 import uuid
 import json
-from unittest.mock import AsyncMock, patch, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 from sqlalchemy import select
 
 from app.core.database import SessionLocal
@@ -11,6 +12,14 @@ from app.shared.enums import MemoryType
 from app.services.agent.memory_service import MemoryService
 from app.graph.nodes.memory_extractor import memory_extractor_node
 from app.graph.graphs.agent_graph import agent_graph
+
+
+def _async_chunks(text: str):
+    async def iterate():
+        for start in range(0, len(text), 12):
+            yield SimpleNamespace(content=text[start : start + 12])
+
+    return iterate()
 
 @pytest.fixture
 def db_session():
@@ -153,7 +162,14 @@ print("Port written!")
     resp_reasoner_2 = MagicMock()
     resp_reasoner_2.content = "Port 8080 was discovered. The task is complete."
     mock_reasoner_instance.ainvoke = AsyncMock()
-    mock_reasoner_instance.ainvoke.side_effect = [resp_reasoner_1, resp_reasoner_2]
+
+    reasoner_streams = [
+        _async_chunks(resp_reasoner_1.content),
+        _async_chunks(resp_reasoner_2.content),
+    ]
+    mock_reasoner_instance.astream = MagicMock(
+        side_effect=lambda *_args, **_kwargs: reasoner_streams.pop(0)
+    )
     
     # Mock Extractor LLM (returns one preference)
     mock_extractor_instance = MagicMock()

@@ -16,6 +16,24 @@ from app.graph.nodes.citation_validator import citation_validator_node
 from app.graph.edges.conditions import check_citation_status
 
 
+def _async_chunks(text: str):
+    async def iterate():
+        for start in range(0, len(text), 12):
+            yield SimpleNamespace(content=text[start : start + 12])
+
+    return iterate()
+
+
+def _mock_astream_responses(llm, responses):
+    """Make a mocked LLM stream the supplied responses in call order.
+
+    The reasoner consumes `llm.astream`, so mocks must provide an async
+    iterator per call rather than `ainvoke` results.
+    """
+    streams = [_async_chunks(response.content) for response in responses]
+    llm.astream = MagicMock(side_effect=lambda *_args, **_kwargs: streams.pop(0))
+
+
 def _citation_source(monkeypatch):
     fixture = Path(__file__).parent / "fixtures" / "documents" / "phase4_page_aware_sample.pdf"
     source = fixture.read_bytes()
@@ -164,7 +182,7 @@ print("File written successfully!")
     response_turn2.content = "I found the requested Apple kernel CVE info in findings.json. The task is complete."
     
     mock_llm_instance.ainvoke = AsyncMock()
-    mock_llm_instance.ainvoke.side_effect = [response_turn1, response_turn2]
+    _mock_astream_responses(mock_llm_instance, [response_turn1, response_turn2])
     
     # Input initial state
     initial_state = {
@@ -223,7 +241,7 @@ raise ValueError("Simulated sandbox crash")
     response_turn2.content = "Since the previous code crashed, I will finalize the run."
     
     mock_llm_instance.ainvoke = AsyncMock()
-    mock_llm_instance.ainvoke.side_effect = [response_turn1, response_turn2]
+    _mock_astream_responses(mock_llm_instance, [response_turn1, response_turn2])
     
     initial_state = {
         "task_id": "test-sandbox-debug-loop",
@@ -257,7 +275,19 @@ async def test_agent_graph_citation_self_correction(mock_finalizer_client, monke
     response_finalizer_2 = MagicMock()
     response_finalizer_2.content = "According to the document, the zero-day was active [1]."
     mock_finalizer_llm.ainvoke = AsyncMock()
-    mock_finalizer_llm.ainvoke.side_effect = [response_finalizer_1, response_finalizer_2]
+    _mock_astream_responses(
+        mock_finalizer_llm, [response_finalizer_1, response_finalizer_2]
+    )
+    # The citation validator's semantic entailment call is mocked to stay
+    # offline; source identity/locator validation above it remains active.
+    validator_verifier = MagicMock()
+    validator_verifier.ainvoke = AsyncMock(
+        side_effect=RuntimeError("offline semantic verifier")
+    )
+    monkeypatch.setattr(
+        "app.graph.nodes.citation_validator.get_llm_client",
+        lambda *_args, **_kwargs: validator_verifier,
+    )
     final_state = await _run_citation_graph(
         tmp_path, monkeypatch, user_id, project_id, evidence
     )
@@ -280,7 +310,19 @@ async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monk
     response_finalizer_2 = MagicMock()
     response_finalizer_2.content = "Answer with invalid citation [3] again."
     mock_finalizer_llm.ainvoke = AsyncMock()
-    mock_finalizer_llm.ainvoke.side_effect = [response_finalizer_1, response_finalizer_2]
+    _mock_astream_responses(
+        mock_finalizer_llm, [response_finalizer_1, response_finalizer_2]
+    )
+    # Keep the validator's semantic entailment call offline; physical source
+    # identity/locator validation still drives the refusal path below.
+    validator_verifier = MagicMock()
+    validator_verifier.ainvoke = AsyncMock(
+        side_effect=RuntimeError("offline semantic verifier")
+    )
+    monkeypatch.setattr(
+        "app.graph.nodes.citation_validator.get_llm_client",
+        lambda *_args, **_kwargs: validator_verifier,
+    )
     final_state = await _run_citation_graph(
         tmp_path, monkeypatch, user_id, project_id, evidence
     )

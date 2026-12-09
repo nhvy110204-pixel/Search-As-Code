@@ -288,6 +288,7 @@ async def test_direct_fallback_streams_only_supported_evidence():
 
     with (
         patch("app.services.chat.direct_rag_fallback.UnitOfWork") as uow_type,
+        patch("app.services.chat.stream.UnitOfWork") as stream_uow_type,
         patch("app.services.chat.stream.agent_graph.astream_events", side_effect=fail_graph),
         patch("app.services.chat.direct_rag_fallback.EmbeddingManager.get_provider") as get_provider,
         patch(
@@ -306,6 +307,9 @@ async def test_direct_fallback_streams_only_supported_evidence():
         patch("app.services.chat.stream.get_langfuse_callback", return_value=None),
     ):
         uow_type.return_value.__enter__.return_value = uow
+        # The stream resolves the project id from the chat session; it must be
+        # a real UUID or the stream rejects the session before streaming.
+        stream_uow_type.return_value.__enter__.return_value = uow
         get_provider.return_value.embed_text.return_value = [0.1, 0.2]
 
         events = [

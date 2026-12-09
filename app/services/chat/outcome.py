@@ -8,6 +8,12 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.unit_of_work import UnitOfWork
+from app.observability.metrics import (
+    record_chat_stream_completed,
+    record_chat_stream_disconnected,
+    record_chat_stream_failed,
+    record_sac_task_status,
+)
 from app.repositories.chat_stream_run import ChatStreamRunRepository
 from app.shared.enums import ChatStreamStatus, MessageStatus, TaskStatus
 from app.services.core.redis_service import redis_cache_service
@@ -153,6 +159,19 @@ class ChatStreamOutcomeHandler:
         db = self.session_factory()
         try:
             with UnitOfWork(db) as uow:
+                # All outcome writes must share the UnitOfWork session. The
+                # handler's legacy repo is bound to the request session, which
+                # may already be closed by the time a background task settles.
+                run_repository = uow.chat_stream_runs
+                run = run_repository.get(prepared.run_id)
+                if run is not None and self._status_value(run.status) in self._TERMINAL_RUN_STATUSES:
+                    logger.info(
+                        "Skipping outcome update for terminal run run_id=%s status=%s",
+                        prepared.run_id,
+                        self._status_value(run.status),
+                    )
+                    return
+
                 message = uow.chat_messages.get(prepared.assistant_message_id)
                 if message:
                     updates = dict(message_values)
@@ -166,12 +185,18 @@ class ChatStreamOutcomeHandler:
                         metadata["citation_evidence"] = citation_evidence
                         updates["metadata_"] = metadata
                     uow.chat_messages.update(message, updates)
-                run = self.stream_run_repo.get(prepared.run_id)
+
                 if run:
-                    self.stream_run_repo.update(run, run_values)
+                    run_repository.update(run, run_values)
+
                 task_repository = getattr(uow, "sac_tasks", None)
-                task = task_repository.get(prepared.run_id) if task_repository else None
-                if task:
+                task = (
+                    task_repository.get(prepared.sac_task_id or prepared.run_id)
+                    if task_repository
+                    else None
+                )
+                task_status: TaskStatus | None = None
+                if task and self._status_value(task.status) not in self._TERMINAL_TASK_STATUSES:
                     task_status = {
                         ChatStreamStatus.COMPLETED: TaskStatus.COMPLETED,
                         ChatStreamStatus.FAILED: TaskStatus.FAILED,
@@ -189,6 +214,7 @@ class ChatStreamOutcomeHandler:
                                 "total_duration_ms": run_values.get("duration_ms", 0),
                             },
                         )
+
                 if run_values.get("status") == ChatStreamStatus.DISCONNECTED:
                     from app.core.audit import log_audit_event
                     log_audit_event(
@@ -204,9 +230,47 @@ class ChatStreamOutcomeHandler:
                         }
                     )
 
+            self._record_metrics(run_values, task_status)
             redis_cache_service.invalidate_history(prepared.session_id)
         finally:
             db.close()
+
+    _TERMINAL_RUN_STATUSES = frozenset(
+        {
+            ChatStreamStatus.COMPLETED.value,
+            ChatStreamStatus.FAILED.value,
+            ChatStreamStatus.DISCONNECTED.value,
+        }
+    )
+    _TERMINAL_TASK_STATUSES = frozenset(
+        {
+            TaskStatus.COMPLETED.value,
+            TaskStatus.FAILED.value,
+            TaskStatus.CANCELLED.value,
+        }
+    )
+
+    @staticmethod
+    def _status_value(value: Any) -> str:
+        return value.value if hasattr(value, "value") else str(value)
+
+    @staticmethod
+    def _record_metrics(run_values: dict, task_status: TaskStatus | None) -> None:
+        duration_seconds = max(int(run_values.get("duration_ms", 0) or 0), 0) / 1000
+        status = run_values.get("status")
+        status_value = status.value if hasattr(status, "value") else str(status)
+        if status_value == ChatStreamStatus.COMPLETED.value:
+            first_delta_ms = run_values.get("time_to_first_delta_ms") or None
+            record_chat_stream_completed(
+                duration_seconds,
+                (first_delta_ms / 1000) if first_delta_ms else None,
+            )
+        elif status_value == ChatStreamStatus.FAILED.value:
+            record_chat_stream_failed(duration_seconds)
+        elif status_value == ChatStreamStatus.DISCONNECTED.value:
+            record_chat_stream_disconnected(duration_seconds)
+        if task_status is not None:
+            record_sac_task_status(task_status.value)
 
     @staticmethod
     def _elapsed_ms(started_at: float, ended_at: float | None = None) -> int:

@@ -3,6 +3,7 @@ import json
 import logging
 import math
 from pathlib import Path
+from app.config.settings import settings
 from app.graph.evidence_io import EvidenceArtifactLoad, load_turn_evidence
 from app.graph.state.agent_state import AgentState
 from app.shared.enums import StopReason
@@ -143,7 +144,24 @@ async def execution_validator_node(state: AgentState) -> dict:
             error_types=("recovery_omitted_retrieval",),
         )
 
-    if artifact_result.status in {"invalid", "provider_error"}:
+    if artifact_result.status == "partial" and not settings.ALLOW_PARTIAL_EVIDENCE:
+        # evidence_io reports "partial" as data; accepting it is a graph policy
+        # decision. With partial evidence disabled, route the turn through the
+        # same recovery path as a provider failure instead of using the hits.
+        logger.warning(
+            "Partial retrieval evidence rejected by policy",
+            extra={"error_type": "partial_evidence_disabled"},
+        )
+        artifact_result = EvidenceArtifactLoad(
+            status="provider_error",
+            hits=[],
+            retrieval_count=artifact_result.retrieval_count,
+            error_types=("partial_evidence_disabled",),
+            degraded=True,
+            variant_status=dict(artifact_result.variant_status),
+        )
+
+    if artifact_result.status in {"invalid", "provider_error", "failed"}:
         recovery_count = state.get("artifact_recovery_count", 0) + 1
         exhausted = (
             state.get("artifact_recovery_attempted", False)
@@ -189,7 +207,7 @@ async def execution_validator_node(state: AgentState) -> dict:
     is_complete = state.get("is_complete", False)
     stop_reason = state.get("stop_reason")
 
-    if artifact_result.status in {"completed", "empty"}:
+    if artifact_result.status in {"completed", "partial", "empty"}:
         selected_evidence = artifact_result.hits
         selected_run_id = str(run_id)
         selected_turn = current_turn
@@ -237,7 +255,7 @@ async def execution_validator_node(state: AgentState) -> dict:
     if artifact_result.status == "empty":
         is_complete = True
         stop_reason = StopReason.INSUFFICIENT_EVIDENCE
-    elif artifact_result.status == "completed" and artifact_result.retrieval_count > 0:
+    elif artifact_result.status in {"completed", "partial"} and artifact_result.retrieval_count > 0:
         if retrieval_score < 0.25:
             low_retrieval_counter += 1
             if low_retrieval_counter >= 2:
@@ -250,6 +268,12 @@ async def execution_validator_node(state: AgentState) -> dict:
     ):
         # A previous turn's evidence needs an explicit reasoning decision before finalization.
         is_complete = False
+
+    if artifact_result.degraded and not selected_evidence and not is_complete:
+        # Degraded fanout without compensating evidence is a retrieval failure,
+        # not a successful completion signal.
+        is_complete = True
+        stop_reason = StopReason.RETRIEVAL_FAILURE
 
     logger.info(
         "Execution Validator (Turn %d): artifact_status=%s, evidence_count=%d, retrieval_score=%.2f",

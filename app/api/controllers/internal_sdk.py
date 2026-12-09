@@ -22,9 +22,11 @@ from app.core.unit_of_work import UnitOfWork
 from app.rag.embeddings.manager import EmbeddingManager
 from app.sdk.low_level.retrieval import (
     log_sdk_operation, retrieve as backend_retrieve,
+    fanout_detailed as backend_fanout_detailed,
     list_document_summaries as backend_list_summaries, sdk_task_context,
 )
 from app.models.sac_task import SACTask
+from app.observability.metrics import SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL
 from app.shared.enums import TaskStatus
 from app.shared.language import detect_response_language
 from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
@@ -43,6 +45,13 @@ class RetrieveRequest(BaseModel):
     source: str = Field(default="index", max_length=30)
     limit: int = Field(default=10, ge=1, le=100)
     filters: dict[str, Any] | None = None
+
+
+class FanoutRequest(BaseModel):
+    base_query: str = Field(min_length=1, max_length=12_000)
+    variants: list[str] = Field(min_length=1, max_length=64)
+    concurrency: int = Field(default=12, ge=1, le=32)
+    timeout_s: float | None = Field(default=None, gt=0, le=120)
 
 
 class EmbedRequest(BaseModel):
@@ -168,6 +177,41 @@ async def retrieve(
                     by_id[hit.id] = hit
             hits = sorted(by_id.values(), key=lambda hit: hit.score, reverse=True)[:payload.limit]
     return [hit.model_dump(mode="json") for hit in hits]
+
+
+@router.post("/fanout")
+async def fanout(
+    payload: FanoutRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+):
+    """Run fanout in the backend process so local and runner share semantics."""
+    # Retrieval runs in this API process, so the request's concurrency is
+    # clamped to the endpoint limit; the sandbox SDK keeps its own default.
+    effective_concurrency = max(
+        1, min(payload.concurrency, settings.SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY)
+    )
+    if effective_concurrency != payload.concurrency:
+        SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL.inc()
+        logger.warning(
+            "Clamping internal fanout concurrency task_id=%s requested=%s effective=%s",
+            context.task_id,
+            payload.concurrency,
+            effective_concurrency,
+        )
+    with _context_manager(context):
+        outcome = await backend_fanout_detailed(
+            payload.base_query,
+            payload.variants,
+            concurrency=effective_concurrency,
+            timeout_s=payload.timeout_s,
+        )
+    return {
+        "hits": [hit.model_dump(mode="json") for hit in outcome.hits],
+        "variant_status": outcome.variant_status,
+        "degraded": outcome.degraded,
+        "total_before_dedup": outcome.total_before_dedup,
+        "status": outcome.status,
+    }
 
 
 @router.get("/document-summaries")

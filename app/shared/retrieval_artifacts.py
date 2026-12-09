@@ -54,12 +54,28 @@ def complete_retrieval_artifact(
     path: Path,
     artifact: dict[str, Any],
     hits: list[Any],
+    *,
+    status: str = "completed",
+    variant_status: dict[str, str] | None = None,
+    degraded: bool | None = None,
+    total_before_dedup: int | None = None,
+    error_type: str | None = None,
 ) -> None:
+    if status not in {"completed", "partial", "failed"}:
+        raise ValueError("retrieval artifact status must be completed, partial, or failed")
     completed = {
         **artifact,
-        "status": "completed",
+        "status": status,
         "hits": hits,
     }
+    if variant_status is not None:
+        completed["variant_status"] = variant_status
+    if degraded is not None:
+        completed["degraded"] = degraded
+    if total_before_dedup is not None:
+        completed["total_before_dedup"] = total_before_dedup
+    if error_type is not None:
+        completed["error_type"] = error_type
     write_retrieval_artifact(path, completed)
 
 

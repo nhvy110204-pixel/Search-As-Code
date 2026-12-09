@@ -673,7 +673,8 @@ async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch)
     verifier = MagicMock()
     verifier.ainvoke = AsyncMock(
         return_value=SimpleNamespace(
-            content='{"supported_markers": [], "unsupported_markers": ["1"]}'
+            # The strict verifier classifies claim instances, not raw markers.
+            content='{"supported_claim_ids": [], "unsupported_claim_ids": ["C0"]}'
         )
     )
     monkeypatch.setattr(

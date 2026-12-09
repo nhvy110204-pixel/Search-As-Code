@@ -11,7 +11,9 @@ else:
     from app.config.settings import settings
     from app.sdk.high_level.search import SearchSDK
     from app.sdk.high_level.llm import LLMSDK
-    from app.sdk.low_level.retrieval import fanout, list_document_summaries, retrieve
+    from app.sdk.low_level.retrieval import (
+        fanout, fanout_detailed, list_document_summaries, retrieve,
+    )
     from app.sdk.low_level.processing import rank, dedupe, embed
     from app.sdk.low_level.transform import cluster, chunk, parse_field
     from app.sdk.utils import (
@@ -30,6 +32,7 @@ else:
         retrieve = staticmethod(retrieve)
         list_document_summaries = staticmethod(list_document_summaries)
         fanout = staticmethod(fanout)
+        fanout_detailed = staticmethod(fanout_detailed)
         rank = staticmethod(rank)
         dedupe = staticmethod(dedupe)
         embed = staticmethod(embed)

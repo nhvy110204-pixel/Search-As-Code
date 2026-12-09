@@ -2,7 +2,6 @@ import json
 import logging
 import re
 import uuid
-import math
 from typing import Any, Optional
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -48,31 +47,21 @@ def _source_has_article_section(content: str, article_number: int, required_term
 
 
 def _bounded_evidence_hits(raw_hits: list[Any]) -> list[dict[str, Any]]:
-    """Limit finalizer context and spread evidence across retrieved pages."""
-    candidates: list[tuple[float, int, dict[str, Any], tuple[str, Any] | None]] = []
-    seen_ids: set[str] = set()
-    for position, hit in enumerate(raw_hits):
-        if not isinstance(hit, dict):
-            continue
-        metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
-        identity = str(hit.get("id") or metadata.get("chunk_id") or "")
-        if identity and identity in seen_ids:
-            continue
-        if identity:
-            seen_ids.add(identity)
-        raw_score = hit.get("score", 0.0)
-        score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
-        if not math.isfinite(score):
-            score = 0.0
-        page = metadata.get("page_index", metadata.get("page_number"))
-        document = str(metadata.get("document_id") or hit.get("title") or "")
-        page_key = (document, page) if isinstance(page, int) and not isinstance(page, bool) else None
-        candidates.append((score, position, hit, page_key))
+    """Limit finalizer context while preserving evidence order and identity.
 
-    candidates.sort(key=lambda item: (-item[0], item[1]))
-    selected: list[dict[str, Any]] = []
+    Evidence markers shown to the model map back to positions in this list, so
+    malformed entries and duplicate source identities must not be dropped here.
+    The citation-evidence service owns rejection and ambiguity reporting and has
+    to see the original positions; this pass only bounds page over-representation
+    and the total number of excerpts.
+    """
+    selected: list[Any] = []
     page_counts: dict[tuple[str, Any], int] = {}
-    for _, _, hit, page_key in candidates:
+    for hit in raw_hits:
+        metadata = hit.get("metadata") if isinstance(hit, dict) and isinstance(hit.get("metadata"), dict) else {}
+        page = metadata.get("page_index", metadata.get("page_number"))
+        document = str(metadata.get("document_id") or (hit.get("title") if isinstance(hit, dict) else "") or "")
+        page_key = (document, page) if isinstance(page, int) and not isinstance(page, bool) else None
         if page_key is not None and page_counts.get(page_key, 0) >= _MAX_EVIDENCE_PER_PAGE:
             continue
         selected.append(hit)
@@ -564,12 +553,10 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         evidence.evidence_id: evidence.evidence_index
         for evidence in verified_records
     }
-    # Citation markers shown to the model must be contiguous after invalid
-    # evidence is removed, otherwise it sees confusing gaps such as [1], [5].
-    evidence_records = [
-        evidence.model_copy(update={"evidence_index": index})
-        for index, evidence in enumerate(verified_records, 1)
-    ]
+    # Preserve the service-assigned evidence indexes. Recontiguifying here would
+    # renumber valid evidence after earlier invalid items and make citation
+    # markers ambiguous between the graph prompt and validation records.
+    evidence_records = verified_records
 
     # 3. Check hard refusal conditions. Weak retrieval alone is not evidence.
     if stop_reason == StopReason.CITATION_VALIDATION_FAILED or not evidence_records:

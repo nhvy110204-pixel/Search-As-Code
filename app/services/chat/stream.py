@@ -553,6 +553,21 @@ class ChatStreamService:
                 }
             )
             return
+        try:
+            project_uuid = uuid.UUID(str(project_id))
+        except (TypeError, ValueError, AttributeError):
+            timings.log_summary()
+            yield self.streamer._create_event(
+                1,
+                "error",
+                {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "invalid_session",
+                    "message": "Chat session project id is invalid."
+                }
+            )
+            return
+        project_id = str(project_uuid)
 
         started_at = time.perf_counter()
         event_id = 1
@@ -641,7 +656,7 @@ class ChatStreamService:
                 timings.set_execution_mode("simple_rag")
                 simple_events = await self.direct_rag_fallback.stream_events(
                     prepared=prepared,
-                    project_id=uuid.UUID(project_id),
+                    project_id=project_uuid,
                     directive_text=directive_text,
                     decrypted_keys=decrypted_keys,
                     personal_llm_config=personal_llm_config,
@@ -677,21 +692,34 @@ class ChatStreamService:
                 }
             ):
                 # Check for remote cancellation flag and connection disconnects
-                if await is_disconnected() or stream_state_manager.is_cancelled(prepared.run_id):
+                user_cancelled = stream_state_manager.is_cancelled(prepared.run_id)
+                if user_cancelled or await is_disconnected():
                     logger.info(f"Ngắt luồng stream SaC Agent sớm do nhận được tín hiệu hủy: run_id={prepared.run_id}")
-                    self.outcome.mark_cancelled(
-                        prepared,
-                        "".join(content_parts),
-                        started_at,
-                    )
+                    if user_cancelled:
+                        self.outcome.mark_cancelled(
+                            prepared,
+                            "".join(content_parts),
+                            started_at,
+                        )
+                    else:
+                        self.outcome.mark_disconnected(
+                            prepared,
+                            "".join(content_parts),
+                            started_at,
+                            graph_event_mapper.first_content_at,
+                        )
                     yield self.streamer._create_event(
                         event_id,
                         "error",
                         {
                             "message_id": str(prepared.assistant_message_id),
-                            "code": "cancelled",
-                            "stop_reason": "user_cancelled",
-                            "message": "Stream cancelled by user",
+                            "code": "cancelled" if user_cancelled else "disconnected",
+                            "stop_reason": "user_cancelled" if user_cancelled else "client_disconnected",
+                            "message": (
+                                "Stream cancelled by user"
+                                if user_cancelled
+                                else "Client disconnected before the stream completed"
+                            ),
                         }
                     )
                     return
@@ -1034,6 +1062,15 @@ class ChatStreamService:
             )
 
         except asyncio.CancelledError:
+            # ASGI cancels the generator when the SSE client disconnects. Settle
+            # the run/task before re-raising so quota and active-run counters are
+            # released instead of leaving the run stuck in STREAMING.
+            self._settle_cancelled_stream(
+                prepared,
+                "".join(content_parts),
+                started_at,
+                graph_event_mapper.first_content_at,
+            )
             raise
         except TaskBudgetExceeded as exc:
             self.outcome.mark_failed(
@@ -1073,7 +1110,7 @@ class ChatStreamService:
             timings.set_execution_mode("direct_rag_fallback")
             fallback_events = await self.direct_rag_fallback.stream_events(
                 prepared=prepared,
-                project_id=project_id,
+                project_id=project_uuid,
                 directive_text=directive_text,
                 decrypted_keys=decrypted_keys,
                 personal_llm_config=personal_llm_config,
@@ -1122,6 +1159,30 @@ class ChatStreamService:
                     logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
             timings.record("stream_total", stream_started_at)
             timings.log_summary()
+
+    def _settle_cancelled_stream(
+        self,
+        prepared: PreparedChatStream,
+        content: str,
+        started_at: float,
+        first_delta_at: float | None,
+    ) -> None:
+        """Persist a terminal state for a cancelled SSE stream exactly once."""
+        try:
+            if stream_state_manager.is_cancelled(prepared.run_id):
+                self.outcome.mark_cancelled(prepared, content, started_at)
+            else:
+                self.outcome.mark_disconnected(
+                    prepared,
+                    content,
+                    started_at,
+                    first_delta_at,
+                )
+        except Exception:
+            logger.exception(
+                "Unable to settle cancelled chat stream run_id=%s",
+                prepared.run_id,
+            )
 
     def _create_stream_run(
         self,

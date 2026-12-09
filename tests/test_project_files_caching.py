@@ -219,10 +219,12 @@ async def test_executor_node_propagates_project_id(mock_validate, mock_executor_
     # Exec
     await executor_node(state)
     
-    # Assert project_id was passed to SandboxExecutor
+    # Assert project_id and the trusted evidence directory were passed to
+    # SandboxExecutor (the executor derives evidence_dir from state_dir).
     mock_executor_class.assert_called_once_with(
         task_id="task-123",
         state_dir=Path("/tmp/sac_states/test"),
+        evidence_dir=Path("/tmp/sac_states/test"),
         project_id=project_id
     )
 

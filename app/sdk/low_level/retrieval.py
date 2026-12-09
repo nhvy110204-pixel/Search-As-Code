@@ -28,11 +28,14 @@ from app.shared.retrieval_artifacts import (
     complete_retrieval_artifact,
     fail_retrieval_artifact,
 )
-from app.sdk.types import RetrievalFilters, SearchHit
-from app.sdk.utils import flatten, unique
+from app.sdk.types import FanoutOutcome, RetrievalFilters, SearchHit
+from app.sdk.utils import build_fanout_outcome
 
 logger = logging.getLogger(__name__)
 _sdk_task_context: ContextVar[dict[str, Any] | None] = ContextVar("sdk_task_context", default=None)
+_fanout_artifact_suppressed: ContextVar[bool] = ContextVar(
+    "fanout_artifact_suppressed", default=False
+)
 
 
 @contextmanager
@@ -349,7 +352,7 @@ async def retrieve(
         or os.environ.get("SAC_EVIDENCE_DIR")
         or os.environ.get("STATE_DIR")
     )
-    if state_dir_str:
+    if state_dir_str and not _fanout_artifact_suppressed.get():
         run_id = context.get("task_id") or os.environ.get("TASK_ID")
         try:
             turn_id = int(context.get("turn_number", os.environ.get("TURN_NUMBER", "1")))
@@ -412,39 +415,106 @@ async def retrieve(
         )
 
 
-async def fanout(
+def _fanout_artifact_target() -> tuple[Path, str, int] | None:
+    context = _sdk_task_context.get() or {}
+    state_dir_str = (
+        context.get("evidence_dir")
+        or os.environ.get("SAC_EVIDENCE_DIR")
+        or os.environ.get("STATE_DIR")
+    )
+    if not state_dir_str:
+        return None
+    run_id = context.get("task_id") or os.environ.get("TASK_ID")
+    try:
+        turn_id = int(context.get("turn_number", os.environ.get("TURN_NUMBER", "1")))
+    except ValueError as exc:
+        raise ValueError("TURN_NUMBER must be a positive integer") from exc
+    if not run_id or turn_id < 1:
+        raise ValueError("TASK_ID and a positive TURN_NUMBER are required for retrieval artifacts")
+    return Path(state_dir_str), str(run_id), turn_id
+
+
+async def fanout_detailed(
     base_query: str,
     variants: List[str],
-    concurrency: int = 12
-) -> List[SearchHit]:
+    concurrency: int = 12,
+    timeout_s: float | None = None,
+) -> FanoutOutcome:
     """
-    Fan-out: retrieve query variants concurrently, flatten, and deduplicate.
+    Fan-out with partial-aware status.
+
+    A failed or timed-out variant must not discard hits from successful
+    variants, but the result is marked degraded so downstream validation can
+    distinguish complete coverage from partial evidence.
     """
+    if not variants:
+        raise ValueError("variants must not be empty")
     bounded_concurrency = max(1, min(concurrency, 32))
     semaphore = asyncio.Semaphore(bounded_concurrency)
 
     async def one_variant(variant: str) -> List[SearchHit]:
         async with semaphore:
             query = variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
-            return await retrieve(query=query, source="index")
+            retrieval = retrieve(query=query, source="index")
+            if timeout_s is not None:
+                return await asyncio.wait_for(retrieval, timeout=timeout_s)
+            return await retrieval
 
-    results = await asyncio.gather(*[one_variant(v) for v in variants], return_exceptions=True)
+    artifact_target = _fanout_artifact_target()
+    artifact_path: Path | None = None
+    artifact_record: dict[str, Any] | None = None
+    if artifact_target is not None:
+        artifact_path, artifact_record = begin_retrieval_artifact(*artifact_target)
 
-    failures = [result for result in results if isinstance(result, BaseException)]
-    if failures:
-        # A failed query also writes a failed retrieval artifact. Propagate the
-        # failure so codegen cannot mistake a partial fanout for complete evidence.
-        raise failures[0]
+    try:
+        # Variant retrievals are folded into one aggregate artifact. Suppress
+        # their individual artifacts so a single failed variant cannot make
+        # load_turn_evidence reject evidence produced by its siblings.
+        token = _fanout_artifact_suppressed.set(True)
+        try:
+            results = await asyncio.gather(
+                *(one_variant(variant) for variant in variants),
+                return_exceptions=True,
+            )
+        finally:
+            _fanout_artifact_suppressed.reset(token)
 
-    clean_results = [result for result in results if isinstance(result, list)]
+        outcome = build_fanout_outcome(variants, results)
+        if artifact_path is not None and artifact_record is not None:
+            complete_retrieval_artifact(
+                artifact_path,
+                artifact_record,
+                [hit.model_dump(mode="json") for hit in outcome.hits],
+                status=outcome.status,
+                variant_status=outcome.variant_status,
+                degraded=outcome.degraded,
+                total_before_dedup=outcome.total_before_dedup,
+                # A fully failed fanout is a provider error, not a malformed
+                # artifact, so downstream validation reports it as such.
+                error_type="fanout_failed" if outcome.status == "failed" else None,
+            )
+        return outcome
+    except RetrievalArtifactWriteError:
+        raise
+    except Exception as exc:
+        if artifact_path is not None and artifact_record is not None:
+            fail_retrieval_artifact(
+                artifact_path,
+                artifact_record,
+                type(exc).__name__,
+            )
+        raise
 
-    flat = flatten(clean_results)
 
-    seen_ids = set()
-    deduped = []
-    for hit in flat:
-        if hit.id not in seen_ids:
-            seen_ids.add(hit.id)
-            deduped.append(hit)
-
-    return deduped
+async def fanout(
+    base_query: str,
+    variants: List[str],
+    concurrency: int = 12
+) -> List[SearchHit]:
+    """Backward-compatible fanout returning only the deduplicated hits."""
+    outcome = await fanout_detailed(
+        base_query,
+        variants,
+        concurrency=concurrency,
+    )
+    return outcome.hits

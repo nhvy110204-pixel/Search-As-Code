@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,8 @@ class EvidenceArtifactLoad:
     hits: list[Any]
     retrieval_count: int = 0
     error_types: tuple[str, ...] = ()
+    degraded: bool = False
+    variant_status: dict[str, str] = field(default_factory=dict)
 
 
 def load_turn_evidence(
@@ -45,14 +47,17 @@ def load_turn_evidence(
         return EvidenceArtifactLoad(status="missing", hits=[])
 
     artifacts: list[tuple[int, str, list[Any]]] = []
-    errors: list[str] = []
+    structural_errors: list[str] = []
+    soft_errors: list[str] = []
+    degraded = False
+    variant_status: dict[str, str] = {}
     for path in candidates:
         if path.is_symlink():
-            errors.append("invalid_file_type")
+            structural_errors.append("invalid_file_type")
             continue
         filename_match = _RETRIEVAL_FILE.fullmatch(path.name)
         if filename_match is None:
-            errors.append("invalid_filename")
+            structural_errors.append("invalid_filename")
             continue
         filename_turn = int(filename_match.group(1))
         filename_sequence = int(filename_match.group(2))
@@ -64,17 +69,17 @@ def load_turn_evidence(
                 "Unable to read retrieval artifact",
                 extra={"error_type": type(exc).__name__},
             )
-            errors.append("unreadable")
+            structural_errors.append("unreadable")
             continue
 
         if not isinstance(artifact, dict):
-            errors.append("invalid_shape")
+            structural_errors.append("invalid_shape")
             continue
         if (
             type(artifact.get("schema_version")) is not int
             or artifact.get("schema_version") != RETRIEVAL_ARTIFACT_SCHEMA_VERSION
         ):
-            errors.append("unsupported_schema")
+            structural_errors.append("unsupported_schema")
             continue
         if (
             artifact.get("run_id") != run_id
@@ -82,45 +87,66 @@ def load_turn_evidence(
             or artifact.get("turn_id") != turn_id
             or filename_turn != turn_id
         ):
-            errors.append("scope_mismatch")
+            structural_errors.append("scope_mismatch")
             continue
         if (
             artifact.get("retrieval_id") != filename_retrieval_id
             or type(artifact.get("sequence")) is not int
             or artifact.get("sequence") != filename_sequence
         ):
-            errors.append("identity_mismatch")
+            structural_errors.append("identity_mismatch")
             continue
+
+        artifact_variant_status = artifact.get("variant_status")
+        if isinstance(artifact_variant_status, dict):
+            variant_status.update(
+                {
+                    str(key): value
+                    for key, value in artifact_variant_status.items()
+                    if isinstance(value, str)
+                }
+            )
+        if artifact.get("degraded") is True:
+            degraded = True
+
         status = artifact.get("status")
         if status == "failed":
             error_type = artifact.get("error_type")
-            errors.append(
+            soft_errors.append(
                 "provider_error"
                 if isinstance(error_type, str) and error_type
                 else "failed_retrieval"
             )
+            degraded = True
             continue
         if status == "started":
-            errors.append("incomplete")
+            soft_errors.append("incomplete")
+            degraded = True
             continue
-        if status != "completed" or not isinstance(artifact.get("hits"), list):
-            errors.append("invalid_shape")
+        if status not in {"completed", "partial"} or not isinstance(
+            artifact.get("hits"), list
+        ):
+            structural_errors.append("invalid_shape")
             continue
+        if status == "partial":
+            degraded = True
         artifacts.append(
             (filename_sequence, filename_retrieval_id, artifact["hits"])
         )
 
-    if errors:
-        status = "provider_error" if "provider_error" in errors else "invalid"
+    if structural_errors:
+        status = "provider_error" if "provider_error" in structural_errors else "invalid"
         logger.warning(
             "Retrieval artifact validation failed",
-            extra={"error_types": sorted(set(errors))},
+            extra={"error_types": sorted(set(structural_errors))},
         )
         return EvidenceArtifactLoad(
             status=status,
             hits=[],
             retrieval_count=len(candidates),
-            error_types=tuple(sorted(set(errors))),
+            error_types=tuple(sorted(set(structural_errors))),
+            degraded=degraded,
+            variant_status=variant_status,
         )
 
     artifacts.sort(key=lambda item: (item[0], item[1]))
@@ -135,10 +161,32 @@ def load_turn_evidence(
                 seen_sources.add(source_key)
             aggregated_hits.append(hit)
 
+    if aggregated_hits:
+        return EvidenceArtifactLoad(
+            status="partial" if degraded or soft_errors else "completed",
+            hits=aggregated_hits,
+            retrieval_count=len(artifacts),
+            error_types=tuple(sorted(set(soft_errors))),
+            degraded=degraded or bool(soft_errors),
+            variant_status=variant_status,
+        )
+    if soft_errors:
+        return EvidenceArtifactLoad(
+            status=(
+                "provider_error" if "provider_error" in soft_errors else "invalid"
+            ),
+            hits=[],
+            retrieval_count=len(artifacts),
+            error_types=tuple(sorted(set(soft_errors))),
+            degraded=True,
+            variant_status=variant_status,
+        )
     return EvidenceArtifactLoad(
-        status="completed" if aggregated_hits else "empty",
-        hits=aggregated_hits,
+        status="empty",
+        hits=[],
         retrieval_count=len(artifacts),
+        degraded=degraded,
+        variant_status=variant_status,
     )
 
 

@@ -202,6 +202,8 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
     
     mock_chat_session = MagicMock()
     mock_chat_session.project_id = uuid.uuid4()
+    # ChatSessionRepository.get() resolves through db.execute(...).scalars().first()
+    mock_db_session.execute.return_value.scalars.return_value.first.return_value = mock_chat_session
     mock_db_session.query().filter().first.return_value = mock_chat_session
 
     # Initialize service

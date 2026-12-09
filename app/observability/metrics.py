@@ -60,6 +60,11 @@ SAC_TELEMETRY_ERRORS_TOTAL = Counter(
     ["operation"],
 )
 
+SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL = Counter(
+    "sdk_fanout_endpoint_concurrency_clamped_total",
+    "Internal fanout requests whose requested concurrency exceeded the API limit",
+)
+
 CHAT_STREAMS_TOTAL = Counter(
     "chat_streams_total",
     "Total chat streams by end-status",
