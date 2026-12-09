@@ -7,7 +7,6 @@ from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from app.core.llm_factory import get_llm_client
 from app.config.settings import settings
-from app.core.database import SessionLocal
 from app.graph.state.agent_state import AgentState
 from app.services.agent.memory_service import MemoryService
 from app.shared.enums import MemoryType
@@ -86,22 +85,21 @@ Example output format:
     # 4. Save extracted memories to PostgreSQL & Qdrant
     if extracted_memories:
         logger.info("Extracted %d new memories for user %s", len(extracted_memories), user_id)
-        db = SessionLocal()
+        # Phase 0.5: no session is created here. ``save_memory`` writes the
+        # row through run_db_task() with its own session in a worker thread and
+        # the Qdrant upsert runs in a worker thread as well, so the event loop
+        # is never blocked by the memory write.
         try:
             user_uuid = uuid.UUID(str(user_id))
             for memory_text in extracted_memories:
                 await MemoryService.save_memory(
-                    db=db,
+                    db=None,
                     user_id=user_uuid,
                     content=memory_text,
                     memory_type=MemoryType.FACT
                 )
-            db.commit()
         except Exception as e:
             logger.error("Failed to save extracted memories to DB: %s", str(e), exc_info=True)
-            db.rollback()
-        finally:
-            db.close()
     else:
         logger.info("No new memories extracted for user %s", user_id)
 

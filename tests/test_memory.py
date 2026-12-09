@@ -79,7 +79,6 @@ async def test_save_and_recall_memory(mock_upsert, mock_embed, db_session, test_
     
     # Recall memory (will use DB fallback in offline test since Qdrant client is mocked or empty)
     recalled = await MemoryService.recall_memories(
-        db=db_session,
         user_id=user_id,
         query="HTTP requests",
         limit=2

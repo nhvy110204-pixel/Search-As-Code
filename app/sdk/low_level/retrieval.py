@@ -8,6 +8,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,7 @@ from app.core.unit_of_work import UnitOfWork
 from app.models.sdk_operation import SDKOperation
 from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
 from app.rag.embeddings.manager import EmbeddingManager
+from app.services.agent.runtime.db import run_db_task
 from app.services.rag.hybrid_retrieval import hybrid_search_vectors
 from app.shared.retrieval_artifacts import (
     RetrievalArtifactWriteError,
@@ -35,6 +37,12 @@ logger = logging.getLogger(__name__)
 _sdk_task_context: ContextVar[dict[str, Any] | None] = ContextVar("sdk_task_context", default=None)
 _fanout_artifact_suppressed: ContextVar[bool] = ContextVar(
     "fanout_artifact_suppressed", default=False
+)
+# Phase 0.5: carries a query vector that was already computed by the fanout
+# batch embedding. It is set per variant task so the public ``retrieve``
+# signature stays untouched.
+_fanout_query_vector: ContextVar[list[float] | None] = ContextVar(
+    "fanout_query_vector", default=None
 )
 
 
@@ -100,17 +108,64 @@ def _build_query_filter(
     return Filter(must=conditions) if conditions else None
 
 
-def _retrieve_index_sync(
+async def _embed_queries(queries: list[str]) -> list[list[float]]:
+    """Embed every query with a single batch provider call.
+
+    The order of the returned vectors matches the order of ``queries``. When
+    the configured provider only exposes ``embed_text`` - or when its batch
+    call does not return one vector per query - the batch call falls back to
+    a per-text loop that still returns exactly one vector per query: a vector
+    is never dropped.
+    """
+    if not queries:
+        return []
+
+    provider = EmbeddingManager.get_provider(async_mode=False)
+    embed_texts = getattr(provider, "embed_texts", None)
+    vectors: list[list[float]] | None = None
+    if callable(embed_texts):
+        try:
+            candidate = list(await asyncio.to_thread(embed_texts, list(queries)) or [])
+        except Exception as exc:
+            logger.warning("Batch embedding failed: %s", exc)
+            candidate = []
+        if len(candidate) == len(queries):
+            vectors = candidate
+        else:
+            logger.warning(
+                "Batch embedding returned %s vectors for %s queries; "
+                "falling back to the single text API",
+                len(candidate),
+                len(queries),
+            )
+
+    if vectors is None:
+        embed_text = getattr(provider, "embed_text", None)
+        if not callable(embed_text):
+            raise RetrievalProviderError(
+                "Embedding provider does not support batch embedding"
+            )
+        vectors = list(
+            await asyncio.to_thread(lambda: [embed_text(query) for query in queries])
+        )
+        if len(vectors) != len(queries):
+            raise RetrievalProviderError(
+                f"Embedding provider returned {len(vectors)} vectors "
+                f"for {len(queries)} queries"
+            )
+    return vectors
+
+
+def _search_index_sync(
     query: str,
+    query_vector: list[float],
     project_id: str | None,
     filters: RetrievalFilters | None,
     limit: int,
-) -> list[SearchHit]:
-    """Run the blocking embedding, vector, and metadata lookups off the event loop."""
-    provider = EmbeddingManager.get_provider(async_mode=False)
-    query_vector = provider.embed_text(query)
+) -> list[dict[str, Any]]:
+    """Run the blocking vector search (worker thread)."""
     query_filter = _build_query_filter(project_id, filters)
-    results = hybrid_search_vectors(
+    return hybrid_search_vectors(
         query=query,
         query_vector=query_vector,
         project_id=project_id,
@@ -123,27 +178,36 @@ def _retrieve_index_sync(
         collection_name=settings.QDRANT_COLLECTION_CHUNKS,
     )
 
-    doc_id_to_name: dict[str, str] = {}
-    if project_id:
-        db = SessionLocal()
-        try:
-            with UnitOfWork(db, read_only=True) as uow:
-                documents = uow.documents.get_multi(
-                    filters={
-                        "project_id": uuid.UUID(project_id),
-                        "is_deleted": False,
-                    },
-                    limit=500,
-                )
-                doc_id_to_name = {str(document.id): document.file_name for document in documents}
-        except Exception as db_err:
-            logger.debug(
-                "Failed to query document names in retrieve via UOW: %s",
-                db_err,
-            )
-        finally:
-            db.close()
 
+def _fetch_document_names(session, project_id: str | None) -> dict[str, str]:
+    """Resolve the document file names of a project (worker thread)."""
+    doc_id_to_name: dict[str, str] = {}
+    if not project_id:
+        return doc_id_to_name
+    try:
+        with UnitOfWork(session, read_only=True) as uow:
+            documents = uow.documents.get_multi(
+                filters={
+                    "project_id": uuid.UUID(project_id),
+                    "is_deleted": False,
+                },
+                limit=500,
+            )
+            doc_id_to_name = {str(document.id): document.file_name for document in documents}
+    except Exception as db_err:
+        logger.debug(
+            "Failed to query document names in retrieve via UOW: %s",
+            db_err,
+        )
+    return doc_id_to_name
+
+
+def _build_search_hits(
+    results: list[dict[str, Any]],
+    doc_id_to_name: dict[str, str],
+    limit: int,
+) -> list[SearchHit]:
+    """Turn the raw vector results into the public ``SearchHit`` objects."""
     hits: list[SearchHit] = []
     for result in results:
         payload = result.get("payload", {})
@@ -188,6 +252,42 @@ def _retrieve_index_sync(
             )
         )
     return hits[:limit]
+
+
+async def _retrieve_index_async(
+    query: str,
+    project_id: str | None,
+    filters: RetrievalFilters | None,
+    limit: int,
+    query_vector: list[float] | None = None,
+) -> list[SearchHit]:
+    """Embed, search and resolve the metadata without blocking the event loop."""
+    if query_vector is None:
+        query_vector = (await _embed_queries([query]))[0]
+
+    raw_results = await asyncio.to_thread(
+        _search_index_sync,
+        query,
+        query_vector,
+        project_id,
+        filters,
+        limit,
+    )
+
+    try:
+        doc_id_to_name = await run_db_task(
+            _fetch_document_names,
+            project_id,
+            operation="sdk.document_names",
+            session_factory=SessionLocal,
+        )
+    except Exception as db_err:
+        # The document name lookup is a best effort enrichment - a failure
+        # must not fail the retrieval itself.
+        logger.debug("Failed to query document names in retrieve via UOW: %s", db_err)
+        doc_id_to_name = {}
+
+    return _build_search_hits(raw_results, doc_id_to_name, limit)
 
 
 def list_document_summaries() -> list[dict[str, Any]]:
@@ -267,6 +367,55 @@ def list_document_summaries() -> list[dict[str, Any]]:
     return summaries
 
 
+def _resolve_sdk_operation_context() -> tuple[uuid.UUID, int] | None:
+    """Resolve the task/turn a telemetry row belongs to.
+
+    Returns ``None`` when telemetry must not be recorded (tests, missing task
+    id, invalid task id).
+    """
+    if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
+        return None
+
+    context = _sdk_task_context.get() or {}
+    task_id_str = context.get("task_id") or os.environ.get("TASK_ID")
+    if not task_id_str:
+        return None
+    try:
+        task_id = uuid.UUID(task_id_str)
+    except Exception:
+        return None
+
+    turn_number_str = os.environ.get("TURN_NUMBER", "1")
+    try:
+        turn_number = int(context.get("turn_number", turn_number_str))
+    except Exception:
+        turn_number = 1
+    return task_id, turn_number
+
+
+def _write_sdk_operation(
+    session,
+    task_id: uuid.UUID,
+    turn_number: int,
+    operation_type: str,
+    input_params: Dict[str, Any],
+    result_count: Optional[int],
+    duration_ms: Optional[int],
+    cost_usd: Optional[float],
+) -> None:
+    op = SDKOperation(
+        task_id=task_id,
+        turn_number=turn_number,
+        operation_type=operation_type,
+        input_params=input_params,
+        result_count=result_count,
+        duration_ms=duration_ms,
+        cost_usd=Decimal(str(cost_usd)) if cost_usd is not None else None
+    )
+    session.add(op)
+    session.commit()
+
+
 def log_sdk_operation(
     operation_type: str,
     input_params: Dict[str, Any],
@@ -274,37 +423,24 @@ def log_sdk_operation(
     duration_ms: Optional[int],
     cost_usd: Optional[float] = None
 ):
-    if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
+    """Persist one SDK operation telemetry row (blocking, sync callers)."""
+    resolved = _resolve_sdk_operation_context()
+    if resolved is None:
         return
-
-    context = _sdk_task_context.get() or {}
-    task_id_str = context.get("task_id") or os.environ.get("TASK_ID")
-    if not task_id_str:
-        return
-    try:
-        task_id = uuid.UUID(task_id_str)
-    except Exception:
-        return
-
-    turn_number_str = os.environ.get("TURN_NUMBER", "1")
-    try:
-        turn_number = int(context.get("turn_number", turn_number_str))
-    except Exception:
-        turn_number = 1
+    task_id, turn_number = resolved
 
     db = SessionLocal()
     try:
-        op = SDKOperation(
-            task_id=task_id,
-            turn_number=turn_number,
-            operation_type=operation_type,
-            input_params=input_params,
-            result_count=result_count,
-            duration_ms=duration_ms,
-            cost_usd=Decimal(str(cost_usd)) if cost_usd is not None else None
+        _write_sdk_operation(
+            db,
+            task_id,
+            turn_number,
+            operation_type,
+            input_params,
+            result_count,
+            duration_ms,
+            cost_usd,
         )
-        db.add(op)
-        db.commit()
     except Exception:
         logger.exception("Unable to persist SDK operation telemetry task_id=%s operation=%s", task_id, operation_type)
         SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="write").inc()
@@ -313,6 +449,45 @@ def log_sdk_operation(
             raise
     finally:
         db.close()
+
+
+async def log_sdk_operation_async(
+    operation_type: str,
+    input_params: Dict[str, Any],
+    result_count: Optional[int],
+    duration_ms: Optional[int],
+    cost_usd: Optional[float] = None
+):
+    """Persist one SDK operation telemetry row off the event loop."""
+    resolved = _resolve_sdk_operation_context()
+    if resolved is None:
+        return
+    task_id, turn_number = resolved
+
+    def _task(session) -> None:
+        try:
+            _write_sdk_operation(
+                session,
+                task_id,
+                turn_number,
+                operation_type,
+                input_params,
+                result_count,
+                duration_ms,
+                cost_usd,
+            )
+        except Exception:
+            logger.exception("Unable to persist SDK operation telemetry task_id=%s operation=%s", task_id, operation_type)
+            SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="write").inc()
+            session.rollback()
+            if settings.STRICT_TELEMETRY or settings.APP_ENV == "test":
+                raise
+
+    await run_db_task(
+        _task,
+        operation="sdk.log_operation",
+        session_factory=SessionLocal,
+    )
 
 
 async def retrieve(
@@ -372,12 +547,12 @@ async def retrieve(
             effective_source = "index" if source == "web" else source
 
             if effective_source in {"index", "embedding_store"}:
-                hits = await asyncio.to_thread(
-                    _retrieve_index_sync,
+                hits = await _retrieve_index_async(
                     query,
                     project_id_str,
                     validated_filters,
                     limit,
+                    query_vector=_fanout_query_vector.get(),
                 )
             hits = hits[:limit]
         except Exception as exc:
@@ -407,7 +582,7 @@ async def retrieve(
         raise
     finally:
         duration_ms = int((time.perf_counter() - start_time) * 1000)
-        log_sdk_operation(
+        await log_sdk_operation_async(
             operation_type="retrieve",
             input_params={"query": query, "source": source, "limit": limit},
             result_count=len(hits),
@@ -434,11 +609,31 @@ def _fanout_artifact_target() -> tuple[Path, str, int] | None:
     return Path(state_dir_str), str(run_id), turn_id
 
 
+def _resolve_variant_query(variant: str, base_query: str) -> str:
+    """Turn a variant template into the final query string."""
+    return variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
+
+
+def _resolve_fanout_concurrency(concurrency: int | None) -> int:
+    """Resolve the effective fanout concurrency.
+
+    ``settings.SDK_FANOUT_MAX_CONCURRENCY`` is the **default**, the hard cap is
+    ``settings.SDK_FANOUT_REQUEST_MAX_CONCURRENCY`` - a caller that asks for
+    more concurrency must not be throttled below the value it requested.
+    """
+    requested = (
+        settings.SDK_FANOUT_MAX_CONCURRENCY if concurrency is None else int(concurrency)
+    )
+    return max(1, min(requested, settings.SDK_FANOUT_REQUEST_MAX_CONCURRENCY))
+
+
 async def fanout_detailed(
     base_query: str,
     variants: List[str],
-    concurrency: int = 12,
+    concurrency: int | None = None,
     timeout_s: float | None = None,
+    limit_per_variant: int | None = None,
+    top_k: int | None = None,
 ) -> FanoutOutcome:
     """
     Fan-out with partial-aware status.
@@ -446,19 +641,60 @@ async def fanout_detailed(
     A failed or timed-out variant must not discard hits from successful
     variants, but the result is marked degraded so downstream validation can
     distinguish complete coverage from partial evidence.
+
+    Phase 0.5: every variant is embedded with a single batch provider call,
+    each variant has its own timeout and result limit, and the deduplicated
+    result is capped to ``top_k``.
     """
     if not variants:
         raise ValueError("variants must not be empty")
-    bounded_concurrency = max(1, min(concurrency, 32))
+
+    # SDK_FANOUT_MAX_CONCURRENCY is the *default*; the hard cap stays the
+    # request bound (32) so a caller that asks for more concurrency is not
+    # silently throttled below the value it requested.
+    bounded_concurrency = _resolve_fanout_concurrency(concurrency)
     semaphore = asyncio.Semaphore(bounded_concurrency)
 
-    async def one_variant(variant: str) -> List[SearchHit]:
+    effective_timeout = (
+        settings.SDK_FANOUT_VARIANT_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    )
+    effective_limit = (
+        settings.SDK_FANOUT_LIMIT_PER_VARIANT
+        if limit_per_variant is None
+        else int(limit_per_variant)
+    )
+    effective_limit = max(1, min(effective_limit, MAX_RETRIEVAL_LIMIT))
+    effective_top_k = settings.SDK_FANOUT_TOP_K if top_k is None else int(top_k)
+
+    queries = [_resolve_variant_query(variant, base_query) for variant in variants]
+
+    # One batch embedding call for every variant instead of one call per
+    # variant. If the batch call fails the variants fall back to their own
+    # embedding so a provider error degrades the variants instead of failing
+    # the whole fanout.
+    vectors: list[list[float] | None] = [None] * len(variants)
+    try:
+        vectors = list(await _embed_queries(queries))
+    except Exception as exc:
+        logger.warning(
+            "Fanout batch embedding failed; falling back to per-variant embedding: %s",
+            exc,
+        )
+
+    async def one_variant(
+        variant: str,
+        query: str,
+        query_vector: list[float] | None,
+    ) -> List[SearchHit]:
         async with semaphore:
-            query = variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
-            retrieval = retrieve(query=query, source="index")
-            if timeout_s is not None:
-                return await asyncio.wait_for(retrieval, timeout=timeout_s)
-            return await retrieval
+            token = _fanout_query_vector.set(query_vector)
+            try:
+                retrieval = retrieve(query=query, source="index", limit=effective_limit)
+                if effective_timeout is not None and effective_timeout > 0:
+                    return await asyncio.wait_for(retrieval, timeout=effective_timeout)
+                return await retrieval
+            finally:
+                _fanout_query_vector.reset(token)
 
     artifact_target = _fanout_artifact_target()
     artifact_path: Path | None = None
@@ -473,13 +709,22 @@ async def fanout_detailed(
         token = _fanout_artifact_suppressed.set(True)
         try:
             results = await asyncio.gather(
-                *(one_variant(variant) for variant in variants),
+                *(
+                    one_variant(variant, query, query_vector)
+                    for variant, query, query_vector in zip(variants, queries, vectors)
+                ),
                 return_exceptions=True,
             )
         finally:
             _fanout_artifact_suppressed.reset(token)
 
         outcome = build_fanout_outcome(variants, results)
+        if effective_top_k > 0 and len(outcome.hits) > effective_top_k:
+            # Keep the best hits only, after the deduplication.
+            ranked = sorted(
+                outcome.hits, key=lambda hit: hit.score, reverse=True
+            )[:effective_top_k]
+            outcome = replace(outcome, hits=ranked)
         if artifact_path is not None and artifact_record is not None:
             complete_retrieval_artifact(
                 artifact_path,
@@ -509,7 +754,7 @@ async def fanout_detailed(
 async def fanout(
     base_query: str,
     variants: List[str],
-    concurrency: int = 12
+    concurrency: int | None = None
 ) -> List[SearchHit]:
     """Backward-compatible fanout returning only the deduplicated hits."""
     outcome = await fanout_detailed(

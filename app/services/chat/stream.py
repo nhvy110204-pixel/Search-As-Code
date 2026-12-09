@@ -64,7 +64,11 @@ from app.services.user.llm_key_resolver import resolve_user_llm_config
 from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import ChatStreamStatus, CitationValidationStatus, TaskStatus
 from app.tasks.chat_tasks import save_semantic_cache
-from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
+from app.services.agent.budget_service import (
+    mark_task_budget_exceeded_async,
+    record_platform_daily_usage_async,
+    record_task_usage_async,
+)
 from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
@@ -163,6 +167,126 @@ def _llm_event_usage(event: dict[str, Any]) -> tuple[int, int]:
     return int(token_usage.get("prompt_tokens", 0) or 0), int(token_usage.get("completion_tokens", 0) or 0)
 
 
+#: Prefix for the synthetic run key of a LangChain event that does not carry
+#: a run id. Every such event gets its **own** key: collapsing them into a
+#: single bucket would silently drop the usage of every call but the first
+#: one (under-billing weakens the quota control).
+_ANONYMOUS_RUN_KEY_PREFIX = "__anonymous_llm_run_"
+
+#: Background budget flushes that are still running. The references are kept
+#: so a flush that outlives the request (e.g. a cancelled stream) is not
+#: garbage collected before it wrote the usage.
+_PENDING_BUDGET_FLUSH_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_budget_flush(coro) -> asyncio.Task:
+    """Run a budget flush as a background task and keep a strong reference."""
+    task = asyncio.ensure_future(coro)
+    _PENDING_BUDGET_FLUSH_TASKS.add(task)
+    task.add_done_callback(_PENDING_BUDGET_FLUSH_TASKS.discard)
+    return task
+
+
+class _StepUsageAccumulator:
+    """Collects the token usage of the LLM steps of a single stream.
+
+    Phase 0.5: the budget is accounted **per step**, not per event. LangChain
+    can emit ``on_llm_end`` *and* ``on_chat_model_end`` for the very same LLM
+    call, so the usage is tracked per LangChain run id and only the *new*
+    tokens of a run are counted - the same call is never billed twice.
+
+    ``take()`` returns the usage that still has to be written to the budget
+    service and resets the pending counters, so a step is written exactly once.
+    """
+
+    def __init__(self) -> None:
+        self._usage_by_run: dict[str, tuple[int, int]] = {}
+        # Keys of the LLM steps whose usage has not been written yet.
+        self._pending_steps: set[str] = set()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        # True while a budget write for the pending usage is in flight. A
+        # cancelled write still completes in its worker thread, so the
+        # residual flush must not write the same usage a second time.
+        self.write_in_flight = False
+        # Counter for the synthetic keys of events without a run id.
+        self._anonymous_runs = 0
+
+    @property
+    def has_pending_step(self) -> bool:
+        """True when the pending usage belongs to at least one LLM step."""
+        return bool(self._pending_steps)
+
+    def record(
+        self, run_key: str, input_tokens: int, output_tokens: int
+    ) -> tuple[int, int]:
+        """Register the usage of an LLM run and return the newly seen tokens."""
+        if run_key:
+            key = run_key
+        else:
+            # No run id: the event cannot be matched to a previous one, so it
+            # gets its own key and is billed on its own.
+            self._anonymous_runs += 1
+            key = f"{_ANONYMOUS_RUN_KEY_PREFIX}{self._anonymous_runs}__"
+        previous_input, previous_output = self._usage_by_run.get(key, (0, 0))
+        delta_input = max(0, input_tokens - previous_input)
+        delta_output = max(0, output_tokens - previous_output)
+        self._usage_by_run[key] = (
+            max(previous_input, input_tokens),
+            max(previous_output, output_tokens),
+        )
+        self.input_tokens += delta_input
+        self.output_tokens += delta_output
+        if delta_input or delta_output:
+            self._pending_steps.add(key)
+        return delta_input, delta_output
+
+    def take(self) -> tuple[int, int]:
+        """Return the pending usage and reset the accumulator."""
+        pending = (self.input_tokens, self.output_tokens)
+        self.input_tokens = 0
+        self.output_tokens = 0
+        return pending
+
+    def clear_pending_steps(self) -> None:
+        """Forget the steps that have just been written to the budget."""
+        self._pending_steps.clear()
+
+
+def _register_run_in_rate_limits(
+    user_id: uuid.UUID,
+    run_id: uuid.UUID,
+    *,
+    include_active: bool,
+) -> None:
+    """Register a chat run in the Redis rate limiter windows (blocking).
+
+    Phase 0.5: this runs in a worker thread - the Redis round trips must not
+    block the event loop while the stream is being prepared.
+    """
+    r = redis_cache_service.redis
+    if r is None:
+        return
+    now_ts = datetime.now(timezone.utc).timestamp()
+    run_id_str = str(run_id)
+
+    if include_active:
+        # Register in active concurrent streams ZSET
+        active_key = f"chat:active:{user_id}"
+        r.zadd(active_key, {run_id_str: now_ts + settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS})
+        r.expire(active_key, settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS)
+
+    # Increment per-minute request limit
+    minute_key = f"chat:minute:{user_id}"
+    r.zadd(minute_key, {run_id_str: now_ts})
+    r.expire(minute_key, 60)
+
+    # Increment daily limit
+    daily_key = f"chat:daily:{user_id}"
+    r.zadd(daily_key, {run_id_str: now_ts})
+    r.expire(daily_key, 86400)
+
+
 class ChatStreamService:
 
     def __init__(
@@ -221,7 +345,14 @@ class ChatStreamService:
 
         user_keys = self.llm_key_repo.list_for_user(user.id)
         uses_user_key = any(item.is_active for item in user_keys)
-        self.validator.enforce_rate_limits(user.id, get_plan(user.plan), uses_user_key)
+        # Phase 0.5: the rate limiter talks to Redis - run it in a worker
+        # thread so the event loop is not stalled before the stream starts.
+        await asyncio.to_thread(
+            self.validator.enforce_rate_limits,
+            user.id,
+            get_plan(user.plan),
+            uses_user_key,
+        )
 
         # Tải ChatSession qua repository để xác định project_id và kiểm tra quyền sở hữu
         chat_session = self.session_repo.get(payload.session_id)
@@ -319,6 +450,27 @@ class ChatStreamService:
                 payload.parent_id,
             )
 
+            # Phase 0.5: the Redis rate limiter round trips are blocking -
+            # run them in a worker thread so the event loop is not stalled.
+            try:
+                await asyncio.to_thread(
+                    _register_run_in_rate_limits,
+                    user.id,
+                    run.id,
+                    include_active=False,
+                )
+            except Exception as e:
+                logger.warning("Failed to register cache-hit chat run in Redis: %s", e)
+
+            # Phase 0.5: the conversation history cache lives in Redis - the
+            # invalidation runs in a worker thread.
+            try:
+                await asyncio.to_thread(
+                    redis_cache_service.invalidate_history, payload.session_id
+                )
+            except Exception as e:
+                logger.warning("Failed to invalidate the chat history cache: %s", e)
+
             logger.info(
                 f"Semantic Cache Hit hoàn tất: session_id={payload.session_id}, user_id={user.id}"
             )
@@ -351,6 +503,15 @@ class ChatStreamService:
             user.id,
         )
 
+        # Phase 0.5: the conversation history cache lives in Redis - the
+        # invalidation runs in a worker thread.
+        try:
+            await asyncio.to_thread(
+                redis_cache_service.invalidate_history, payload.session_id
+            )
+        except Exception as e:
+            logger.warning("Failed to invalidate the chat history cache: %s", e)
+
         messages, conversation_history = self.preparer.build_conversation_context(
             payload.session_id,
             content,
@@ -367,6 +528,19 @@ class ChatStreamService:
             content,
             payload.parent_id,
         )
+
+        # Phase 0.5: the Redis rate limiter round trips are blocking - run them
+        # in a worker thread so the event loop is not stalled while the stream
+        # is prepared.
+        try:
+            await asyncio.to_thread(
+                _register_run_in_rate_limits,
+                user.id,
+                run.id,
+                include_active=True,
+            )
+        except Exception as e:
+            logger.warning("Failed to register active chat run in Redis: %s", e)
 
         # The graph's sandbox/runner uses its own database sessions for SDK
         # telemetry and task-budget accounting. Persist the parent task before
@@ -573,6 +747,60 @@ class ChatStreamService:
         event_id = 1
         content_parts: list[str] = []
         cache_saved_or_enqueued = False
+        # Phase 0.5: the LLM usage of the run is accumulated here and written
+        # to the budget service once per completed LLM step.
+        usage_accumulator = _StepUsageAccumulator()
+
+        async def flush_budget_usage() -> tuple[bool, bool]:
+            """Write the pending usage of the current step to the budget service.
+
+            Returns the task/daily budget flags. The database writes run off
+            the event loop (see app/services/agent/runtime/db.py). The pending
+            usage is only cleared after the write succeeded, so a failed or
+            cancelled write can be retried by the final flush.
+
+            ``count_step`` is derived from the accumulator: the write counts
+            one LLM step exactly once, no matter whether it is the write of
+            the step itself or the residual flush of a cancelled stream.
+            """
+            if usage_accumulator.write_in_flight:
+                # A previous write is still running in its worker thread; it
+                # will persist the pending usage itself.
+                return False, False
+            pending_input = usage_accumulator.input_tokens
+            pending_output = usage_accumulator.output_tokens
+            used_tokens = pending_input + pending_output
+            if not used_tokens:
+                usage_accumulator.clear_pending_steps()
+                return False, False
+            estimated_cost = (
+                pending_input * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
+                + pending_output * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
+            ) / 1000
+            count_step = usage_accumulator.has_pending_step
+            usage_accumulator.write_in_flight = True
+            try:
+                task_exceeded = await record_task_usage_async(
+                    prepared.sac_task_id or prepared.run_id,
+                    used_tokens,
+                    estimated_cost,
+                    count_step=count_step,
+                )
+                daily_exceeded = False
+                if not personal_llm_config:
+                    daily_exceeded = await record_platform_daily_usage_async(
+                        prepared.user_id, used_tokens, estimated_cost
+                    )
+            except asyncio.CancelledError:
+                # The worker thread still completes the write.
+                raise
+            except Exception:
+                usage_accumulator.write_in_flight = False
+                raise
+            usage_accumulator.write_in_flight = False
+            usage_accumulator.take()
+            usage_accumulator.clear_pending_steps()
+            return task_exceeded, daily_exceeded
 
         # Yield message.created
         yield self.streamer._create_event(
@@ -692,17 +920,26 @@ class ChatStreamService:
                 }
             ):
                 # Check for remote cancellation flag and connection disconnects
-                user_cancelled = stream_state_manager.is_cancelled(prepared.run_id)
+                # Phase 0.5: the cancellation flag lives in Redis - the check
+                # runs in a worker thread so the event loop is not stalled for
+                # every graph event.
+                user_cancelled = await stream_state_manager.is_cancelled_async(
+                    prepared.run_id
+                )
                 if user_cancelled or await is_disconnected():
                     logger.info(f"Ngắt luồng stream SaC Agent sớm do nhận được tín hiệu hủy: run_id={prepared.run_id}")
+                    # Phase 0.5: the outcome write is blocking - run it in a
+                    # worker thread so the event loop is not stalled.
                     if user_cancelled:
-                        self.outcome.mark_cancelled(
+                        await asyncio.to_thread(
+                            self.outcome.mark_cancelled,
                             prepared,
                             "".join(content_parts),
                             started_at,
                         )
                     else:
-                        self.outcome.mark_disconnected(
+                        await asyncio.to_thread(
+                            self.outcome.mark_disconnected,
                             prepared,
                             "".join(content_parts),
                             started_at,
@@ -756,27 +993,22 @@ class ChatStreamService:
 
                 if event_name in {"on_llm_end", "on_chat_model_end"}:
                     input_tokens, output_tokens = _llm_event_usage(event)
-                    input_tokens_total += input_tokens
-                    output_tokens_total += output_tokens
-                    used_tokens = input_tokens + output_tokens
-                    if used_tokens:
-                        estimated_cost = (
-                            input_tokens * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
-                            + output_tokens * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
-                        ) / 1000
-                        task_exceeded = record_task_usage(
-                            prepared.sac_task_id or prepared.run_id,
-                            used_tokens,
-                            estimated_cost,
-                        )
-                        daily_exceeded = False
-                        if not personal_llm_config:
-                            daily_exceeded = record_platform_daily_usage(
-                                prepared.user_id, used_tokens, estimated_cost
-                            )
+                    # Phase 0.5: only the tokens that were not seen for this
+                    # LangChain run are counted, so a call that fires both
+                    # on_llm_end and on_chat_model_end is billed once.
+                    new_input_tokens, new_output_tokens = usage_accumulator.record(
+                        run_key, input_tokens, output_tokens
+                    )
+                    input_tokens_total += new_input_tokens
+                    output_tokens_total += new_output_tokens
+                    if new_input_tokens or new_output_tokens:
+                        # One budget write per completed LLM step.
+                        task_exceeded, daily_exceeded = await flush_budget_usage()
                         if task_exceeded or daily_exceeded:
                             if daily_exceeded and not task_exceeded:
-                                mark_task_budget_exceeded(prepared.sac_task_id or prepared.run_id)
+                                await mark_task_budget_exceeded_async(
+                                    prepared.sac_task_id or prepared.run_id
+                                )
                             raise TaskBudgetExceeded(
                                 "Task usage budget exceeded",
                                 "daily_platform_budget" if daily_exceeded else "task_budget",
@@ -833,12 +1065,14 @@ class ChatStreamService:
                         except (TypeError, ValueError):
                             continue
                     if repair_evidence:
-                        repair_statuses, repair_contents = (
-                            create_citation_evidence_service().validate_evidence_with_content(
-                                repair_evidence,
-                                user_id=str(final_state.values.get("user_id") or prepared.user_id),
-                                project_id=str(final_state.values.get("project_id") or project_id),
-                            )
+                        # Phase 0.5: the validation touches the database, Qdrant
+                        # and the file system - run it in a worker thread so the
+                        # event loop keeps serving other streams.
+                        repair_statuses, repair_contents = await asyncio.to_thread(
+                            create_citation_evidence_service().validate_evidence_with_content,
+                            repair_evidence,
+                            user_id=str(final_state.values.get("user_id") or prepared.user_id),
+                            project_id=str(final_state.values.get("project_id") or project_id),
                         )
                         repair_evidence = [
                             record
@@ -998,7 +1232,10 @@ class ChatStreamService:
             first_delta_at = graph_event_mapper.first_content_at
 
             with timings.measure("sac_response_persistence"):
-                self.outcome.mark_completed(
+                # Phase 0.5: the outcome write is blocking - run it in a worker
+                # thread so the event loop keeps serving other streams.
+                await asyncio.to_thread(
+                    self.outcome.mark_completed,
                     prepared,
                     final_answer,
                     prompt_tokens,
@@ -1065,15 +1302,25 @@ class ChatStreamService:
             # ASGI cancels the generator when the SSE client disconnects. Settle
             # the run/task before re-raising so quota and active-run counters are
             # released instead of leaving the run stuck in STREAMING.
-            self._settle_cancelled_stream(
-                prepared,
-                "".join(content_parts),
-                started_at,
-                graph_event_mapper.first_content_at,
-            )
+            # Phase 0.5: the settle runs in a worker thread so the event loop
+            # is not blocked; a second cancellation must not skip the write.
+            try:
+                await asyncio.to_thread(
+                    self._settle_cancelled_stream,
+                    prepared,
+                    "".join(content_parts),
+                    started_at,
+                    graph_event_mapper.first_content_at,
+                )
+            except asyncio.CancelledError:
+                logger.warning(
+                    "Cancelled while settling chat stream outcome run_id=%s",
+                    prepared.run_id,
+                )
             raise
         except TaskBudgetExceeded as exc:
-            self.outcome.mark_failed(
+            await asyncio.to_thread(
+                self.outcome.mark_failed,
                 prepared, "".join(content_parts), "budget_exceeded",
                 "Task usage budget exceeded", started_at, None,
             )
@@ -1092,7 +1339,8 @@ class ChatStreamService:
         except Exception as exc:
             logger.exception("Error in stream_sac_events task_id=%s", prepared.run_id)
             if not settings.ENABLE_DIRECT_RAG_FALLBACK or not _is_recoverable_fallback_error(exc):
-                self.outcome.mark_failed(
+                await asyncio.to_thread(
+                    self.outcome.mark_failed,
                     prepared, "".join(content_parts), "agent_failure",
                     type(exc).__name__, started_at, None,
                 )
@@ -1127,6 +1375,38 @@ class ChatStreamService:
             return
 
         finally:
+            # Phase 0.5: flush the usage that is still pending so the tokens of
+            # a cancelled / failed stream are never lost. The write runs off
+            # the event loop and is shielded from a second cancellation so the
+            # accounting always reaches the budget service. It must not mask
+            # the original error.
+            try:
+                flush_task = _schedule_budget_flush(flush_budget_usage())
+                try:
+                    task_exceeded, daily_exceeded = await asyncio.shield(flush_task)
+                except asyncio.CancelledError:
+                    # The shielded flush keeps running in the background; the
+                    # cancellation itself is re-raised by the enclosing block.
+                    logger.warning(
+                        "Budget flush cancelled while finalizing run_id=%s; "
+                        "it continues in the background",
+                        prepared.run_id,
+                    )
+                    raise
+                if task_exceeded or daily_exceeded:
+                    await mark_task_budget_exceeded_async(
+                        prepared.sac_task_id or prepared.run_id
+                    )
+                    logger.warning(
+                        "Budget exceeded while flushing the pending usage run_id=%s",
+                        prepared.run_id,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Unable to flush the pending LLM usage run_id=%s", prepared.run_id
+                )
             if prepared.query_hash and not cache_saved_or_enqueued:
                 try:
                     await semantic_cache.release_lock_async(
@@ -1137,11 +1417,13 @@ class ChatStreamService:
                 except Exception:
                     logger.exception("Unable to release semantic cache lock task_id=%s", prepared.run_id)
             # Clean up active run from Redis
+            # Phase 0.5: the Redis round trip is blocking - run it in a worker
+            # thread so the event loop keeps serving other streams.
             try:
                 r = redis_cache_service.redis
                 if r is not None:
                     active_key = f"chat:active:{prepared.user_id}"
-                    r.zrem(active_key, str(prepared.run_id))
+                    await asyncio.to_thread(r.zrem, active_key, str(prepared.run_id))
             except Exception as e:
                 logger.warning("Failed to remove active run from Redis: %s", e)
 
@@ -1223,31 +1505,9 @@ class ChatStreamService:
         run.sac_task_id = task.id
         self.db.flush()
 
-        # Register in Redis rate limiter sliding windows
-        try:
-            r = redis_cache_service.redis
-            if r is not None:
-                now_ts = datetime.now(timezone.utc).timestamp()
-                run_id_str = str(run.id)
-
-                # Register in active concurrent streams ZSET
-                expire_ts = now_ts + settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS
-                active_key = f"chat:active:{user_id}"
-                r.zadd(active_key, {run_id_str: expire_ts})
-                r.expire(active_key, settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS)
-
-                # Increment per-minute request limit
-                minute_key = f"chat:minute:{user_id}"
-                r.zadd(minute_key, {run_id_str: now_ts})
-                r.expire(minute_key, 60)
-
-                # Increment daily limit
-                daily_key = f"chat:daily:{user_id}"
-                r.zadd(daily_key, {run_id_str: now_ts})
-                r.expire(daily_key, 86400)
-        except Exception as e:
-            logger.warning("Failed to register active chat run in Redis: %s", e)
-
+        # The Redis rate limiter windows are registered by ``prepare_stream``
+        # through ``_register_run_in_rate_limits`` so the blocking Redis round
+        # trips can run in a worker thread.
         return run
 
     def _create_stream_run_for_cache_hit(
@@ -1277,25 +1537,9 @@ class ChatStreamService:
         self.db.flush()
         self.db.refresh(run)
 
-        # Register in Redis rate limiter sliding windows (excluding active concurrent limits)
-        try:
-            r = redis_cache_service.redis
-            if r is not None:
-                now_ts = datetime.now(timezone.utc).timestamp()
-                run_id_str = str(run.id)
-
-                # Increment per-minute request limit
-                minute_key = f"chat:minute:{user_id}"
-                r.zadd(minute_key, {run_id_str: now_ts})
-                r.expire(minute_key, 60)
-
-                # Increment daily limit
-                daily_key = f"chat:daily:{user_id}"
-                r.zadd(daily_key, {run_id_str: now_ts})
-                r.expire(daily_key, 86400)
-        except Exception as e:
-            logger.warning("Failed to register cache-hit chat run in Redis: %s", e)
-
+        # The Redis rate limiter windows are registered by ``prepare_stream``
+        # through ``_register_run_in_rate_limits`` so the blocking Redis round
+        # trips can run in a worker thread.
         return run
 
     def _create_prepared_stream_for_replay(

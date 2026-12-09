@@ -11,7 +11,6 @@ from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.chat_message import ChatMessageCreate
 from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.constants import SYSTEM_PROMPT
-from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import MessageRole, MessageStatus
 
 
@@ -68,7 +67,9 @@ class ChatStreamPreparer:
             )
             uow.chat_messages.update(assistant_message, {"status": MessageStatus.STREAMING})
 
-            redis_cache_service.invalidate_history(session_id)
+            # Phase 0.5: the Redis history invalidation is a blocking round
+            # trip. It is executed by the caller (``prepare_stream``) in a
+            # worker thread so the event loop is not stalled.
 
             return user_message, assistant_message
 
@@ -140,7 +141,8 @@ class ChatStreamPreparer:
                     uow.chat_messages.update(assistant_message, {"metadata_": metadata})
 
             # Xóa cache lịch sử cũ để cập nhật lịch sử chat mới
-            redis_cache_service.invalidate_history(session_id)
+            # Phase 0.5: the Redis invalidation is executed by the caller
+            # (``prepare_stream``) in a worker thread.
 
             return user_message, assistant_message
 

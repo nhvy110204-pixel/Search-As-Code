@@ -64,16 +64,23 @@ def list_document_summaries() -> list[dict[str, Any]]:
 async def fanout_detailed(
     base_query: str,
     variants: list[str],
-    concurrency: int = 12,
+    concurrency: int | None = None,
     timeout_s: float | None = None,
 ) -> FanoutOutcome:
     """Delegate fanout to the backend so runner and local SDK share semantics."""
     if not variants:
         raise ValueError("variants must not be empty")
+    from app.config.settings import settings
+
+    requested = (
+        settings.SDK_FANOUT_MAX_CONCURRENCY if concurrency is None else int(concurrency)
+    )
     result = await _RPC.call("POST", "/fanout", {
         "base_query": base_query,
         "variants": variants,
-        "concurrency": max(1, min(concurrency, 32)),
+        "concurrency": max(
+            1, min(requested, settings.SDK_FANOUT_REQUEST_MAX_CONCURRENCY)
+        ),
         "timeout_s": timeout_s,
     })
     return FanoutOutcome(
@@ -84,7 +91,9 @@ async def fanout_detailed(
     )
 
 
-async def fanout(base_query: str, variants: list[str], concurrency: int = 12) -> list[SearchHit]:
+async def fanout(
+    base_query: str, variants: list[str], concurrency: int | None = None
+) -> list[SearchHit]:
     outcome = await fanout_detailed(base_query, variants, concurrency=concurrency)
     return outcome.hits
 

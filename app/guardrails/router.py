@@ -1,3 +1,4 @@
+import asyncio
 import re
 import logging
 import math
@@ -43,6 +44,63 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
         return 0.0
     return dot_product / (norm_a * norm_b)
 
+def _compute_semantic_features(query: str, project_id: Optional[str]) -> tuple[float, float]:
+    """Blocking semantic feature computation (worker thread).
+
+    Phase 0.5: the embedding provider, the Qdrant HTTP client and the
+    synchronous database session are all blocking, so the whole block runs in
+    a worker thread instead of on the event loop.
+    """
+    max_doc_similarity = 0.0
+    project_similarity = 0.0
+
+    try:
+        # Embed the query
+        provider = EmbeddingManager.get_provider(async_mode=False)
+        query_vector = provider.embed_text(query)
+
+        # A. Query Qdrant for max chunk similarity
+        query_filter = None
+        if project_id:
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="project_id",
+                        match=MatchValue(value=str(project_id))
+                    )
+                ]
+            )
+
+        results = qdrant_manager.search_vectors(
+            collection_name=settings.QDRANT_COLLECTION_CHUNKS,
+            query_vector=query_vector,
+            limit=1,
+            score_threshold=0.0,
+            query_filter=query_filter
+        )
+        if results:
+            max_doc_similarity = float(results[0].get("score", 0.0))
+
+        # B. Get Project Summary similarity
+        if project_id:
+            db = SessionLocal()
+            try:
+                project = db.query(Project).filter(Project.id == project_id).first()
+                if project:
+                    project_summary = f"{project.name}: {project.description or ''}"
+                    project_vector = provider.embed_text(project_summary)
+                    project_similarity = cosine_similarity(query_vector, project_vector)
+            except Exception as e:
+                logger.warning("Failed to fetch project for similarity check: %s", e)
+            finally:
+                db.close()
+
+    except Exception as e:
+        logger.warning("Failed to compute semantic similarity features: %s", e, exc_info=True)
+
+    return max_doc_similarity, project_similarity
+
+
 async def check_query_relevance(query: str, project_files: List[str], project_id: Optional[str] = None) -> bool:
     """
     Production-grade hybrid relevance router.
@@ -70,52 +128,10 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
         return False
 
     # 2. Compute semantic features (Max Chunk Similarity & Project Summary Similarity)
-    max_doc_similarity = 0.0
-    project_similarity = 0.0
-    
-    try:
-        # Embed the query
-        provider = EmbeddingManager.get_provider(async_mode=False)
-        query_vector = provider.embed_text(query)
-        
-        # A. Query Qdrant for max chunk similarity
-        query_filter = None
-        if project_id:
-            query_filter = Filter(
-                must=[
-                    FieldCondition(
-                        key="project_id",
-                        match=MatchValue(value=str(project_id))
-                    )
-                ]
-            )
-            
-        results = qdrant_manager.search_vectors(
-            collection_name=settings.QDRANT_COLLECTION_CHUNKS,
-            query_vector=query_vector,
-            limit=1,
-            score_threshold=0.0,
-            query_filter=query_filter
-        )
-        if results:
-            max_doc_similarity = float(results[0].get("score", 0.0))
-            
-        # B. Get Project Summary similarity
-        if project_id:
-            db = SessionLocal()
-            try:
-                project = db.query(Project).filter(Project.id == project_id).first()
-                if project:
-                    project_summary = f"{project.name}: {project.description or ''}"
-                    project_vector = provider.embed_text(project_summary)
-                    project_similarity = cosine_similarity(query_vector, project_vector)
-            except Exception as e:
-                logger.warning("Failed to fetch project for similarity check: %s", e)
-            finally:
-                db.close()
-                
-    except Exception as e:
-        logger.warning("Failed to compute semantic similarity features: %s", e, exc_info=True)
+    # Phase 0.5: embedding + Qdrant + DB run in a worker thread.
+    max_doc_similarity, project_similarity = await asyncio.to_thread(
+        _compute_semantic_features, query, project_id
+    )
 
     # 3. LLM-based classification with confidence score
     llm_oos = 1.0  # Default to out-of-scope score 1.0 if LLM fails

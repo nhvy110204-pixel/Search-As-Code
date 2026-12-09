@@ -1,5 +1,6 @@
 """Direct RAG fallback orchestration for recoverable SaC failures."""
 
+import asyncio
 import logging
 import re
 import time
@@ -69,6 +70,29 @@ def _retrieval_limit(execution_mode: str, is_fallback: bool) -> int:
     if execution_mode == "simple_rag":
         return 1
     return 6 if is_fallback else 1
+
+
+def _lookup_document_names(session_factory, project_id) -> dict[str, str]:
+    """Resolve the document file names of a project (worker thread).
+
+    Phase 0.5: the session is opened and closed inside the worker thread so
+    no session ever crosses the thread boundary.
+    """
+    if not project_id:
+        return {}
+    db_lookup = session_factory()
+    try:
+        with UnitOfWork(db_lookup, read_only=True) as uow:
+            docs_found = uow.documents.get_multi(
+                filters={
+                    "project_id": uuid.UUID(str(project_id)),
+                    "is_deleted": False,
+                },
+                limit=500,
+            )
+            return {str(d.id): d.file_name for d in docs_found}
+    finally:
+        db_lookup.close()
 
 
 async def _translate_retrieval_query(query: str, project_id: str, keys: dict[str, Any], personal_config: dict[str, Any] | None) -> str:
@@ -160,7 +184,11 @@ class DirectRAGFallbackService:
         timings.set_execution_mode(execution_mode)
         try:
             response_language = detect_response_language(directive_text)
-            self.chat._mark_execution_mode(prepared, execution_mode, fallback_reason)
+            # Phase 0.5: the execution-mode write is blocking - run it in a
+            # worker thread so the event loop keeps serving other streams.
+            await asyncio.to_thread(
+                self.chat._mark_execution_mode, prepared, execution_mode, fallback_reason
+            )
             yield self.chat.streamer._create_event(
                 event_id,
                 "agent.plan",
@@ -171,12 +199,13 @@ class DirectRAGFallbackService:
             # 1. Direct Qdrant Search
             provider = EmbeddingManager.get_provider(async_mode=False)
             with timings.measure("simple_rag_query_embedding"):
-                query_vector = provider.embed_text(directive_text)
+                query_vector = await asyncio.to_thread(provider.embed_text, directive_text)
             q_filter = Filter(must=[FieldCondition(key="project_id", match=MatchValue(value=str(project_id)))]) if project_id else None
 
             retrieval_limit = _retrieval_limit(execution_mode, is_fallback)
             with timings.measure("simple_rag_retrieval"):
-                search_results = hybrid_search_vectors(
+                search_results = await asyncio.to_thread(
+                    hybrid_search_vectors,
                     query=directive_text,
                     query_vector=query_vector,
                     project_id=str(project_id) if project_id else None,
@@ -203,9 +232,12 @@ class DirectRAGFallbackService:
                         )
                     if english_query and english_query.casefold() != directive_text.casefold():
                         with timings.measure("simple_rag_translated_embedding"):
-                            translated_vector = provider.embed_text(english_query)
+                            translated_vector = await asyncio.to_thread(
+                                provider.embed_text, english_query
+                            )
                         with timings.measure("simple_rag_translated_retrieval"):
-                            translated_results = hybrid_search_vectors(
+                            translated_results = await asyncio.to_thread(
+                                hybrid_search_vectors,
                                 query=english_query,
                                 query_vector=translated_vector,
                                 project_id=str(project_id),
@@ -222,20 +254,19 @@ class DirectRAGFallbackService:
                     logger.warning("Cross-language query expansion failed; keeping Vietnamese retrieval", exc_info=True)
 
             # Query document file_name map via UnitOfWork
+            # Phase 0.5: the lookup runs in a worker thread with its own
+            # session so the event loop is not blocked by the query.
             doc_name_map = {}
-            db_lookup = self.chat.session_factory()
             document_lookup_started = time.perf_counter()
             try:
-                with UnitOfWork(db_lookup, read_only=True) as uow:
-                    docs_found = uow.documents.get_multi(
-                        filters={"project_id": uuid.UUID(str(project_id)), "is_deleted": False},
-                        limit=500
-                    ) if project_id else []
-                    doc_name_map = {str(d.id): d.file_name for d in docs_found}
+                doc_name_map = await asyncio.to_thread(
+                    _lookup_document_names,
+                    self.chat.session_factory,
+                    project_id,
+                )
             except Exception as doc_lookup_err:
                 logger.debug("Failed to query documents via UOW in fallback: %s", doc_lookup_err)
             finally:
-                db_lookup.close()
                 timings.record("simple_rag_document_lookup", document_lookup_started)
 
             fallback_citations = []
@@ -281,7 +312,10 @@ class DirectRAGFallbackService:
                     project_id=str(project_id) if project_id else None,
                 )
                 if evidence_records:
-                    validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
+                    # Phase 0.5: validation touches the database, Qdrant and the
+                    # file system - run it in a worker thread.
+                    validation_statuses, source_contents = await asyncio.to_thread(
+                        evidence_service.validate_evidence_with_content,
                         evidence_records,
                         user_id=str(prepared.user_id),
                         project_id=str(project_id) if project_id else None,
@@ -433,7 +467,10 @@ class DirectRAGFallbackService:
             fb_tps = round(fb_completion_tokens / (elapsed_fb or 1))
 
             with timings.measure("simple_rag_response_persistence"):
-                self.chat.outcome.mark_completed(
+                # Phase 0.5: the outcome write is blocking - run it in a worker
+                # thread so the event loop keeps serving other streams.
+                await asyncio.to_thread(
+                    self.chat.outcome.mark_completed,
                     prepared,
                     final_fb_text,
                     fb_prompt_tokens,
@@ -476,7 +513,8 @@ class DirectRAGFallbackService:
 
         except Exception as fb_err:
             logger.exception("Direct RAG Fallback also failed: %s", fb_err)
-            self.chat.outcome.mark_failed(
+            await asyncio.to_thread(
+                self.chat.outcome.mark_failed,
                 prepared,
                 "".join(content_parts),
                 "agent_failure",

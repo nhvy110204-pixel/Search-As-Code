@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -9,6 +10,7 @@ from langchain_openai import ChatOpenAI
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.services.agent.runtime.db import run_db_task
 from app.services.chat.streamer import (
     extract_text_content,
     sanitize_user_facing_content,
@@ -24,6 +26,52 @@ from app.shared.language import detect_response_language, response_language_inst
 logger = logging.getLogger(__name__)
 _MAX_FINALIZER_EVIDENCE = 24
 _MAX_EVIDENCE_PER_PAGE = 4
+
+
+def _read_cached_project_metadata(cache_key: str) -> list[dict[str, Any]] | None:
+    """Read the cached project metadata (blocking Redis call, worker thread)."""
+    from app.services.core.redis_service import redis_cache_service
+
+    r = redis_cache_service.redis
+    if not r:
+        return None
+    data = r.get(cache_key)
+    if data is None:
+        return None
+    cached_docs = json.loads(data)
+    return [dict(doc) for doc in cached_docs]
+
+
+def _cache_project_metadata(cache_key: str, metadata: list[dict[str, Any]]) -> None:
+    """Store the project metadata in Redis (blocking call, worker thread)."""
+    from app.services.core.redis_service import redis_cache_service
+
+    r = redis_cache_service.redis
+    if r:
+        r.setex(cache_key, 3600, json.dumps(metadata))
+
+
+def _load_project_metadata(session, project_uuid: uuid.UUID) -> list[dict[str, Any]]:
+    """Load the project document metadata (blocking query, worker thread)."""
+    docs = session.query(Document).filter(
+        Document.project_id == project_uuid,
+        Document.is_deleted.is_(False)
+    ).all()
+
+    cached_metadata = []
+    for d in docs:
+        status_val = d.status.value if hasattr(d.status, "value") else str(d.status)
+        summary_val = d.processing_metadata.get("global_summary") if d.processing_metadata else None
+        cached_metadata.append({
+            "id": str(d.id),
+            "file_name": d.file_name,
+            "description": d.description,
+            "status": status_val,
+            "chunk_count": d.chunk_count,
+            "global_summary": summary_val,
+            "created_at": d.created_at.isoformat() if d.created_at else None
+        })
+    return cached_metadata
 
 
 def _source_has_article_section(content: str, article_number: int, required_terms: str) -> bool:
@@ -437,58 +485,44 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
     unverified_claims = state.get("unverified_claims")
     
     # 1. Fetch available project files for refusal guidance
+    # Phase 0.5: the Redis read/write and the document query are blocking
+    # calls - they run in worker threads so the event loop keeps serving
+    # other streams while the finalizer waits.
     project_files = []
     if project_id:
-        from app.services.core.redis_service import redis_cache_service
         cache_key = f"project:{project_id}:documents_metadata"
         cache_hit = False
-        
+
         try:
-            r = redis_cache_service.redis
-            if r:
-                data = r.get(cache_key)
-                if data is not None:
-                    cached_docs = json.loads(data)
-                    project_files = [doc["file_name"] for doc in cached_docs]
-                    cache_hit = True
-                    logger.info(f"Cache HIT for project documents metadata: project_id={project_id}, count={len(project_files)}")
+            cached_docs = await asyncio.to_thread(
+                _read_cached_project_metadata, cache_key
+            )
         except Exception as e:
             logger.warning(f"Failed to check/read project documents metadata cache: {e}")
-            
+
+        if cached_docs is not None:
+            project_files = [doc["file_name"] for doc in cached_docs]
+            cache_hit = True
+            logger.info(f"Cache HIT for project documents metadata: project_id={project_id}, count={len(project_files)}")
+
         if not cache_hit:
-            db = SessionLocal()
             try:
-                docs = db.query(Document).filter(
-                    Document.project_id == uuid.UUID(project_id),
-                    Document.is_deleted.is_(False)
-                ).all()
-                
-                cached_metadata = []
-                for d in docs:
-                    status_val = d.status.value if hasattr(d.status, "value") else str(d.status)
-                    summary_val = d.processing_metadata.get("global_summary") if d.processing_metadata else None
-                    cached_metadata.append({
-                        "id": str(d.id),
-                        "file_name": d.file_name,
-                        "description": d.description,
-                        "status": status_val,
-                        "chunk_count": d.chunk_count,
-                        "global_summary": summary_val,
-                        "created_at": d.created_at.isoformat() if d.created_at else None
-                    })
-                
+                cached_metadata = await run_db_task(
+                    _load_project_metadata,
+                    uuid.UUID(project_id),
+                    operation="finalizer.project_metadata",
+                    session_factory=SessionLocal,
+                )
                 project_files = [doc["file_name"] for doc in cached_metadata]
                 logger.info(f"Cache MISS for project documents metadata: project_id={project_id}, queried {len(project_files)} from DB")
-                
+
                 # Write to Redis
-                r = redis_cache_service.redis
-                if r:
-                    r.setex(cache_key, 3600, json.dumps(cached_metadata))
-                    logger.info(f"Cached project documents metadata for project_id={project_id}")
+                await asyncio.to_thread(
+                    _cache_project_metadata, cache_key, cached_metadata
+                )
+                logger.info(f"Cached project documents metadata for project_id={project_id}")
             except Exception as e:
                 logger.error("Failed to query/cache project files in finalizer: %s", e)
-            finally:
-                db.close()
             
     # 2. Consume only the evidence set selected by the graph for this run.
     run_id = state.get("task_id")
@@ -519,7 +553,10 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         project_id=project_id,
     )
     if evidence_records:
-        validation_statuses, source_contents = evidence_service.validate_evidence_with_content(
+        # Phase 0.5: validation touches the database, Qdrant and the file
+        # system - run it in a worker thread so the event loop is not blocked.
+        validation_statuses, source_contents = await asyncio.to_thread(
+            evidence_service.validate_evidence_with_content,
             evidence_records,
             user_id=state.get("user_id"),
             project_id=project_id,

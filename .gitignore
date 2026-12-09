@@ -61,6 +61,10 @@ storage/huggingface/
 
 # Test
 test
+# Test runtime artifacts: pytest basetemp + tiktoken (data-gym) cache. They are
+# created in the working tree when TMP/TEMP is not writable (e.g. sandboxed CI)
+/pytest-of-*/
+/data-gym-cache/
 
 # Cookies data (sensitive)
 data/cookies/

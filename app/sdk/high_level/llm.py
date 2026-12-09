@@ -5,7 +5,7 @@ import time
 from typing import List, Dict, Any
 from openai import AsyncOpenAI
 from app.config.settings import settings
-from app.sdk.low_level.retrieval import log_sdk_operation
+from app.sdk.low_level.retrieval import log_sdk_operation_async
 
 class LLMSDK:
     def __init__(self, config=None):
@@ -63,7 +63,7 @@ class LLMSDK:
                 })
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
-        log_sdk_operation(
+        await log_sdk_operation_async(
             operation_type="extract_many",
             input_params={"instruction": instruction, "items_count": len(items)},
             result_count=len(clean_results),
@@ -87,7 +87,7 @@ class LLMSDK:
             content = f"LLM Error: {str(e)}"
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
-        log_sdk_operation(
+        await log_sdk_operation_async(
             operation_type="query_llm",
             input_params={"prompt_length": len(prompt)},
             result_count=1,

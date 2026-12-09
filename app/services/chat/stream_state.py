@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from app.services.core.redis_service import redis_cache_service
@@ -43,6 +44,16 @@ class RedisStreamStateManager:
         except Exception as e:
             logger.error(f"Lỗi khi kiểm tra cờ hủy cho run_id={run_id}: {e}")
             return False
+
+    async def is_cancelled_async(self, run_id: uuid.UUID) -> bool:
+        """
+        Phase 0.5: biến thể async của :meth:`is_cancelled`.
+
+        The Redis round trip is blocking, so the check runs in a worker thread.
+        The SSE loop polls this for every graph event - keeping it off the event
+        loop avoids stalling the other streams.
+        """
+        return await asyncio.to_thread(self.is_cancelled, run_id)
 
 
 stream_state_manager = RedisStreamStateManager()

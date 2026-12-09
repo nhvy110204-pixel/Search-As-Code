@@ -1,6 +1,13 @@
-"""Per-task spend limits and per-user platform-key daily quotas."""
+"""Per-task spend limits and per-user platform-key daily quotas.
+
+Phase 0.5: every write in this module can be executed off the event loop. The
+sync entry points stay for Celery/worker and script callers, the ``*_async``
+wrappers run the same logic in a worker thread with their own session so the
+FastAPI event loop is never blocked by a budget round trip.
+"""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 import logging
@@ -15,6 +22,7 @@ from app.core.database import SessionLocal
 from app.core.logger import service_boundary
 from app.repositories.sac_task import SACTaskRepository
 from app.repositories.user import UserRepository
+from app.services.agent.runtime.db import run_db_task
 from app.services.core.redis_service import redis_cache_service
 from app.shared.enums import TaskStatus
 
@@ -48,33 +56,79 @@ def _daily_usage_prefix(user_id: UUID) -> str:
     return f"budget:platform:{user_id}:{day}"
 
 
+def _apply_task_usage(
+    db: Session,
+    task_id: UUID,
+    tokens: int,
+    cost_usd: float,
+    count_step: bool,
+) -> bool:
+    """Apply one usage record to the task row and report a budget overrun."""
+    task = SACTaskRepository(db).get_for_update(task_id)
+    if task is None or task.status != TaskStatus.RUNNING:
+        raise HTTPException(status_code=429, detail="Task is no longer active")
+    task.total_tokens = int(task.total_tokens or 0) + max(0, int(tokens))
+    task.total_cost_usd = Decimal(str(task.total_cost_usd or 0)) + Decimal(str(max(0.0, cost_usd)))
+    if count_step:
+        task.total_steps = int(task.total_steps or 0) + 1
+    limits = _resolve_plan(task.user_id, db) if task.user_id else get_plan(None)
+    exceeded = (
+        task.total_tokens >= limits.max_tokens_per_task
+        or float(task.total_cost_usd) >= limits.max_cost_usd_per_task
+    )
+    if exceeded:
+        task.status = TaskStatus.FAILED
+        task.completed_at = datetime.now(timezone.utc)
+        task.context = {**(task.context or {}), "budget_exceeded": True}
+    db.commit()
+    return exceeded
+
+
 @service_boundary("Record Task Usage")
-def record_task_usage(task_id: UUID, tokens: int, cost_usd: float) -> bool:
-    """Persist usage atomically; return whether the task budget was exceeded."""
+def record_task_usage(
+    task_id: UUID,
+    tokens: int,
+    cost_usd: float,
+    *,
+    count_step: bool = True,
+) -> bool:
+    """Persist usage atomically; return whether the task budget was exceeded.
+
+    ``count_step`` keeps ``task.total_steps`` aligned with the number of
+    accounted LLM steps. It is only disabled for the residual flush that
+    happens when a stream is cancelled or fails, where the tokens belong to a
+    step that was already counted.
+    """
     db = SessionLocal()
     try:
-        task = SACTaskRepository(db).get_for_update(task_id)
-        if task is None or task.status != TaskStatus.RUNNING:
-            raise HTTPException(status_code=429, detail="Task is no longer active")
-        task.total_tokens = int(task.total_tokens or 0) + max(0, int(tokens))
-        task.total_cost_usd = Decimal(str(task.total_cost_usd or 0)) + Decimal(str(max(0.0, cost_usd)))
-        task.total_steps = int(task.total_steps or 0) + 1
-        limits = _resolve_plan(task.user_id, db) if task.user_id else get_plan(None)
-        exceeded = (
-            task.total_tokens >= limits.max_tokens_per_task
-            or float(task.total_cost_usd) >= limits.max_cost_usd_per_task
-        )
-        if exceeded:
-            task.status = TaskStatus.FAILED
-            task.completed_at = datetime.now(timezone.utc)
-            task.context = {**(task.context or {}), "budget_exceeded": True}
-        db.commit()
-        return exceeded
+        return _apply_task_usage(db, task_id, tokens, cost_usd, count_step)
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+
+
+async def record_task_usage_async(
+    task_id: UUID,
+    tokens: int,
+    cost_usd: float,
+    *,
+    count_step: bool = True,
+) -> bool:
+    """Async variant of :func:`record_task_usage` that never blocks the loop."""
+
+    def _task(db: Session) -> bool:
+        try:
+            return _apply_task_usage(db, task_id, tokens, cost_usd, count_step)
+        except Exception:
+            db.rollback()
+            raise
+
+    return await run_db_task(
+        _task,
+        operation="budget.record_task_usage",
+    )
 
 
 @service_boundary("Record Platform Daily Usage")
@@ -108,6 +162,19 @@ def record_platform_daily_usage(user_id: UUID, tokens: int, cost_usd: float) -> 
         return False
 
 
+async def record_platform_daily_usage_async(
+    user_id: UUID, tokens: int, cost_usd: float
+) -> bool:
+    """Async variant of :func:`record_platform_daily_usage`.
+
+    The Redis round trip and the plan lookup are both blocking, so the whole
+    body runs in a worker thread.
+    """
+    return await asyncio.to_thread(
+        record_platform_daily_usage, user_id, tokens, cost_usd
+    )
+
+
 @service_boundary("Get Platform Daily Usage")
 def get_platform_daily_usage(user_id: UUID) -> tuple[int, float]:
     """Token và chi phí đã dùng hôm nay với khóa nền tảng."""
@@ -124,19 +191,41 @@ def get_platform_daily_usage(user_id: UUID) -> tuple[int, float]:
         return 0, 0.0
 
 
+def _apply_budget_exceeded(db: Session, task_id: UUID, reason: str) -> None:
+    task = SACTaskRepository(db).get(task_id)
+    if task is None:
+        return
+    task.status = TaskStatus.FAILED
+    task.completed_at = datetime.now(timezone.utc)
+    task.context = {**(task.context or {}), "budget_exceeded": True, "budget_reason": reason}
+    db.commit()
+
+
 @service_boundary("Mark Task Budget Exceeded")
 def mark_task_budget_exceeded(task_id: UUID, *, reason: str = "daily_platform_budget") -> None:
     db = SessionLocal()
     try:
-        task = SACTaskRepository(db).get(task_id)
-        if task is None:
-            return
-        task.status = TaskStatus.FAILED
-        task.completed_at = datetime.now(timezone.utc)
-        task.context = {**(task.context or {}), "budget_exceeded": True, "budget_reason": reason}
-        db.commit()
+        _apply_budget_exceeded(db, task_id, reason)
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+
+
+async def mark_task_budget_exceeded_async(
+    task_id: UUID, *, reason: str = "daily_platform_budget"
+) -> None:
+    """Async variant of :func:`mark_task_budget_exceeded`."""
+
+    def _task(db: Session) -> None:
+        try:
+            _apply_budget_exceeded(db, task_id, reason)
+        except Exception:
+            db.rollback()
+            raise
+
+    await run_db_task(
+        _task,
+        operation="budget.mark_task_budget_exceeded",
+    )

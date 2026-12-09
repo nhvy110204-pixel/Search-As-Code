@@ -181,6 +181,29 @@ class Settings(BaseSettings):
     # The API process owns backend retrieval; keep the fanout endpoint bounded
     # independently of the sandbox SDK's own default concurrency.
     SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY: int = 4
+    # Phase 0.5 - bounds for the *internal* SDK fanout (app/sdk/low_level/
+    # retrieval.py). These are NOT the same knob as
+    # SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY above: that one clamps the public
+    # /internal/sdk/fanout endpoint before the request reaches the SDK, while
+    # the four settings below bound the fanout implementation itself (default
+    # and maximum concurrency, per-variant timeout, per-variant result limit
+    # and the final top-k applied after deduplication).
+    SDK_FANOUT_MAX_CONCURRENCY: int = 12
+    SDK_FANOUT_VARIANT_TIMEOUT_S: float = 30.0
+    SDK_FANOUT_LIMIT_PER_VARIANT: int = 10
+    # The finalizer accepts up to 24 evidence items (_MAX_FINALIZER_EVIDENCE),
+    # so the fanout must not cap the deduplicated hits below that limit.
+    SDK_FANOUT_TOP_K: int = 24
+    # The /internal/sdk/fanout request model accepts a concurrency up to this
+    # value. It is only a request validation bound - the endpoint itself
+    # clamps the value to SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY above.
+    SDK_FANOUT_REQUEST_MAX_CONCURRENCY: int = 32
+    # Phase 0.5 - wall-clock budget for blocking helpers that are executed off
+    # the event loop (see app/services/agent/runtime/db.py).
+    DB_TASK_TIMEOUT_SECONDS: float = 30.0
+    # Phase 0.5 - Langfuse SDK-operation flushes are fire-and-forget; this is
+    # the maximum time the background task may spend before it is abandoned.
+    LANGFUSE_FLUSH_TIMEOUT_SECONDS: float = 5.0
     MAX_TASK_ARTIFACT_BYTES: int = 25 * 1024 * 1024
     MAX_TASK_ARTIFACT_COUNT: int = 20
     MAX_TOKENS_PER_TASK: int = 60_000

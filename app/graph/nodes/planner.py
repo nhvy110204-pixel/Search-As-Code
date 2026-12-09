@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Any
 from langchain_core.messages import SystemMessage, HumanMessage
 from app.graph.state.agent_state import AgentState
-from app.core.database import SessionLocal
 from app.services.agent.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
@@ -129,24 +128,23 @@ async def planner_node(state: AgentState) -> dict:
     )
 
     # 3. Recall Long-Term Memories (LTM) based on User Directive
+    # Phase 0.5: the recall runs entirely off the event loop - the Qdrant
+    # vector search happens in a worker thread and the database fallback runs
+    # through run_db_task() with its own session. No session is created here.
     directive = state.get("directive", "")
     domain_context = state.get("domain_context", "")
     constraints = state.get("constraints", [])
     user_id = state.get("user_id")
     recalled_memories = []
-    db = SessionLocal()
     try:
         user_uuid = uuid.UUID(str(user_id)) if user_id else uuid.UUID("00000000-0000-0000-0000-000000000000")
         recalled_memories = await MemoryService.recall_memories(
-            db=db,
             user_id=user_uuid,
             query=directive,
             limit=3
         )
     except Exception as e:
         logger.warning("Failed to recall long-term memories: %s", str(e), exc_info=True)
-    finally:
-        db.close()
 
     # 4. Compile Human directive message
     human_prompt = f"Directive: {directive}\n"

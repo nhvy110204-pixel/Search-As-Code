@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 import re
@@ -1111,7 +1112,11 @@ async def citation_validator_node(
             requested[evidence.evidence_id] = evidence
         marker_targets.append((marker, evidence, status))
 
-    validated, source_contents = create_citation_evidence_service().validate_evidence_with_content(
+    # Phase 0.5: the content validation touches the database, Qdrant and the
+    # file system - run it in a worker thread so the event loop keeps serving
+    # other streams while the validator waits.
+    validated, source_contents = await asyncio.to_thread(
+        create_citation_evidence_service().validate_evidence_with_content,
         list(requested.values()),
         user_id=state.get("user_id"),
         project_id=state.get("project_id"),
@@ -1257,7 +1262,10 @@ async def citation_validator_node(
                     from app.graph.nodes.finalizer import _append_grounded_scope_repairs
 
                     repair_evidence = list(evidence_by_index.values())
-                    repair_statuses, repair_contents = create_citation_evidence_service().validate_evidence_with_content(
+                    # Phase 0.5: same as above - the blocking validation runs
+                    # in a worker thread.
+                    repair_statuses, repair_contents = await asyncio.to_thread(
+                        create_citation_evidence_service().validate_evidence_with_content,
                         repair_evidence,
                         user_id=state.get("user_id"),
                         project_id=state.get("project_id"),

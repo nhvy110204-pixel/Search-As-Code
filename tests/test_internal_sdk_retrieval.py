@@ -22,10 +22,10 @@ async def test_vietnamese_weak_retrieval_adds_translated_results(monkeypatch):
 
     monkeypatch.setattr(internal_sdk, "_context_manager", lambda _context: nullcontext())
     monkeypatch.setattr(internal_sdk, "backend_retrieve", retrieve)
-    monkeypatch.setattr(internal_sdk, "_record_embedding_usage", lambda *_: 0.0)
+    monkeypatch.setattr(internal_sdk, "_record_embedding_usage", AsyncMock(return_value=0.0))
     monkeypatch.setattr(internal_sdk, "_resolve_user_keys", lambda *_: {})
     monkeypatch.setattr(internal_sdk, "_llm_response", translate)
-    monkeypatch.setattr(internal_sdk, "_record_llm_usage", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr(internal_sdk, "_record_llm_usage", AsyncMock(return_value=0.0))
     internal_sdk._translated_query_cache.clear()
 
     result = await internal_sdk.retrieve(
@@ -49,7 +49,7 @@ async def test_vietnamese_strong_retrieval_skips_translation(monkeypatch):
 
     monkeypatch.setattr(internal_sdk, "_context_manager", lambda _context: nullcontext())
     monkeypatch.setattr(internal_sdk, "backend_retrieve", retrieve)
-    monkeypatch.setattr(internal_sdk, "_record_embedding_usage", lambda *_: 0.0)
+    monkeypatch.setattr(internal_sdk, "_record_embedding_usage", AsyncMock(return_value=0.0))
     monkeypatch.setattr(internal_sdk, "_llm_response", translate)
 
     result = await internal_sdk.retrieve(

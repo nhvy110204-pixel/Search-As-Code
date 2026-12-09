@@ -21,7 +21,7 @@ from app.core.llm_factory import get_llm_client
 from app.core.unit_of_work import UnitOfWork
 from app.rag.embeddings.manager import EmbeddingManager
 from app.sdk.low_level.retrieval import (
-    log_sdk_operation, retrieve as backend_retrieve,
+    log_sdk_operation_async, retrieve as backend_retrieve,
     fanout_detailed as backend_fanout_detailed,
     list_document_summaries as backend_list_summaries, sdk_task_context,
 )
@@ -29,7 +29,11 @@ from app.models.sac_task import SACTask
 from app.observability.metrics import SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL
 from app.shared.enums import TaskStatus
 from app.shared.language import detect_response_language
-from app.services.agent.budget_service import record_task_usage, record_platform_daily_usage, mark_task_budget_exceeded
+from app.services.agent.budget_service import (
+    mark_task_budget_exceeded_async,
+    record_platform_daily_usage_async,
+    record_task_usage_async,
+)
 from app.services.user.llm_key_resolver import resolve_user_llm_config
 
 logger = logging.getLogger(__name__)
@@ -50,7 +54,11 @@ class RetrieveRequest(BaseModel):
 class FanoutRequest(BaseModel):
     base_query: str = Field(min_length=1, max_length=12_000)
     variants: list[str] = Field(min_length=1, max_length=64)
-    concurrency: int = Field(default=12, ge=1, le=32)
+    concurrency: int = Field(
+        default=settings.SDK_FANOUT_MAX_CONCURRENCY,
+        ge=1,
+        le=settings.SDK_FANOUT_REQUEST_MAX_CONCURRENCY,
+    )
     timeout_s: float | None = Field(default=None, gt=0, le=120)
 
 
@@ -89,11 +97,12 @@ def _resolve_user_keys(db: Session, context: SDKTaskContext) -> dict[str, Any]:
         }
 
 
-def _record_embedding_usage(context: SDKTaskContext, token_estimate: int) -> float:
+async def _record_embedding_usage(context: SDKTaskContext, token_estimate: int) -> float:
+    """Charge the embedding usage without blocking the event loop."""
     cost = max(0, token_estimate) * settings.ESTIMATED_EMBEDDING_COST_PER_1K_TOKENS_USD / 1000
-    exceeded = record_task_usage(context.task_id, token_estimate, cost)
-    if record_platform_daily_usage(context.user_id, token_estimate, cost):
-        mark_task_budget_exceeded(context.task_id)
+    exceeded = await record_task_usage_async(context.task_id, token_estimate, cost)
+    if await record_platform_daily_usage_async(context.user_id, token_estimate, cost):
+        await mark_task_budget_exceeded_async(context.task_id)
         exceeded = True
     if exceeded:
         raise HTTPException(status_code=429, detail="Task usage budget exceeded")
@@ -111,7 +120,7 @@ async def retrieve(
             payload.query, source=payload.source, limit=payload.limit, filters=payload.filters,
         )
     estimated_tokens = max(1, len(payload.query) // 4)
-    _record_embedding_usage(context, estimated_tokens)
+    await _record_embedding_usage(context, estimated_tokens)
 
     # Multilingual embedding search can miss English passages for Vietnamese
     # queries. Keep the original results and add an English query only when
@@ -145,7 +154,7 @@ async def retrieve(
                 logger.warning("Cross-language retrieval query translation failed", exc_info=True)
                 english_query = ""
             if english_query and not english_query.startswith("LLM Error:"):
-                _record_llm_usage(
+                await _record_llm_usage(
                     context,
                     input_tokens,
                     output_tokens,
@@ -169,7 +178,7 @@ async def retrieve(
                     filters=payload.filters,
                 )
             translated_tokens = max(1, len(english_query) // 4)
-            _record_embedding_usage(context, translated_tokens)
+            await _record_embedding_usage(context, translated_tokens)
             by_id = {hit.id: hit for hit in hits}
             for hit in translated_hits:
                 previous = by_id.get(hit.id)
@@ -233,9 +242,9 @@ async def embed(
         provider = EmbeddingManager.get_provider(async_mode=False)
         vectors = await asyncio.to_thread(provider.embed_texts, payload.texts)
     token_estimate = sum(max(1, len(text) // 4) for text in payload.texts)
-    embedding_cost = _record_embedding_usage(context, token_estimate)
+    embedding_cost = await _record_embedding_usage(context, token_estimate)
     with _context_manager(context):
-        log_sdk_operation(
+        await log_sdk_operation_async(
             "embed", {"text_count": len(payload.texts), "model": payload.model},
             len(vectors), int((time.perf_counter() - started) * 1000), embedding_cost,
         )
@@ -256,21 +265,24 @@ async def _llm_response(resolved_keys: dict[str, Any], prompt: str) -> tuple[str
     return content, input_tokens, output_tokens
 
 
-def _record_llm_usage(
+async def _record_llm_usage(
     context: SDKTaskContext,
     input_tokens: int,
     output_tokens: int,
     *,
     platform_key: bool,
 ) -> float:
+    """Charge the LLM usage without blocking the event loop."""
     token_count = max(0, input_tokens) + max(0, output_tokens)
     cost = (
         max(0, input_tokens) * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
         + max(0, output_tokens) * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
     ) / 1000
-    exceeded = record_task_usage(context.task_id, token_count, cost)
-    if platform_key and record_platform_daily_usage(context.user_id, token_count, cost):
-        mark_task_budget_exceeded(context.task_id)
+    exceeded = await record_task_usage_async(context.task_id, token_count, cost)
+    if platform_key and await record_platform_daily_usage_async(
+        context.user_id, token_count, cost
+    ):
+        await mark_task_budget_exceeded_async(context.task_id)
         exceeded = True
     if exceeded:
         raise HTTPException(status_code=429, detail="Task usage budget exceeded")
@@ -286,7 +298,7 @@ async def query_llm(
     started = time.perf_counter()
     resolved_keys = _resolve_user_keys(db, context)
     content, input_tokens, output_tokens = await _llm_response(resolved_keys, payload.prompt)
-    cost = _record_llm_usage(
+    cost = await _record_llm_usage(
         context, input_tokens, output_tokens,
         platform_key=not bool(
             resolved_keys.get("user_llm_config")
@@ -294,7 +306,7 @@ async def query_llm(
         ),
     )
     with _context_manager(context):
-        log_sdk_operation(
+        await log_sdk_operation_async(
             "query_llm", {"prompt_length": len(payload.prompt)}, 1,
             int((time.perf_counter() - started) * 1000), cost,
         )
@@ -318,7 +330,7 @@ async def extract_many(
         async with semaphore:
             try:
                 content, input_tokens, output_tokens = await _llm_response(user_keys, prompt)
-                cost = _record_llm_usage(
+                cost = await _record_llm_usage(
                     context, input_tokens, output_tokens,
                     platform_key=not bool(
                         user_keys.get("user_llm_config")
@@ -326,7 +338,7 @@ async def extract_many(
                     ),
                 )
                 with _context_manager(context):
-                    log_sdk_operation(
+                    await log_sdk_operation_async(
                         "llm_extract_item", {"input_tokens": input_tokens, "output_tokens": output_tokens},
                         1, None, cost,
                     )
@@ -336,7 +348,7 @@ async def extract_many(
                 return {"matches": False, "error": "Extraction failed", "confidence": 0.0}
     results = await asyncio.gather(*(extract(item) for item in payload.items))
     with _context_manager(context):
-        log_sdk_operation(
+        await log_sdk_operation_async(
             "extract_many", {"instruction": payload.instruction, "items_count": len(payload.items)},
             len(results), int((time.perf_counter() - started) * 1000),
         )

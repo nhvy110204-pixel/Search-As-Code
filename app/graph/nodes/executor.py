@@ -2,9 +2,9 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 from app.graph.state.agent_state import AgentState, TurnRecord, TurnSummary
 from app.guardrails.sandbox import SandboxExecutor, validate_code
-from app.core.database import SessionLocal
 from app.core.langfuse_tracing import flush_sdk_operations_to_langfuse
 from app.models.sdk_operation import SDKOperation
+from app.services.agent.runtime.db import run_db_task
 from app.shared.enums import StopReason
 from sqlalchemy import select, func
 from pathlib import Path
@@ -16,6 +16,15 @@ from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
 from app.services.chat.stage_timing import observe_chat_stage
 
 logger = logging.getLogger(__name__)
+
+
+def _count_sdk_operations(session, task_id: Any, turn_number: int) -> int:
+    """Count the SDK operations logged for a turn (runs in a worker thread)."""
+    query = select(func.count(SDKOperation.id)).where(
+        SDKOperation.task_id == task_id,
+        SDKOperation.turn_number == turn_number
+    )
+    return session.scalar(query) or 0
 
 async def executor_node(state: AgentState) -> dict:
     """
@@ -105,113 +114,119 @@ async def executor_node(state: AgentState) -> dict:
             "sandbox_execution",
             time.perf_counter() - execution_started,
         )
-    if result.returncode == 429:
-        execution_status = "sandbox_capacity_limited"
-        safe_stderr = "Sandbox execution capacity reached; retry shortly."
-    elif "RetrievalArtifactWriteError" in result.stderr:
-        execution_status = "artifact_write_error"
-        safe_stderr = "Retrieval artifact persistence failed."
-    elif "RetrievalProviderError" in result.stderr:
-        execution_status = "retrieval_provider_error"
-        safe_stderr = "The retrieval provider failed."
-    elif result.returncode == -1:
-        execution_status = "timeout"
-        safe_stderr = "Sandbox execution timed out."
-    elif result.returncode != 0:
-        execution_status = "sandbox_error"
-        safe_stderr = result.stderr
-    else:
-        execution_status = "completed"
-        safe_stderr = result.stderr
-
-    # Query the database to get actual SDK call count logged during execution
-    import sys
-    from app.config.settings import settings
-    if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
-        sdk_calls_count = 0
-    else:
-        db = SessionLocal()
-        try:
-            query = select(func.count(SDKOperation.id)).where(
-                SDKOperation.task_id == uuid_from_str(state["task_id"]),
-                SDKOperation.turn_number == turn_num
-            )
-            sdk_calls_count = db.scalar(query) or 0
-        except Exception:
-            logger.exception("Unable to query SDK operation telemetry task_id=%s turn=%s", state.get("task_id"), turn_num)
-            SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="read").inc()
-            if settings.STRICT_TELEMETRY or settings.APP_ENV == "test":
-                raise
-            sdk_calls_count = 0
-        finally:
-            db.close()
-
-    # List state files after execution
-    state_files = []
-    if state_dir.exists():
-        state_files = [
-            f.name for f in state_dir.iterdir()
-            if f.is_file() and f.suffix == ".json"
-        ]
-
-    # Build compact TurnSummary for working memory
-    action_summary = _summarize_action(code)
-    outcome_summary = _summarize_outcome(result)
-    turn_summary = TurnSummary(
-        turn=turn_num,
-        action=action_summary,
-        outcome=outcome_summary,
-    )
-
-    # Create TurnRecord (full record for checkpointing)
-    turn_record = TurnRecord(
-        turn_number=turn_num,
-        generated_code=code,
-        stdout=result.stdout,
-        stderr=safe_stderr,
-        returncode=result.returncode,
-        sdk_calls=sdk_calls_count,
-        state_files=state_files,
-        action_summary=action_summary,
-        outcome_summary=outcome_summary,
-    )
-
-    # Flush SDK operations logged during this turn to Langfuse
     try:
-        task_uuid = uuid.UUID(str(state["task_id"]))
-        flush_sdk_operations_to_langfuse(task_uuid, turn_num)
-    except Exception:
-        pass
+        if result.returncode == 429:
+            execution_status = "sandbox_capacity_limited"
+            safe_stderr = "Sandbox execution capacity reached; retry shortly."
+        elif "RetrievalArtifactWriteError" in result.stderr:
+            execution_status = "artifact_write_error"
+            safe_stderr = "Retrieval artifact persistence failed."
+        elif "RetrievalProviderError" in result.stderr:
+            execution_status = "retrieval_provider_error"
+            safe_stderr = "The retrieval provider failed."
+        elif result.returncode == -1:
+            execution_status = "timeout"
+            safe_stderr = "Sandbox execution timed out."
+        elif result.returncode != 0:
+            execution_status = "sandbox_error"
+            safe_stderr = result.stderr
+        else:
+            execution_status = "completed"
+            safe_stderr = result.stderr
 
-    # Build observation message to feed back to REASONER
-    observation_result = result
-    if safe_stderr != result.stderr:
-        observation_result = type(result)(
+        # Query the database to get actual SDK call count logged during execution
+        # Phase 0.5: the count query runs in a worker thread with its own session
+        # so the event loop is not blocked by the telemetry read.
+        import sys
+        from app.config.settings import settings
+        if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
+            sdk_calls_count = 0
+        else:
+            try:
+                sdk_calls_count = await run_db_task(
+                    _count_sdk_operations,
+                    uuid_from_str(state["task_id"]),
+                    turn_num,
+                    operation="executor.sdk_call_count",
+                )
+            except Exception:
+                logger.exception("Unable to query SDK operation telemetry task_id=%s turn=%s", state.get("task_id"), turn_num)
+                SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="read").inc()
+                if settings.STRICT_TELEMETRY or settings.APP_ENV == "test":
+                    raise
+                sdk_calls_count = 0
+
+        # List state files after execution
+        state_files = []
+        if state_dir.exists():
+            state_files = [
+                f.name for f in state_dir.iterdir()
+                if f.is_file() and f.suffix == ".json"
+            ]
+
+        # Build compact TurnSummary for working memory
+        action_summary = _summarize_action(code)
+        outcome_summary = _summarize_outcome(result)
+        turn_summary = TurnSummary(
+            turn=turn_num,
+            action=action_summary,
+            outcome=outcome_summary,
+        )
+
+        # Create TurnRecord (full record for checkpointing)
+        turn_record = TurnRecord(
+            turn_number=turn_num,
+            generated_code=code,
             stdout=result.stdout,
             stderr=safe_stderr,
             returncode=result.returncode,
+            sdk_calls=sdk_calls_count,
+            state_files=state_files,
+            action_summary=action_summary,
+            outcome_summary=outcome_summary,
         )
-    obs_content = _build_observation(observation_result, state_files, turn_num)
-    observation_msg = HumanMessage(content=obs_content)
 
-    last_error = safe_stderr[:500] if result.returncode != 0 else None
+        # Build observation message to feed back to REASONER
+        observation_result = result
+        if safe_stderr != result.stderr:
+            observation_result = type(result)(
+                stdout=result.stdout,
+                stderr=safe_stderr,
+                returncode=result.returncode,
+            )
+        obs_content = _build_observation(observation_result, state_files, turn_num)
+        observation_msg = HumanMessage(content=obs_content)
 
-    return {
-        **state,
-        "execution_status": execution_status,
-        "artifact_recovery_required": False,
-        "artifact_recovery_attempted": bool(
-            state.get("artifact_recovery_required")
-        ),
-        "turns": state.get("turns", []) + [turn_record],
-        "current_turn": turn_num,
-        "state_files": state_files,
-        "total_sdk_calls": state.get("total_sdk_calls", 0) + sdk_calls_count,
-        "turn_summaries": state.get("turn_summaries", []) + [turn_summary],
-        "last_error": last_error,
-        "messages": [observation_msg],
-        "_pending_code": None,
-    }
+        last_error = safe_stderr[:500] if result.returncode != 0 else None
+
+        return {
+            **state,
+            "execution_status": execution_status,
+            "artifact_recovery_required": False,
+            "artifact_recovery_attempted": bool(
+                state.get("artifact_recovery_required")
+            ),
+            "turns": state.get("turns", []) + [turn_record],
+            "current_turn": turn_num,
+            "state_files": state_files,
+            "total_sdk_calls": state.get("total_sdk_calls", 0) + sdk_calls_count,
+            "turn_summaries": state.get("turn_summaries", []) + [turn_summary],
+            "last_error": last_error,
+            "messages": [observation_msg],
+            "_pending_code": None,
+        }
+    finally:
+        # Phase 0.5: flush the SDK operations logged during this turn to
+        # Langfuse without blocking the event loop. The flush is scheduled as a
+        # background task that keeps its own reference, so no span is lost.
+        try:
+            task_uuid = uuid.UUID(str(state["task_id"]))
+            flush_sdk_operations_to_langfuse(task_uuid, turn_num)
+        except Exception:
+            logger.debug(
+                "Unable to schedule Langfuse SDK operation flush task_id=%s",
+                state.get("task_id"),
+            )
 
 
 def _summarize_action(code: str) -> str:

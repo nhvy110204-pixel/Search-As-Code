@@ -65,6 +65,25 @@ SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL = Counter(
     "Internal fanout requests whose requested concurrency exceeded the API limit",
 )
 
+# Phase 0.5: blocking database work is executed off the event loop. The
+# histogram measures how long a caller waited for the worker thread and the
+# counter tracks failures/timeouts so regressions are visible in production.
+DB_TASK_WAIT_SECONDS = Histogram(
+    "db_task_wait_seconds",
+    "Wall-clock seconds a caller waited for a blocking DB task executed off the event loop",
+    ["operation"],
+    buckets=(
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+        1.0, 2.5, 5.0, 10.0, 30.0, float("inf"),
+    ),
+)
+
+DB_TASK_ERRORS_TOTAL = Counter(
+    "db_task_errors_total",
+    "Blocking DB tasks that failed or timed out",
+    ["operation", "error_type"],
+)
+
 CHAT_STREAMS_TOTAL = Counter(
     "chat_streams_total",
     "Total chat streams by end-status",

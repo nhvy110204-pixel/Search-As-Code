@@ -17,7 +17,7 @@ class SearchSDK:
         """
         Execute nhiều search queries song song.
         """
-        from app.sdk.low_level.retrieval import retrieve, log_sdk_operation
+        from app.sdk.low_level.retrieval import retrieve, log_sdk_operation_async
         start_time = time.perf_counter()
         semaphore = asyncio.Semaphore(concurrency)
 
@@ -40,7 +40,7 @@ class SearchSDK:
                 clean_results.append([])
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
-        log_sdk_operation(
+        await log_sdk_operation_async(
             operation_type="web_many",
             input_params={"queries_count": len(queries), "limit_per_query": limit_per_query},
             result_count=sum(len(hits) for hits in clean_results),
@@ -57,7 +57,7 @@ class SearchSDK:
         """
         Multi-hop iterative search: retrieve -> analyze gaps -> refine -> repeat.
         """
-        from app.sdk.low_level.retrieval import retrieve, log_sdk_operation
+        from app.sdk.low_level.retrieval import retrieve, log_sdk_operation_async
         from app.sdk.high_level.llm import LLMSDK
         
         start_time = time.perf_counter()
@@ -99,7 +99,7 @@ Respond ONLY with the search query text, no comments.
                 unique_hits.append(h)
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
-        log_sdk_operation(
+        await log_sdk_operation_async(
             operation_type="deep_search",
             input_params={"query": query, "depth": depth, "strategy": strategy},
             result_count=len(unique_hits),
