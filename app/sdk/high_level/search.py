@@ -84,9 +84,14 @@ We want to search for more specific, missing details to complete the goal.
 Generate ONE refined, specific search query to look up next.
 Respond ONLY with the search query text, no comments.
 """
-            refined = await llm.query_llm(prompt)
+            try:
+                refined = await llm.query_llm(prompt)
+            except Exception:
+                # Phase 1: LLMSDK raises structured LLMError instead of
+                # returning an "LLM Error:" sentinel string.
+                break
             refined = refined.strip().strip('"').strip()
-            if not refined or refined == current_query or "LLM Error" in refined:
+            if not refined or refined == current_query:
                 break
             current_query = refined
 

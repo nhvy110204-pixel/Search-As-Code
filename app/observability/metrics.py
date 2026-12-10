@@ -90,6 +90,19 @@ CHAT_STREAMS_TOTAL = Counter(
     ["status"],
 )
 
+# Phase 1: LLMGateway calls. Labels never carry API keys or user identifiers.
+LLM_GATEWAY_CALLS_TOTAL = Counter(
+    "llm_gateway_calls_total",
+    "LLMGateway calls by provider, operation, and outcome status",
+    ["provider", "operation", "status"],
+)
+
+LLM_GATEWAY_ERRORS_TOTAL = Counter(
+    "llm_gateway_errors_total",
+    "LLMGateway failures by provider and structured failure code",
+    ["provider", "code"],
+)
+
 CHAT_STREAM_DURATION_SECONDS = Histogram(
     "chat_stream_duration_seconds",
     "Chat stream duration in seconds",

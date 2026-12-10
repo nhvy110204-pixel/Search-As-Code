@@ -10,16 +10,14 @@ from typing import Any
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
 from app.core.database import SessionLocal, get_db
 from app.core.internal_sdk_auth import SDKTaskContext, get_sdk_task_context
-from app.core.llm_factory import get_llm_client
 from app.core.unit_of_work import UnitOfWork
-from app.rag.embeddings.manager import EmbeddingManager
+from app.services.llm.gateway import get_llm_gateway
 from app.sdk.low_level.retrieval import (
     log_sdk_operation_async, retrieve as backend_retrieve,
     fanout_detailed as backend_fanout_detailed,
@@ -153,7 +151,7 @@ async def retrieve(
             except Exception:
                 logger.warning("Cross-language retrieval query translation failed", exc_info=True)
                 english_query = ""
-            if english_query and not english_query.startswith("LLM Error:"):
+            if english_query:
                 await _record_llm_usage(
                     context,
                     input_tokens,
@@ -235,12 +233,13 @@ async def embed(
     context: SDKTaskContext = Depends(get_sdk_task_context),
 ):
     started = time.perf_counter()
-    provider = EmbeddingManager.get_provider(async_mode=True)
-    if hasattr(provider, "embed_texts") and asyncio.iscoroutinefunction(provider.embed_texts):
-        vectors = await provider.embed_texts(payload.texts)
-    else:
-        provider = EmbeddingManager.get_provider(async_mode=False)
-        vectors = await asyncio.to_thread(provider.embed_texts, payload.texts)
+    # Phase 1: embeddings go through LLMGateway (shared route resolution,
+    # platform-key rotation, client pool and step-boundary retry).
+    vectors = await get_llm_gateway().embed(
+        payload.texts,
+        model=settings.EMBEDDING_MODEL_NAME,
+        caller="internal_sdk.embed",
+    )
     token_estimate = sum(max(1, len(text) // 4) for text in payload.texts)
     embedding_cost = await _record_embedding_usage(context, token_estimate)
     with _context_manager(context):
@@ -252,17 +251,22 @@ async def embed(
 
 
 async def _llm_response(resolved_keys: dict[str, Any], prompt: str) -> tuple[str, int, int]:
-    llm = get_llm_client(
-        config={"configurable": resolved_keys},
-        model_name=settings.CHAT_MODEL_NAME,
-        streaming=False,
+    # Phase 1: every internal-SDK LLM call (query, extract-many and the
+    # cross-language retrieval translation) goes through LLMGateway with the
+    # shared resolver precedence. BYOK Anthropic/Google routes are served by
+    # the gateway's Phase-1 LangChain bridge (standard models, no wrapper).
+    gateway = get_llm_gateway()
+    prepared = gateway.prepare_call(
+        user_llm_config=resolved_keys.get("user_llm_config"),
+        legacy_api_keys=resolved_keys.get("user_api_keys"),
+        model_override=settings.CHAT_MODEL_NAME,
+        caller="internal_sdk.llm",
     )
-    response = await llm.ainvoke([HumanMessage(content=prompt)])
-    content = str(response.content or "")
-    usage = getattr(response, "usage_metadata", None) or {}
-    input_tokens = int(usage.get("input_tokens", max(1, len(prompt) // 4)))
-    output_tokens = int(usage.get("output_tokens", max(1, len(content) // 4)))
-    return content, input_tokens, output_tokens
+    result = await gateway.complete(prepared, [{"role": "user", "content": prompt}])
+    content = str(result.content or "")
+    input_tokens = result.input_tokens or max(1, len(prompt) // 4)
+    output_tokens = result.output_tokens or max(1, len(content) // 4)
+    return content, int(input_tokens), int(output_tokens)
 
 
 async def _record_llm_usage(

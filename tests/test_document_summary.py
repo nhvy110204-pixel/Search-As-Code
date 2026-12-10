@@ -11,8 +11,19 @@ from app.rag.ingestion.handlers.summary_handler import summary_handler
 from app.rag.ingestion.pipeline_state import PipelineState
 from app.sdk.low_level.retrieval import list_document_summaries
 from app.config.settings import settings
+from app.services.llm.types import LLMError, LLMFailureCode, LLMResult
 
 summary_handler_module = import_module("app.rag.ingestion.handlers.summary_handler")
+
+
+def _fake_gateway(*, result=None, side_effect=None):
+    gateway = Mock()
+    gateway.prepare_call.return_value = Mock()
+    if side_effect is not None:
+        gateway.complete = AsyncMock(side_effect=side_effect)
+    else:
+        gateway.complete = AsyncMock(return_value=result)
+    return gateway
 
 
 @pytest.mark.anyio
@@ -31,18 +42,14 @@ async def test_summary_handler_records_generated_summary_with_source_provenance(
     )
     uow = SimpleNamespace(documents=SimpleNamespace(get=lambda _id: document))
     pipeline_state = PipelineState()
-    response = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="A real summary."))],
-        usage=None,
-    )
-    monkeypatch.setattr(settings, "LITELLM_PROXY_KEY", "configured")
-    monkeypatch.setattr(settings, "LITELLM_PROXY_URL", "https://proxy.invalid")
+    result = LLMResult(content="A real summary.", usage={})
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", ["configured-platform-key"])
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "configured-platform-key")
     monkeypatch.setattr(settings, "CHAT_MODEL_NAME", "test-model")
-    monkeypatch.setattr(summary_handler_module, "AsyncOpenAI", Mock(return_value=object()))
     monkeypatch.setattr(
         summary_handler_module,
-        "_call_summarizer_api",
-        AsyncMock(return_value=response),
+        "get_llm_gateway",
+        lambda: _fake_gateway(result=result),
     )
 
     result = await summary_handler(uow, uuid4(), uuid4(), pipeline_state)
@@ -64,7 +71,9 @@ async def test_summary_handler_marks_missing_llm_configuration_as_placeholder(mo
     )
     uow = SimpleNamespace(documents=SimpleNamespace(get=lambda _id: document))
     pipeline_state = PipelineState()
-    monkeypatch.setattr(settings, "LITELLM_PROXY_KEY", "")
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", [])
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(settings, "PLATFORM_FALLBACK_ROUTES", [])
 
     result = await summary_handler(uow, uuid4(), uuid4(), pipeline_state)
 
@@ -81,14 +90,18 @@ async def test_summary_handler_marks_provider_failure_without_placeholder_text(m
     )
     uow = SimpleNamespace(documents=SimpleNamespace(get=lambda _id: document))
     pipeline_state = PipelineState()
-    monkeypatch.setattr(settings, "LITELLM_PROXY_KEY", "configured")
-    monkeypatch.setattr(settings, "LITELLM_PROXY_URL", "https://proxy.invalid")
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", ["configured-platform-key"])
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "configured-platform-key")
     monkeypatch.setattr(settings, "CHAT_MODEL_NAME", "test-model")
-    monkeypatch.setattr(summary_handler_module, "AsyncOpenAI", Mock(return_value=object()))
     monkeypatch.setattr(
         summary_handler_module,
-        "_call_summarizer_api",
-        AsyncMock(side_effect=RuntimeError("provider failure with private details")),
+        "get_llm_gateway",
+        lambda: _fake_gateway(
+            side_effect=LLMError(
+                LLMFailureCode.SERVER_ERROR,
+                "provider failure with private details",
+            )
+        ),
     )
 
     result = await summary_handler(uow, uuid4(), uuid4(), pipeline_state)

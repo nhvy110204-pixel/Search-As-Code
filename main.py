@@ -12,6 +12,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app_environment import AppEnvironment
 from app.api.routes import routers
 from app.config.settings import settings
+from app.core.llm.client_pool import close_default_client_pool
 from app.observability.metrics import init_metrics
 from app.observability.tracing import init_tracing
 from app.services.rag.reranker import warmup_reranker
@@ -77,6 +78,15 @@ async def _init_tracing_on_startup():
         init_tracing()
     except Exception:
         logger.exception("Failed to initialize tracing; continuing without tracing")
+
+
+@app.on_event("shutdown")
+async def _close_llm_clients_on_shutdown():
+    # Phase 1: close every pooled AsyncOpenAI client owned by LLMGateway.
+    try:
+        await close_default_client_pool()
+    except Exception:
+        logger.exception("Failed to close pooled LLM clients on shutdown")
 
 
 @app.on_event("startup")

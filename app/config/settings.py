@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from cryptography.fernet import Fernet
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import URL
 
@@ -222,10 +222,64 @@ class Settings(BaseSettings):
     SANDBOX_DOCKER_TIMEOUT: int = 60
     STRICT_TELEMETRY: bool = False
 
-    # LiteLLM Proxy and Encryption
+    # --- Platform LLM routing (Phase 1: LLMGateway) ---
+    # Ordered platform API keys used for platform-managed calls. The gateway
+    # rotates over this list (RedisKeyPool) and falls back to OPENAI_API_KEY
+    # when empty. Env format: JSON list ('["sk-...", "sk-..."]') or a plain
+    # comma-separated string ("sk-...,sk-...") — both are accepted.
+    PLATFORM_API_KEYS: list[str] = []
+    # Optional OpenAI-compatible base URL for the platform keys (e.g. a
+    # self-hosted OpenAI-compatible endpoint). None = the provider default.
+    PLATFORM_BASE_URL: Optional[str] = None
+    # Ordered fallback routes tried (platform calls only) after the primary
+    # platform route fails with a retryable error. Each entry is a dict:
+    # {"provider": "openai", "base_url": "...", "api_keys": ["..."],
+    #  "model": "..."} ("api_key" singular is also accepted).
+    PLATFORM_FALLBACK_ROUTES: list[dict] = []
+    LLM_CLIENT_POOL_MAXSIZE: int = 64
+    LLM_KEY_POOL_COOLDOWN_SECONDS: int = 60
+    LLM_KEY_POOL_MAX_STRIKES: int = 2
+    LLM_RETRY_MAX_ATTEMPTS: int = 3
+    LLM_RETRY_BASE_DELAY_SECONDS: float = 0.5
+    LLM_RETRY_MAX_DELAY_SECONDS: float = 30.0
+
+    # Deprecated (Phase 1): the LiteLLM proxy is no longer used by any code
+    # path in app/. Kept only so existing environment files keep validating
+    # at startup; remove in Phase 4 together with the proxy deployment.
     LITELLM_PROXY_URL: Optional[str] = None
     LITELLM_PROXY_KEY: Optional[str] = None
     ENCRYPTION_KEY: Optional[str] = None
+
+    @field_validator("PLATFORM_API_KEYS", mode="before")
+    @classmethod
+    def _parse_platform_api_keys(cls, value):
+        """Accept a JSON list or a plain comma-separated env string."""
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            if text.startswith("["):
+                import json
+
+                return [str(item) for item in json.loads(text)]
+            return [item.strip() for item in text.split(",") if item.strip()]
+        return value
+
+    @field_validator("PLATFORM_FALLBACK_ROUTES", mode="before")
+    @classmethod
+    def _parse_platform_fallback_routes(cls, value):
+        """Accept a JSON list; a plain string is a config error, not a silent drop."""
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            import json
+
+            parsed = json.loads(text)
+            if not isinstance(parsed, list):
+                raise ValueError("PLATFORM_FALLBACK_ROUTES must be a JSON list")
+            return parsed
+        return value
 
     @model_validator(mode="after")
     def require_independent_production_encryption_key(self):

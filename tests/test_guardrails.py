@@ -1,8 +1,22 @@
 import pytest
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 from app.guardrails.alignment import build_proactive_refusal
 from app.guardrails.redactor import redact_sensitive_data, redact_text, truncate_source_snippets
 from app.guardrails.router import check_query_relevance
+
+
+def _fake_gateway(response_text=None, *, side_effect=None):
+    """LLMGateway stand-in: Phase 1 routes the classifier through the gateway."""
+    gateway = MagicMock()
+    gateway.prepare_call.return_value = SimpleNamespace(model="gpt-4o-mini")
+    if side_effect is not None:
+        gateway.complete = AsyncMock(side_effect=side_effect)
+    else:
+        gateway.complete = AsyncMock(
+            return_value=SimpleNamespace(content=response_text)
+        )
+    return gateway
 
 def test_build_proactive_refusal_empty():
     res = build_proactive_refusal([])
@@ -60,54 +74,40 @@ async def test_check_query_relevance_empty_files():
 
 @pytest.mark.anyio
 async def test_check_query_relevance_greeting():
-    # Mock ChatOpenAI ainvoke
-    mock_response = AsyncMock()
-    mock_response.content = "OUT_SCOPE"
-    
-    with patch("app.guardrails.router.ChatOpenAI") as mock_chat:
-        mock_instance = mock_chat.return_value
-        mock_instance.ainvoke = AsyncMock(return_value=mock_response)
-        
+    gateway = _fake_gateway("OUT_SCOPE")
+
+    with patch("app.guardrails.router.get_llm_gateway", return_value=gateway):
         res = await check_query_relevance("Hello there!", ["policy.pdf"])
         assert res is False
 
 @pytest.mark.anyio
 async def test_check_query_relevance_in_scope():
-    # Mock ChatOpenAI ainvoke
-    mock_response = AsyncMock()
-    mock_response.content = "IN_SCOPE"
-    
-    with patch("app.guardrails.router.ChatOpenAI") as mock_chat:
-        mock_instance = mock_chat.return_value
-        mock_instance.ainvoke = AsyncMock(return_value=mock_response)
-        
+    gateway = _fake_gateway("IN_SCOPE")
+
+    with patch("app.guardrails.router.get_llm_gateway", return_value=gateway):
         res = await check_query_relevance("What is our security policy?", ["security_policy.pdf"])
         assert res is True
-        
-        # Verify it passed the right model and prompt structure
-        mock_chat.assert_called_once()
-        assert mock_chat.call_args[1]["model"] == "gpt-4o-mini"
-        assert mock_chat.call_args[1]["temperature"] == 0.0
+
+        # Verify it prepared the classifier call through the gateway
+        gateway.prepare_call.assert_called_once()
+        assert gateway.prepare_call.call_args.kwargs["model_override"] == "gpt-4o-mini"
+        assert gateway.prepare_call.call_args.kwargs["temperature"] == 0.0
+        messages = gateway.complete.await_args.args[1]
+        assert messages[1]["content"] == "User Query: What is our security policy?"
 
 @pytest.mark.anyio
 async def test_check_query_relevance_out_scope():
-    # Mock ChatOpenAI ainvoke
-    mock_response = AsyncMock()
-    mock_response.content = "OUT_SCOPE"
-    
-    with patch("app.guardrails.router.ChatOpenAI") as mock_chat:
-        mock_instance = mock_chat.return_value
-        mock_instance.ainvoke = AsyncMock(return_value=mock_response)
-        
+    gateway = _fake_gateway("OUT_SCOPE")
+
+    with patch("app.guardrails.router.get_llm_gateway", return_value=gateway):
         res = await check_query_relevance("How do I make chocolate cake?", ["security_policy.pdf"])
         assert res is False
-        
+
 @pytest.mark.anyio
 async def test_check_query_relevance_error_fallback():
     # Verify that if an exception occurs during the LLM call, we fail-open (return True)
-    with patch("app.guardrails.router.ChatOpenAI") as mock_chat:
-        mock_instance = mock_chat.return_value
-        mock_instance.ainvoke = AsyncMock(side_effect=Exception("OpenAI timeout"))
-        
+    gateway = _fake_gateway(side_effect=Exception("OpenAI timeout"))
+
+    with patch("app.guardrails.router.get_llm_gateway", return_value=gateway):
         res = await check_query_relevance("Some query", ["security_policy.pdf"])
         assert res is True  # Fail-open fallback

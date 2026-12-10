@@ -29,24 +29,29 @@ def test_decryption_empty_and_invalid():
     # Invalid key
     assert decrypt_api_keys("not-encrypted-payload") == {}
 
-@patch("app.core.llm_factory.settings")
-def test_llm_factory_routing(mock_settings):
-    # Setup global settings mocks
-    mock_settings.CHAT_MODEL_NAME = "gpt-4o-mini"
-    mock_settings.LITELLM_PROXY_URL = "http://litellm-proxy"
-    mock_settings.LITELLM_PROXY_KEY = "proxy-key"
+def test_llm_factory_routing(monkeypatch):
+    # Phase 1: llm_factory resolves through the shared gateway resolver and
+    # the platform key pool (no LiteLLM proxy settings are read any more).
+    monkeypatch.setattr(settings, "CHAT_MODEL_NAME", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", ["platform-key-1", "platform-key-2"])
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "direct-openai-key")
+    monkeypatch.setattr(settings, "PLATFORM_BASE_URL", None)
+    monkeypatch.setattr(settings, "PLATFORM_FALLBACK_ROUTES", [])
 
-    # Scenario A: User BYOK key is provided
+    # Scenario A: User BYOK key is provided and wins over platform keys
     config_byok = {"configurable": {"user_api_keys": {"openai": "user-key-123"}}}
     client_byok = get_llm_client(config_byok)
     assert client_byok.openai_api_key.get_secret_value() == "user-key-123"
     assert client_byok.openai_api_base is None
 
-    # Scenario B: User key is absent, default to LiteLLM Proxy
-    config_proxy = {}
-    client_proxy = get_llm_client(config_proxy)
-    assert client_proxy.openai_api_key.get_secret_value() == "proxy-key"
-    assert client_proxy.openai_api_base == "http://litellm-proxy"
+    # Scenario B: no user key -> a rotated platform key is used
+    config_platform = {}
+    client_platform = get_llm_client(config_platform)
+    assert client_platform.openai_api_key.get_secret_value() in {
+        "platform-key-1",
+        "platform-key-2",
+    }
+    assert client_platform.openai_api_base is None
 
 @pytest.mark.anyio
 @patch("app.services.core.redis_service.redis_cache_service.redis")

@@ -130,13 +130,15 @@ async def test_finalizer_cache_hit_bypasses_db(
 
 
 @pytest.mark.anyio
-@patch("app.guardrails.router.ChatOpenAI")
-async def test_check_query_relevance_rich_metadata(mock_chat):
-    mock_response = AsyncMock()
-    mock_response.content = "IN_SCOPE"
-    mock_instance = mock_chat.return_value
-    mock_instance.ainvoke.return_value = mock_response
-    
+async def test_check_query_relevance_rich_metadata():
+    from types import SimpleNamespace
+
+    gateway = MagicMock()
+    gateway.prepare_call.return_value = SimpleNamespace(model="gpt-4o-mini")
+    gateway.complete = AsyncMock(
+        return_value=SimpleNamespace(content="IN_SCOPE")
+    )
+
     rich_metadata = [
         {
             "file_name": "hr_policy.pdf",
@@ -144,16 +146,18 @@ async def test_check_query_relevance_rich_metadata(mock_chat):
             "global_summary": "This document contains vacation rules and guidelines"
         }
     ]
-    
-    # Exec with rich metadata dict list
-    res = await check_query_relevance(
-        query="How many vacation days do I get?",
-        project_files=rich_metadata
-    )
-    
+
+    with patch("app.guardrails.router.get_llm_gateway", return_value=gateway):
+        # Exec with rich metadata dict list
+        res = await check_query_relevance(
+            query="How many vacation days do I get?",
+            project_files=rich_metadata
+        )
+
     assert res is True
     # Verify the compiled prompt contains the summary and name
-    system_prompt = mock_instance.ainvoke.call_args[0][0][0].content
+    messages = gateway.complete.await_args.args[1]
+    system_prompt = messages[0]["content"]
     assert "hr_policy.pdf: This document contains vacation rules and guidelines" in system_prompt
 
 

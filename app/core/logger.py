@@ -20,6 +20,16 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
+                    # Phase 1: LLMError already carries a structured failure
+                    # code; wrapping it would destroy that contract for callers
+                    # of LLMGateway. Re-raise it untouched (matched by name to
+                    # avoid a circular import with app.services.llm.types).
+                    # Exact-type ValueError only: subclasses (e.g.
+                    # SourcePreviewError) keep the historical RuntimeError
+                    # wrapping that existing callers rely on.
+                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                        logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
+                        raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                     raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
             return async_gen_wrapper
@@ -34,6 +44,12 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
+                    # Exact-type ValueError only: subclasses (e.g.
+                    # SourcePreviewError) keep the historical RuntimeError
+                    # wrapping that existing callers rely on.
+                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                        logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
+                        raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                     raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
             return async_wrapper
@@ -48,6 +64,12 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
+                    # Exact-type ValueError only: subclasses (e.g.
+                    # SourcePreviewError) keep the historical RuntimeError
+                    # wrapping that existing callers rely on.
+                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                        logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
+                        raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                     raise RuntimeError(f"Service error during {operation_name}: {str(e)}") from e
             return sync_wrapper

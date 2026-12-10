@@ -85,9 +85,9 @@ class ChatStreamer:
                     record_chat_stream_disconnected(time.perf_counter() - started_at)
                     return
 
-                # Kiểm tra cờ hủy phân tán từ Redis
+                # Kiểm tra cờ hủy phân tán từ Redis (async: không chặn loop)
                 if run_id:
-                    if stream_state_manager.is_cancelled(run_id):
+                    if await stream_state_manager.is_cancelled_async(run_id):
                         logger.info(f"Ngắt luồng stream sớm do nhận được tín hiệu hủy: run_id={run_id}")
                         content = "".join(content_parts)
                         on_error("cancelled", "Stream cancelled by user")
@@ -162,6 +162,28 @@ class ChatStreamer:
                 },
             )
         except Exception as exc:
+            # Phase 1: LLMGateway surfaces timeouts as structured LLMError
+            # (code="timeout") rather than asyncio.TimeoutError; keep the
+            # public provider_timeout SSE code for that failure class.
+            if getattr(exc, "code", None) == "timeout" or (
+                getattr(exc, "__cause__", None) is not None
+                and getattr(exc.__cause__, "code", None) == "timeout"  # type: ignore[union-attr]
+            ):
+                content = "".join(content_parts)
+                if on_timeout:
+                    on_timeout(content, started_at, first_delta_at)
+                record_chat_stream_failed(time.perf_counter() - started_at)
+                logger.warning("chat stream provider timeout (gateway watchdog)")
+                yield self._create_event(
+                    event_id,
+                    "error",
+                    {
+                        "message_id": str(assistant_message_id),
+                        "code": "provider_timeout",
+                        "message": "Chat provider timed out while streaming",
+                    },
+                )
+                return
             content = "".join(content_parts)
             if on_error:
                 on_error("provider_error", "Chat provider failed while streaming")

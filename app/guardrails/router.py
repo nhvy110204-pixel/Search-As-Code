@@ -3,8 +3,6 @@ import re
 import logging
 import math
 from typing import List, Optional
-from langchain_openai import ChatOpenAI
-from langchain_core.messages import SystemMessage, HumanMessage
 from qdrant_client.http.models import Filter, FieldCondition, MatchValue
 
 from app.config.settings import settings
@@ -12,6 +10,7 @@ from app.core.database import SessionLocal
 from app.models.project import Project
 from app.rag.embeddings.manager import EmbeddingManager
 from app.core.qdrant import qdrant_manager
+from app.services.llm.gateway import get_llm_gateway
 
 logger = logging.getLogger(__name__)
 
@@ -137,15 +136,6 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
     llm_oos = 1.0  # Default to out-of-scope score 1.0 if LLM fails
     
     try:
-        llm = ChatOpenAI(
-            api_key=settings.LITELLM_PROXY_KEY,
-            base_url=settings.LITELLM_PROXY_URL,
-            model="gpt-4o-mini",
-            temperature=0.0,
-            max_tokens=20,
-            request_timeout=2.0,
-        )
-
         files_list_items = []
         for f in project_files:
             if isinstance(f, dict):
@@ -168,11 +158,21 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
         )
         
         messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=f"User Query: {query}")
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"User Query: {query}"},
         ]
-        
-        response = await llm.ainvoke(messages)
+
+        # Phase 1: the classifier goes through LLMGateway (shared route
+        # resolution, platform-key rotation, short idle watchdog).
+        gateway = get_llm_gateway()
+        prepared = gateway.prepare_call(
+            model_override="gpt-4o-mini",
+            temperature=0.0,
+            max_tokens=20,
+            idle_timeout_s=2.0,
+            caller="guardrails.router",
+        )
+        response = await gateway.complete(prepared, messages)
         result_text = (response.content or "").strip()
         
         # Parse output like OUT_SCOPE (0.95)
