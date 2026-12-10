@@ -1,16 +1,22 @@
 import ast
 import subprocess
+import sys
 import tempfile
 import asyncio
 import os
 import logging
 import json
-import urllib.request
+import re
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, List, Optional
+
+import httpx
+
 from app.config.settings import settings
+from app.core.internal_sdk_auth import issue_sdk_task_token
+from app.services.agent.sandbox_slot_limiter import SandboxSlotLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +50,9 @@ class ExecutionResult:
     stdout: str
     stderr: str
     returncode: int
+    # Phase 2 settlement reported by the runner:
+    # completed | timed_out | cancelled | killed | failed
+    settlement: str = "completed"
 
 class ASTValidator(ast.NodeVisitor):
     """
@@ -121,7 +130,6 @@ def to_posix_mount_path(path_str: str) -> str:
     Convert Windows path (e.g. C:\path\to\dir) to POSIX-compatible format for Docker volume mount (e.g. /c/path/to/dir)
     """
     path_str = os.path.abspath(path_str)
-    import re
     match = re.match(r'^([a-zA-Z]):(.*)', path_str)
     if match:
         drive = match.group(1).lower()
@@ -145,6 +153,58 @@ def _classify_docker_error(returncode: int, stdout: str, stderr: str) -> Executi
         
     return ExecutionResult(stdout=stdout, stderr=stderr, returncode=returncode)
 
+# Phase 2: one shared httpx client per event loop for runner calls
+# (connection pooling; a client must never cross loops). Keyed by the loop
+# object itself — never by id(loop), whose value can be recycled after the
+# loop is garbage-collected and would resurrect a dead-loop client.
+_RUNNER_CLIENTS: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+_PENDING_CANCEL_POSTS: set[asyncio.Task] = set()
+
+
+def _get_runner_http_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    # Prune buckets of closed loops so the registry cannot grow unboundedly
+    # in long-lived test/dev processes with many short-lived loops.
+    for stale_loop in [item for item in _RUNNER_CLIENTS if item.is_closed()]:
+        _RUNNER_CLIENTS.pop(stale_loop, None)
+    client = _RUNNER_CLIENTS.get(loop)
+    if client is None:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            timeout=httpx.Timeout(connect=10.0, read=130.0, write=10.0, pool=10.0),
+        )
+        _RUNNER_CLIENTS[loop] = client
+    return client
+
+
+async def _post_runner_cancel(client: httpx.AsyncClient, task_id: str, headers: dict) -> None:
+    """POST /cancel/{task_id} — explicit kill fallback (Phase 2)."""
+    try:
+        runner_url = settings.SANDBOX_RUNNER_URL.rstrip("/")
+        await client.post(
+            f"{runner_url}/cancel/{task_id}", headers=headers, timeout=5.0
+        )
+    except Exception:
+        logger.debug(
+            "Runner cancel fallback failed task_id=%s", task_id, exc_info=True
+        )
+
+
+def _is_cancel_requested(cancel_event: Any) -> bool:
+    """Accept asyncio.Event or CancellationController-like objects."""
+    if cancel_event is None:
+        return False
+    flag = getattr(cancel_event, "is_cancelled", None)
+    if flag is not None:
+        return bool(flag() if callable(flag) else flag)
+    is_set = getattr(cancel_event, "is_set", None)
+    return bool(is_set()) if callable(is_set) else False
+
+
+def _cancel_waiter(cancel_event: Any) -> asyncio.Task:
+    return asyncio.create_task(cancel_event.wait())
+
+
 class SandboxExecutor:
     def __init__(self, task_id: str, state_dir: Path, project_id: Optional[str] = None, user_id: Optional[str] = None, evidence_dir: Optional[Path] = None):
         self.task_id = task_id
@@ -155,11 +215,27 @@ class SandboxExecutor:
         self.evidence_dir = Path(evidence_dir) if evidence_dir else self.state_dir
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
 
-    async def execute(self, code: str, timeout: int = 60, turn_number: int = 1) -> ExecutionResult:
+    async def execute(
+        self,
+        code: str,
+        timeout: int = 60,
+        turn_number: int = 1,
+        cancel_event: Any = None,
+    ) -> ExecutionResult:
         """
         Execute model-generated Python code trong sandbox.
         AST validation chạy TRƯỚC subprocess — không bao giờ execute code chưa được validate.
+
+        Phase 2: ``cancel_event`` (asyncio.Event or CancellationController)
+        makes runner execution stop promptly — the in-flight HTTP request is
+        aborted and ``POST /cancel/{task_id}`` is fired as the explicit
+        fallback, and the sandbox slot is always released in ``finally``.
         """
+        if _is_cancel_requested(cancel_event):
+            return ExecutionResult(
+                "", "Sandbox execution cancelled.", -4, settlement="cancelled"
+            )
+
         # Bước 1: AST validation — reject sớm, không tốn subprocess
         errors = validate_code(code)
         if errors:
@@ -179,55 +255,125 @@ class SandboxExecutor:
                 return ExecutionResult("", "Internal SDK is not configured.", -3)
             if not self.project_id or not self.user_id:
                 return ExecutionResult("", "Task ownership context is required for runner execution.", -3)
-            from app.services.agent.sandbox_slot_limiter import SandboxSlotLimiter
             limiter = SandboxSlotLimiter()
             try:
                 slot_id = await asyncio.to_thread(limiter.acquire, self.user_id, self.task_id)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Unable to acquire sandbox execution slot task_id=%s", self.task_id)
-                return ExecutionResult("", "Sandbox capacity service unavailable.", -3)
+                return ExecutionResult("", "Sandbox capacity service unavailable.", -3, settlement="failed")
             if slot_id is None:
                 return ExecutionResult("", "Sandbox execution capacity reached; retry shortly.", 429)
-            from app.core.internal_sdk_auth import issue_sdk_task_token
+            exec_task: asyncio.Task | None = None
+            headers = {
+                "Content-Type": "application/json",
+                "X-Runner-Token": settings.SANDBOX_RUNNER_TOKEN,
+            }
             try:
+                if _is_cancel_requested(cancel_event):
+                    return ExecutionResult(
+                        "", "Sandbox execution cancelled.", -4, settlement="cancelled"
+                    )
                 sdk_token = issue_sdk_task_token(
                     task_id=uuid.UUID(self.task_id),
                     user_id=uuid.UUID(self.user_id),
                     project_id=uuid.UUID(self.project_id),
                     turn_number=turn_number,
                 )
-                request_body = json.dumps({
+                payload = {
                     "task_id": self.task_id,
                     "turn_number": turn_number,
                     "script": wrapped_code,
                     "timeout_seconds": min(max(int(timeout), 1), settings.SANDBOX_RUNNER_TIMEOUT_SECONDS),
                     "sdk_url": settings.INTERNAL_SDK_BASE_URL,
                     "sdk_token": sdk_token,
-                }).encode("utf-8")
-                request = urllib.request.Request(
-                    f"{settings.SANDBOX_RUNNER_URL.rstrip('/')}/exec",
-                    data=request_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-Runner-Token": settings.SANDBOX_RUNNER_TOKEN,
-                    },
-                    method="POST",
+                }
+                client = _get_runner_http_client()
+                exec_task = asyncio.create_task(
+                    client.post(
+                        f"{settings.SANDBOX_RUNNER_URL.rstrip('/')}/exec",
+                        json=payload,
+                        headers=headers,
+                        timeout=settings.SANDBOX_RUNNER_TIMEOUT_SECONDS + 10,
+                    )
                 )
-                def call_runner():
-                    with urllib.request.urlopen(request, timeout=settings.SANDBOX_RUNNER_TIMEOUT_SECONDS + 10) as response:
-                        return json.loads(response.read().decode("utf-8"))
-                result = await asyncio.to_thread(call_runner)
+                cancel_task = (
+                    _cancel_waiter(cancel_event) if cancel_event is not None else None
+                )
+                try:
+                    if cancel_task is not None:
+                        done, _pending = await asyncio.wait(
+                            {exec_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    else:
+                        await exec_task
+                        done = {exec_task}
+                finally:
+                    if cancel_task is not None and not cancel_task.done():
+                        cancel_task.cancel()
+                if cancel_task is not None and cancel_task in done and exec_task not in done:
+                    # Cancellation won: abort the HTTP call and explicitly
+                    # tell the runner to kill the process group.
+                    exec_task.cancel()
+                    cancel_post = asyncio.create_task(
+                        _post_runner_cancel(client, self.task_id, headers)
+                    )
+                    await asyncio.gather(exec_task, return_exceptions=True)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(cancel_post), timeout=5.0)
+                    except Exception:
+                        pass
+                    return ExecutionResult(
+                        "", "Sandbox execution cancelled.", -4, settlement="cancelled"
+                    )
+                response = exec_task.result()
+                if response.status_code != 200:
+                    raise RuntimeError(f"runner HTTP {response.status_code}")
+                result = response.json()
+                settlement = str(result.get("settlement") or "completed")
+                if settlement in {"cancelled", "killed"}:
+                    returncode = -4
+                elif settlement == "timed_out":
+                    returncode = -1
+                else:
+                    returncode = int(result.get("returncode", -3))
                 return ExecutionResult(
                     stdout=str(result.get("stdout", "")),
                     stderr=str(result.get("stderr", "")),
-                    returncode=int(result.get("returncode", -3)),
+                    returncode=returncode,
+                    settlement=settlement,
                 )
+            except asyncio.CancelledError:
+                # Outer task cancelled (ASGI disconnect/graceful abort): the
+                # HTTP request may still be open, so fire the explicit runner
+                # cancel endpoint and drop the in-flight request.
+                if exec_task is not None and not exec_task.done():
+                    exec_task.cancel()
+                try:
+                    client = _get_runner_http_client()
+                except RuntimeError:
+                    client = None
+                if client is not None:
+                    pending = asyncio.create_task(
+                        _post_runner_cancel(client, self.task_id, headers)
+                    )
+                    _PENDING_CANCEL_POSTS.add(pending)
+                    pending.add_done_callback(_PENDING_CANCEL_POSTS.discard)
+                raise
             except Exception as exc:
                 logger.exception("Sandbox runner request failed task_id=%s", self.task_id)
-                return ExecutionResult("", f"Sandbox runner unavailable: {type(exc).__name__}", -3)
+                return ExecutionResult("", f"Sandbox runner unavailable: {type(exc).__name__}", -3, settlement="failed")
             finally:
+                # Shielded: the slot release must run even when the awaiting
+                # task was cancelled (the worker thread completes it).
                 try:
-                    await asyncio.to_thread(limiter.release, self.user_id, slot_id)
+                    await asyncio.shield(
+                        asyncio.to_thread(limiter.release, self.user_id, slot_id)
+                    )
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     logger.exception("Unable to release sandbox execution slot task_id=%s", self.task_id)
 
@@ -250,7 +396,6 @@ class SandboxExecutor:
                     )
                 # Verify runtime if configured
                 if settings.SANDBOX_DOCKER_RUNTIME:
-                    import json
                     runtimes = {}
                     try:
                         runtimes = json.loads(stdout_info.decode().strip())
@@ -276,7 +421,6 @@ class SandboxExecutor:
                 )
 
             # Write script to state_dir so it is accessible inside container mount
-            import uuid
             script_filename = f"script_{uuid.uuid4().hex}.py"
             script_path = self.state_dir / script_filename
             try:
@@ -365,7 +509,6 @@ class SandboxExecutor:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     f.write(wrapped_code)
 
-                import sys
                 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 
                 def run_subprocess():

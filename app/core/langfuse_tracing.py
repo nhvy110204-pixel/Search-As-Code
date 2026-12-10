@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import uuid
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
@@ -42,15 +41,8 @@ def get_langfuse_callback(
         return None
 
     try:
-        # Set environment variables for Langfuse client
-        if settings.LANGFUSE_PUBLIC_KEY:
-            os.environ["LANGFUSE_PUBLIC_KEY"] = settings.LANGFUSE_PUBLIC_KEY
-        if settings.LANGFUSE_SECRET_KEY:
-            os.environ["LANGFUSE_SECRET_KEY"] = settings.LANGFUSE_SECRET_KEY
-        if settings.LANGFUSE_HOST:
-            os.environ["LANGFUSE_HOST"] = settings.LANGFUSE_HOST
-
-        # Initialize CallbackHandler
+        # Phase 2b: explicit client only — never mutate os.environ (the
+        # process environment is shared with sandbox subprocess plumbing).
         try:
             handler = CallbackHandler(
                 public_key=settings.LANGFUSE_PUBLIC_KEY,
@@ -61,7 +53,11 @@ def get_langfuse_callback(
                 trace_id=str(trace_id) if trace_id else None,
             )
         except TypeError:
-            handler = CallbackHandler()
+            handler = CallbackHandler(
+                public_key=settings.LANGFUSE_PUBLIC_KEY,
+                secret_key=settings.LANGFUSE_SECRET_KEY,
+                host=settings.LANGFUSE_HOST,
+            )
         
         # Add metadata attributes
         if handler.trace:

@@ -141,7 +141,10 @@ class Settings(BaseSettings):
     CHAT_STREAM_PING_SECONDS: int = 15
     CHAT_STREAM_SEND_TIMEOUT_SECONDS: int = 15
     CHAT_PROVIDER_CHUNK_TIMEOUT_SECONDS: int = 20
-    CHAT_STREAM_TOTAL_TIMEOUT_SECONDS: int = 120
+    # Phase 2: enforced by CancellationController as the total stream deadline.
+    # 600s (was 120s, previously only a Redis active-set expiry): a legitimate
+    # multi-turn SaC run (LLM + sandbox per turn) routinely exceeds 120s.
+    CHAT_STREAM_TOTAL_TIMEOUT_SECONDS: int = 600
     CHAT_STREAM_RATE_LIMIT_PER_MINUTE: int = 20
     CHAT_STREAM_CONCURRENT_LIMIT: int = 3
     CHAT_STREAM_DAILY_LIMIT: int = 500

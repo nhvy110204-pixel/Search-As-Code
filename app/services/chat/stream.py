@@ -69,6 +69,11 @@ from app.services.agent.budget_service import (
     record_platform_daily_usage_async,
     record_task_usage_async,
 )
+from app.services.agent.runtime.cancellation import (
+    CancellationController,
+    CancellationReason,
+)
+from app.services.agent.runtime.telemetry import get_telemetry_recorder
 from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
@@ -751,6 +756,98 @@ class ChatStreamService:
         # to the budget service once per completed LLM step.
         usage_accumulator = _StepUsageAccumulator()
 
+        # Phase 2: one CancellationController owns every cancellation source
+        # (ASGI disconnect, Redis user-cancel flag, total deadline, budget).
+        # The watcher tasks are stopped in the finally block below.
+        cancellation = CancellationController(
+            run_id=prepared.run_id,
+            is_disconnected=is_disconnected,
+        )
+        await cancellation.start()
+
+        # Phase 2b: telemetry trace (fire-and-forget; never blocks the stream
+        # and is a no-op in the test environment by default).
+        telemetry = get_telemetry_recorder()
+        telemetry_trace_id = telemetry.schedule_start_trace(
+            user_id=prepared.user_id,
+            name="sac_run",
+            session_id=prepared.session_id,
+            task_id=prepared.sac_task_id or prepared.run_id,
+            metadata={"run_id": str(prepared.run_id)},
+        )
+        settled = False
+
+        async def settle_for_cancellation(
+            reason: CancellationReason | None,
+        ) -> dict[str, str] | None:
+            """Persist the single terminal settlement for a cancellation.
+
+            Shared by the SaC loop, the simple-RAG branch and the direct-RAG
+            fallback so every path settles exactly once with the same SSE
+            error payload. Returns the error event to yield (or None when
+            the run was already settled).
+            """
+            nonlocal settled
+            if settled:
+                return None
+            settled = True
+            logger.info(
+                "Ngắt luồng stream sớm: run_id=%s reason=%s",
+                prepared.run_id,
+                reason.value if reason else "unknown",
+            )
+            content = "".join(content_parts)
+            if reason == CancellationReason.USER_CANCELLED:
+                await asyncio.to_thread(
+                    self.outcome.mark_cancelled, prepared, content, started_at
+                )
+                payload: dict[str, Any] = {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "cancelled",
+                    "stop_reason": "user_cancelled",
+                    "message": "Stream cancelled by user",
+                }
+            elif reason == CancellationReason.TOTAL_TIMEOUT:
+                await asyncio.to_thread(
+                    self.outcome.mark_failed,
+                    prepared, content, "stream_timeout",
+                    "Chat stream timed out", started_at, None,
+                )
+                payload = {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "stream_timeout",
+                    "stop_reason": "stream_timeout",
+                    "message": "Chat stream timed out",
+                }
+            elif reason == CancellationReason.BUDGET_EXCEEDED:
+                await asyncio.to_thread(
+                    self.outcome.mark_failed,
+                    prepared, content, "budget_exceeded",
+                    "Task usage budget exceeded", started_at, None,
+                )
+                payload = {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "budget_exceeded",
+                    "reason": "task_budget",
+                    "stop_reason": "budget_exceeded",
+                    "message": "Đã đạt giới hạn sử dụng cho tác vụ này.",
+                }
+            else:
+                await asyncio.to_thread(
+                    self.outcome.mark_disconnected,
+                    prepared,
+                    content,
+                    started_at,
+                    graph_event_mapper.first_content_at,
+                )
+                payload = {
+                    "message_id": str(prepared.assistant_message_id),
+                    "code": "disconnected",
+                    "stop_reason": "client_disconnected",
+                    "message": "Client disconnected before the stream completed",
+                }
+            return self.streamer._create_event(event_id, "error", payload)
+
         async def flush_budget_usage() -> tuple[bool, bool]:
             """Write the pending usage of the current step to the budget service.
 
@@ -897,6 +994,13 @@ class ChatStreamService:
                     timings=timings,
                 )
                 async for simple_event in simple_events:
+                    if await cancellation.poll_once():
+                        settle_event = await settle_for_cancellation(
+                            cancellation.reason
+                        )
+                        if settle_event is not None:
+                            yield settle_event
+                        return
                     yield simple_event
                 return
 
@@ -907,7 +1011,7 @@ class ChatStreamService:
             llm_first_tokens: set[str] = set()
             input_tokens_total = 0
             output_tokens_total = 0
-            async for event in agent_graph.astream_events(
+            graph_stream = agent_graph.astream_events(
                 initial_state,
                 version="v1",
                 config={
@@ -918,47 +1022,48 @@ class ChatStreamService:
                     },
                     "callbacks": [langfuse_callback] if langfuse_callback else []
                 }
-            ):
-                # Check for remote cancellation flag and connection disconnects
-                # Phase 0.5: the cancellation flag lives in Redis - the check
-                # runs in a worker thread so the event loop is not stalled for
-                # every graph event.
-                user_cancelled = await stream_state_manager.is_cancelled_async(
-                    prepared.run_id
-                )
-                if user_cancelled or await is_disconnected():
-                    logger.info(f"Ngắt luồng stream SaC Agent sớm do nhận được tín hiệu hủy: run_id={prepared.run_id}")
-                    # Phase 0.5: the outcome write is blocking - run it in a
-                    # worker thread so the event loop is not stalled.
-                    if user_cancelled:
-                        await asyncio.to_thread(
-                            self.outcome.mark_cancelled,
-                            prepared,
-                            "".join(content_parts),
-                            started_at,
-                        )
-                    else:
-                        await asyncio.to_thread(
-                            self.outcome.mark_disconnected,
-                            prepared,
-                            "".join(content_parts),
-                            started_at,
-                            graph_event_mapper.first_content_at,
-                        )
-                    yield self.streamer._create_event(
-                        event_id,
-                        "error",
-                        {
-                            "message_id": str(prepared.assistant_message_id),
-                            "code": "cancelled" if user_cancelled else "disconnected",
-                            "stop_reason": "user_cancelled" if user_cancelled else "client_disconnected",
-                            "message": (
-                                "Stream cancelled by user"
-                                if user_cancelled
-                                else "Client disconnected before the stream completed"
-                            ),
-                        }
+            )
+            graph_iter = graph_stream.__aiter__()
+            while True:
+                # Phase 2: race the next graph event against cancellation so
+                # a total timeout / user stop also interrupts a node that is
+                # hung without emitting events (not just event boundaries).
+                next_task = asyncio.ensure_future(anext(graph_iter))
+                cancel_task = asyncio.ensure_future(cancellation.wait())
+                try:
+                    done, _pending = await asyncio.wait(
+                        {next_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                finally:
+                    if not cancel_task.done():
+                        cancel_task.cancel()
+                    if not next_task.done():
+                        next_task.cancel()
+                    await asyncio.gather(
+                        cancel_task, return_exceptions=True
+                    )
+                if cancel_task in done and next_task not in done:
+                    await asyncio.gather(next_task, return_exceptions=True)
+                    settle_event = await settle_for_cancellation(
+                        cancellation.reason
+                    )
+                    if settle_event is not None:
+                        yield settle_event
+                    return
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    break
+                # Phase 2: one CancellationController owns every source
+                # (user flag in Redis, ASGI disconnect, total deadline). The
+                # poll runs in a worker thread via is_cancelled_async.
+                if await cancellation.poll_once():
+                    settle_event = await settle_for_cancellation(
+                        cancellation.reason
+                    )
+                    if settle_event is not None:
+                        yield settle_event
                     return
 
                 event_name = event.get("event")
@@ -1005,6 +1110,9 @@ class ChatStreamService:
                         # One budget write per completed LLM step.
                         task_exceeded, daily_exceeded = await flush_budget_usage()
                         if task_exceeded or daily_exceeded:
+                            # Phase 2: budget exhaustion is a cancellation
+                            # source for the controller (settlement below).
+                            cancellation.cancel(CancellationReason.BUDGET_EXCEEDED)
                             if daily_exceeded and not task_exceeded:
                                 await mark_task_budget_exceeded_async(
                                     prepared.sac_task_id or prepared.run_id
@@ -1231,6 +1339,7 @@ class ChatStreamService:
             tps = round(completion_tokens / (elapsed_sec or 1))
             first_delta_at = graph_event_mapper.first_content_at
 
+            settled = True
             with timings.measure("sac_response_persistence"):
                 # Phase 0.5: the outcome write is blocking - run it in a worker
                 # thread so the event loop keeps serving other streams.
@@ -1304,21 +1413,32 @@ class ChatStreamService:
             # released instead of leaving the run stuck in STREAMING.
             # Phase 0.5: the settle runs in a worker thread so the event loop
             # is not blocked; a second cancellation must not skip the write.
-            try:
-                await asyncio.to_thread(
-                    self._settle_cancelled_stream,
-                    prepared,
-                    "".join(content_parts),
-                    started_at,
-                    graph_event_mapper.first_content_at,
-                )
-            except asyncio.CancelledError:
-                logger.warning(
-                    "Cancelled while settling chat stream outcome run_id=%s",
-                    prepared.run_id,
-                )
+            # Phase 2: exactly one terminal settlement — skip when the
+            # completed/budget paths already settled this run.
+            if not settled:
+                settled = True
+                try:
+                    try:
+                        await asyncio.shield(cancellation.poll_once())
+                    except asyncio.CancelledError:
+                        pass
+                    await asyncio.to_thread(
+                        self._settle_cancelled_stream,
+                        prepared,
+                        "".join(content_parts),
+                        started_at,
+                        graph_event_mapper.first_content_at,
+                        cancellation.reason,
+                    )
+                except asyncio.CancelledError:
+                    logger.warning(
+                        "Cancelled while settling chat stream outcome run_id=%s",
+                        prepared.run_id,
+                    )
             raise
         except TaskBudgetExceeded as exc:
+            settled = True
+            cancellation.cancel(CancellationReason.BUDGET_EXCEEDED)
             await asyncio.to_thread(
                 self.outcome.mark_failed,
                 prepared, "".join(content_parts), "budget_exceeded",
@@ -1339,6 +1459,7 @@ class ChatStreamService:
         except Exception as exc:
             logger.exception("Error in stream_sac_events task_id=%s", prepared.run_id)
             if not settings.ENABLE_DIRECT_RAG_FALLBACK or not _is_recoverable_fallback_error(exc):
+                settled = True
                 await asyncio.to_thread(
                     self.outcome.mark_failed,
                     prepared, "".join(content_parts), "agent_failure",
@@ -1371,10 +1492,28 @@ class ChatStreamService:
                 timings=timings,
             )
             async for fallback_event in fallback_events:
+                if await cancellation.poll_once():
+                    settle_event = await settle_for_cancellation(
+                        cancellation.reason
+                    )
+                    if settle_event is not None:
+                        yield settle_event
+                    return
                 yield fallback_event
             return
 
         finally:
+            # Phase 2: stop the cancellation watchers first (shielded so a
+            # cancellation in flight cannot strand them).
+            try:
+                await asyncio.shield(cancellation.aclose())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Unable to close cancellation controller run_id=%s",
+                    prepared.run_id,
+                )
             # Phase 0.5: flush the usage that is still pending so the tokens of
             # a cancelled / failed stream are never lost. The write runs off
             # the event loop and is shielded from a second cancellation so the
@@ -1441,6 +1580,28 @@ class ChatStreamService:
                     logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
             timings.record("stream_total", stream_started_at)
             timings.log_summary()
+            # Phase 2b: mirror stage timings + outcome into the telemetry
+            # recorder (fire-and-forget, never blocks or fails the stream).
+            try:
+                telemetry.schedule_timing_spans(
+                    telemetry_trace_id, dict(timings.stage_timings_ms)
+                )
+                telemetry.schedule_finish_trace(
+                    telemetry_trace_id,
+                    output={
+                        "cancel_reason": cancellation.reason.value
+                        if cancellation.reason
+                        else None,
+                        "settled": settled,
+                    },
+                    status="cancelled" if cancellation.is_cancelled else "success",
+                )
+            except Exception:
+                logger.debug(
+                    "Unable to schedule telemetry for run_id=%s",
+                    prepared.run_id,
+                    exc_info=True,
+                )
 
     def _settle_cancelled_stream(
         self,
@@ -1448,10 +1609,31 @@ class ChatStreamService:
         content: str,
         started_at: float,
         first_delta_at: float | None,
+        reason: CancellationReason | None = None,
     ) -> None:
-        """Persist a terminal state for a cancelled SSE stream exactly once."""
+        """Persist a terminal state for a cancelled SSE stream exactly once.
+
+        Phase 2: ``reason`` from the CancellationController decides the
+        settlement; without it, fall back to the Redis user-cancel flag.
+        """
         try:
-            if stream_state_manager.is_cancelled(prepared.run_id):
+            if reason == CancellationReason.USER_CANCELLED:
+                self.outcome.mark_cancelled(prepared, content, started_at)
+            elif reason == CancellationReason.TOTAL_TIMEOUT:
+                self.outcome.mark_failed(
+                    prepared, content, "stream_timeout",
+                    "Chat stream timed out", started_at, None,
+                )
+            elif reason == CancellationReason.BUDGET_EXCEEDED:
+                self.outcome.mark_failed(
+                    prepared, content, "budget_exceeded",
+                    "Task usage budget exceeded", started_at, None,
+                )
+            elif reason == CancellationReason.CLIENT_DISCONNECTED:
+                self.outcome.mark_disconnected(
+                    prepared, content, started_at, first_delta_at,
+                )
+            elif stream_state_manager.is_cancelled(prepared.run_id):
                 self.outcome.mark_cancelled(prepared, content, started_at)
             else:
                 self.outcome.mark_disconnected(

@@ -125,6 +125,177 @@ async def test_cancelled_error_marks_cancelled_when_user_cancelled(
 
 
 @pytest.mark.anyio
+async def test_client_disconnect_settles_disconnected_exactly_once(
+    monkeypatch, tmp_path
+):
+    """Phase 2: is_disconnected flip settles DISCONNECTED once, no double write."""
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+
+    async def graph(*args, **kwargs):
+        yield {
+            "event": "on_chain_start",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        await asyncio.sleep(0.05)
+        yield {
+            "event": "on_chain_end",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        # If the loop fails to stop, this raise would settle a second time.
+        raise asyncio.CancelledError()
+
+    polls = {"n": 0}
+
+    async def is_disconnected():
+        polls["n"] += 1
+        return polls["n"] > 1
+
+    with patch(
+        "app.graph.graphs.agent_graph.agent_graph.astream_events",
+        side_effect=graph,
+    ):
+        events = [
+            event
+            async for event in service.stream_events(prepared, is_disconnected)
+        ]
+
+    service.outcome.mark_disconnected.assert_called_once()
+    service.outcome.mark_cancelled.assert_not_called()
+    service.outcome.mark_failed.assert_not_called()
+    service.outcome.mark_completed.assert_not_called()
+    serialized = "".join(event["data"] for event in events)
+    assert '"disconnected"' in serialized
+
+
+@pytest.mark.anyio
+async def test_total_timeout_settles_stream_timeout_once(monkeypatch, tmp_path):
+    """Phase 2: CHAT_STREAM_TOTAL_TIMEOUT_SECONDS expiry settles as timeout."""
+    from app.config.settings import settings
+
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+    monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
+
+    async def graph(*args, **kwargs):
+        yield {
+            "event": "on_chain_start",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        await asyncio.sleep(0.15)
+        yield {
+            "event": "on_chain_end",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+
+    with patch(
+        "app.graph.graphs.agent_graph.agent_graph.astream_events",
+        side_effect=graph,
+    ):
+        events = [
+            event
+            async for event in service.stream_events(
+                prepared, AsyncMock(return_value=False)
+            )
+        ]
+
+    service.outcome.mark_failed.assert_called_once()
+    args, _kwargs = service.outcome.mark_failed.call_args
+    # mark_failed(prepared, content, error_code, ...)
+    assert args[2] == "stream_timeout"
+    service.outcome.mark_disconnected.assert_not_called()
+    service.outcome.mark_cancelled.assert_not_called()
+    service.outcome.mark_completed.assert_not_called()
+    serialized = "".join(event["data"] for event in events)
+    assert '"stream_timeout"' in serialized
+
+
+@pytest.mark.anyio
+async def test_total_timeout_interrupts_a_silent_hung_graph(monkeypatch, tmp_path):
+    """Phase 2 review fix: deadline fires even when the graph emits nothing."""
+    import time as _time
+
+    from app.config.settings import settings
+
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+    monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
+
+    async def graph(*args, **kwargs):
+        yield {
+            "event": "on_chain_start",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        await asyncio.sleep(30)  # hung node: no events at all
+        yield {"event": "on_chain_end", "metadata": {}, "data": {}}
+
+    with patch(
+        "app.graph.graphs.agent_graph.agent_graph.astream_events",
+        side_effect=graph,
+    ):
+        started = _time.perf_counter()
+        events = [
+            event
+            async for event in service.stream_events(
+                prepared, AsyncMock(return_value=False)
+            )
+        ]
+        elapsed = _time.perf_counter() - started
+
+    assert elapsed < 2.0
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "stream_timeout"
+    assert '"stream_timeout"' in "".join(e["data"] for e in events)
+
+
+@pytest.mark.anyio
+async def test_simple_rag_branch_honours_cancellation(monkeypatch, tmp_path):
+    """Phase 2 review fix: the simple_rag branch polls the controller too."""
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+
+    async def fake_fallback_events(**kwargs):
+        yield {"id": "1", "event": "agent.plan", "data": "{}"}
+        await asyncio.sleep(0.05)
+        yield {"id": "2", "event": "message.delta", "data": "{}"}
+
+    async def fake_stream_events(**kwargs):
+        return fake_fallback_events()
+
+    service.direct_rag_fallback.stream_events = fake_stream_events
+    polls = {"n": 0}
+
+    async def is_disconnected():
+        polls["n"] += 1
+        return polls["n"] > 1
+
+    with patch(
+        "app.services.chat.stream.should_use_simple_rag", return_value=True
+    ):
+        events = [
+            event
+            async for event in service.stream_events(prepared, is_disconnected)
+        ]
+
+    service.outcome.mark_disconnected.assert_called_once()
+    service.outcome.mark_failed.assert_not_called()
+    assert '"disconnected"' in "".join(e["data"] for e in events)
+
+
+@pytest.mark.anyio
 async def test_missing_project_id_yields_invalid_session_error(
     monkeypatch, tmp_path
 ):
