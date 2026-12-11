@@ -27,17 +27,18 @@ def override_settings():
     settings.LANGFUSE_HOST = orig_host
 
 
+@patch("app.core.langfuse_tracing.Langfuse")
 @patch("app.core.langfuse_tracing.CallbackHandler")
-def test_get_langfuse_callback(mock_callback_class, override_settings):
+def test_get_langfuse_callback(mock_callback_class, mock_langfuse_class, override_settings):
     mock_handler = MagicMock()
     mock_callback_class.return_value = mock_handler
-    
+
     user_id = uuid.uuid4()
     session_id = uuid.uuid4()
     trace_id = uuid.uuid4()
     project_id = uuid.uuid4()
     assistant_message_id = uuid.uuid4()
-    
+
     handler = get_langfuse_callback(
         user_id=user_id,
         session_id=session_id,
@@ -45,15 +46,18 @@ def test_get_langfuse_callback(mock_callback_class, override_settings):
         project_id=project_id,
         assistant_message_id=assistant_message_id
     )
-    
+
     assert handler is not None
-    mock_callback_class.assert_called_once_with(
+    # Explicit client is registered first (no os.environ mutation), then the
+    # callback handler binds to it by public key + trace context.
+    mock_langfuse_class.assert_called_once_with(
         public_key="pk-lf-test",
         secret_key="sk-lf-test",
-        host="http://localhost:3000",
-        user_id=str(user_id),
-        session_id=str(session_id),
-        trace_id=str(trace_id)
+        host="http://localhost:3000"
+    )
+    mock_callback_class.assert_called_once_with(
+        public_key="pk-lf-test",
+        trace_context={"trace_id": trace_id.hex},
     )
     
     mock_handler.trace.update.assert_called_once_with(
@@ -100,15 +104,18 @@ def test_flush_sdk_operations_to_langfuse(mock_session_local, mock_langfuse_clas
         host="http://localhost:3000"
     )
     
-    # Verify span was created and input params were redacted
-    mock_client.span.assert_called_once()
-    kwargs = mock_client.span.call_args.kwargs
-    
-    assert kwargs["trace_id"] == str(task_id)
+    # Verify span was created via the v4 start_observation API, trace id in
+    # 32-hex form, and input params were redacted
+    mock_client.start_observation.assert_called_once()
+    kwargs = mock_client.start_observation.call_args.kwargs
+
+    assert kwargs["trace_context"] == {"trace_id": task_id.hex}
     assert kwargs["name"] == "sdk.web_search"
+    assert kwargs["as_type"] == "span"
     assert kwargs["input"] == {"query": "my api key: sk-proj-...[REDACTED]"} # Redacted!
     assert kwargs["output"] == {"result_count": 5}
     assert kwargs["metadata"]["turn_number"] == 1
+    mock_client.start_observation.return_value.end.assert_called_once()
     
     # Verify flush was called
     mock_client.flush.assert_called_once()

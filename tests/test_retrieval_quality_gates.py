@@ -1,0 +1,225 @@
+"""Bottleneck fixes from the live native-loop test run.
+
+1. A generated ``completion_signal.json`` claiming coverage 1.0 must not
+   complete the loop when the best retrieval hit is weak: the validator
+   caps scores by measured quality and forces one recovery turn.
+2. Short/ambiguous questions must normalize a single ``sdk.retrieve`` to a
+   bounded fanout instead of betting the run on one phrasing.
+3. After unverified-sentence filtering, a dangling fragment (a lone
+   "2. …" item) is not an answer: the filter drops it so the validator's
+   safe-refusal path takes over.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from app.graph.evidence_io import EvidenceArtifactLoad
+from app.graph.nodes.execution_validator import execution_validator_node
+from app.graph.nodes.reasoner import reasoner_node
+from app.services.agent.steps.citation_support import (
+    _remove_unverified_sentences,
+    is_fragmented_answer,
+)
+from app.services.agent.steps.reasoning import (
+    _build_safe_retrieval_recovery_code,
+    _extract_retrieve_query,
+    _is_identifier_like_query,
+    _is_short_or_nonenglish_query,
+    _should_normalize_multifaceted_retrieval,
+    _short_query_variants,
+)
+from tests.test_react_nodes import _async_chunks
+
+
+def _validator_state(tmp_path: Path, *, recovery_attempted: bool = False) -> dict:
+    (tmp_path / "completion_signal.json").write_text(
+        json.dumps(
+            {"is_complete": True, "coverage_score": 1.0, "confidence_score": 1.0}
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "task_id": str(uuid.uuid4()),
+        "current_turn": 1,
+        "max_turns": 10,
+        "turns": [
+            {
+                "generated_code": "hits = await sdk.retrieve('list in Python', limit=8)",
+                "returncode": 0,
+                "stdout": "",
+                "stderr": "",
+            }
+        ],
+        "execution_status": "completed",
+        "state_dir": str(tmp_path),
+        "evidence_dir": str(tmp_path),
+        "selected_evidence": [],
+        "selected_evidence_run_id": None,
+        "selected_evidence_turn": None,
+        "coverage_score": 0.0,
+        "confidence_score": 0.0,
+        "stagnation_counter": 0,
+        "low_retrieval_counter": 0,
+        "artifact_recovery_count": 0,
+        "artifact_recovery_attempted": recovery_attempted,
+        "artifact_recovery_required": False,
+        "evidence_reuse_approved": False,
+        "is_complete": False,
+        "stop_reason": None,
+    }
+
+
+def _load_with_score(score: float):
+    return EvidenceArtifactLoad(
+        status="completed",
+        hits=[{"id": "hit-1", "score": score, "payload": {}}],
+        retrieval_count=1,
+    )
+
+
+@pytest.mark.anyio
+async def test_validator_caps_self_graded_scores_and_forces_recovery(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        "app.graph.nodes.execution_validator.load_turn_evidence",
+        lambda *args, **kwargs: _load_with_score(0.41),
+    )
+    result = await execution_validator_node(_validator_state(tmp_path))
+
+    assert result["coverage_score"] <= 0.7
+    assert result["confidence_score"] <= 0.7
+    assert result["is_complete"] is False
+    assert result["artifact_recovery_required"] is True
+    assert result["retrieval_score"] == pytest.approx(0.41)
+
+
+@pytest.mark.anyio
+async def test_validator_accepts_completion_after_recovery_attempt(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        "app.graph.nodes.execution_validator.load_turn_evidence",
+        lambda *args, **kwargs: _load_with_score(0.41),
+    )
+    result = await execution_validator_node(
+        _validator_state(tmp_path, recovery_attempted=True)
+    )
+    # Scores stay capped, but no second forced recovery loop.
+    assert result["coverage_score"] <= 0.7
+    assert result["artifact_recovery_required"] is False
+    assert result["is_complete"] is True
+
+
+@pytest.mark.anyio
+async def test_validator_keeps_high_scores_uncapped(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "app.graph.nodes.execution_validator.load_turn_evidence",
+        lambda *args, **kwargs: _load_with_score(0.92),
+    )
+    result = await execution_validator_node(_validator_state(tmp_path))
+    assert result["coverage_score"] == 1.0
+    assert result["confidence_score"] == 1.0
+    assert result["is_complete"] is True
+    assert result["artifact_recovery_required"] is False
+
+
+def test_short_ambiguous_question_gets_fanout_variants():
+    code = "hits = await sdk.retrieve('list in Python', limit=8)"
+    extracted = _extract_retrieve_query(code)
+    assert extracted == "list in Python"
+    variants = _short_query_variants(extracted)
+    assert len(variants) >= 2
+    assert any("tutorial" in variant for variant in variants)
+    # Identifier-like queries (CVE ids, hashes) are never fanout-diluted.
+    assert _is_identifier_like_query("CVE-2023-38606") is True
+    assert _should_normalize_multifaceted_retrieval(
+        "Extract active exploits",
+        "results = await sdk.retrieve('CVE-2023-38606')",
+    ) is False
+
+
+def test_short_question_single_retrieve_is_normalized_to_fanout():
+    code = "hits = await sdk.retrieve('list in Python', limit=8)"
+    assert _should_normalize_multifaceted_retrieval("list trong python", code) is True
+    recovery_code = _build_safe_retrieval_recovery_code(
+        "list trong python",
+        base_query="list in Python",
+        variants=_short_query_variants("list in Python"),
+    )
+    assert "sdk.fanout" in recovery_code
+    assert "tutorial" in recovery_code
+
+
+def test_vietnamese_query_with_diacritics_is_fanout_eligible():
+    assert _is_short_or_nonenglish_query("câu điều kiện trong python") is True
+    assert _is_short_or_nonenglish_query("list in Python") is True
+    # Context-resolved English follow-ups stay untouched.
+    assert _is_short_or_nonenglish_query("explain the second principle") is False
+    assert _should_normalize_multifaceted_retrieval(
+        "câu điều kiện trong python",
+        "hits = await sdk.retrieve('câu điều kiện trong python', limit=8)",
+    ) is True
+
+
+@pytest.mark.anyio
+@patch("app.graph.nodes.reasoner.get_llm_client")
+async def test_reasoner_normalizes_short_question_retrieve_to_fanout(
+    mock_get_llm_client,
+):
+    mock_llm = MagicMock()
+    mock_get_llm_client.return_value = mock_llm
+    mock_response = MagicMock()
+    mock_response.content = (
+        "```python\n"
+        "hits = await sdk.retrieve('list in Python', limit=8)\n"
+        "```"
+    )
+    mock_llm.astream = MagicMock(return_value=_async_chunks(mock_response.content))
+
+    state = {
+        "task_id": "test-short-question",
+        "directive": "list trong python",
+        "messages": [SystemMessage(content="System instruction template")],
+        "turns": [],
+        "current_turn": 0,
+        "max_turns": 10,
+        "state_dir": "/tmp/test",
+        "state_files": [],
+        "turn_summaries": [],
+        "conversation_history": [],
+    }
+    result = await reasoner_node(state)
+    assert "sdk.fanout" in result["_pending_code"]
+    assert "tutorial" in result["_pending_code"]
+
+
+def test_fragmented_answer_detection():
+    assert is_fragmented_answer("2. **Các thông tin khác**: Python đa mục đích [1].") is True
+    assert is_fragmented_answer("  3) Mục còn lại [1].") is True
+    assert is_fragmented_answer("1. Python lists [1].") is False
+    assert is_fragmented_answer("Danh sách trong Python là [1].") is False
+    assert is_fragmented_answer("") is False
+
+
+def test_remove_unverified_drops_dangling_numbered_fragment():
+    answer = (
+        "1. Python lists are ordered collections of items stored in brackets [2].\n"
+        "2. **Các thông tin khác về Python**: Python strongly supports multiple programming styles [1]."
+    )
+    # Item 1 carries the invalid marker [2] and is filtered out; the lone
+    # remaining "2." fragment must not be emitted as an answer.
+    assert _remove_unverified_sentences(answer, {"2"}) == ""
+
+
+def test_remove_unverified_keeps_complete_numbered_answer():
+    answer = "1. Python lists are ordered collections [1].\n2. They allow duplicates [1]."
+    result = _remove_unverified_sentences(answer, set())
+    assert result.startswith("1.")
+    assert "[1]" in result

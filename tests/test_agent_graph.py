@@ -285,7 +285,7 @@ async def test_agent_graph_citation_self_correction(mock_finalizer_client, monke
         side_effect=RuntimeError("offline semantic verifier")
     )
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.get_llm_client",
+        "app.services.agent.steps.citation_support.get_llm_client",
         lambda *_args, **_kwargs: validator_verifier,
     )
     final_state = await _run_citation_graph(
@@ -320,7 +320,7 @@ async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monk
         side_effect=RuntimeError("offline semantic verifier")
     )
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.get_llm_client",
+        "app.services.agent.steps.citation_support.get_llm_client",
         lambda *_args, **_kwargs: validator_verifier,
     )
     final_state = await _run_citation_graph(

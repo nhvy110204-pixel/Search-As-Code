@@ -35,6 +35,7 @@ from langfuse import Langfuse
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.core.langfuse_tracing import _emit_langfuse_span
 from app.core.llm.types import redact_secrets
 from app.core.logger import service_boundary
 from app.guardrails.redactor import redact_sensitive_data, truncate_source_snippets
@@ -191,7 +192,8 @@ class TelemetryRecorder:
         if client is None:
             return
         try:
-            client.span(
+            _emit_langfuse_span(
+                client,
                 trace_id=str(span["trace_id"]),
                 name=f"agent.{span['name']}",
                 start_time=span.get("started_at") or datetime.now(timezone.utc),

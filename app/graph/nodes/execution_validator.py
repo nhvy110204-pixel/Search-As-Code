@@ -199,6 +199,7 @@ async def execution_validator_node(state: AgentState) -> dict:
     selected_turn = state.get("selected_evidence_turn")
     evidence_count = 0
     retrieval_score = 0.0
+    max_retrieval_score = 0.0
     low_retrieval_counter = state.get("low_retrieval_counter", 0)
     old_coverage = state.get("coverage_score", 0.0)
     coverage_score = old_coverage
@@ -220,6 +221,7 @@ async def execution_validator_node(state: AgentState) -> dict:
             and math.isfinite(float(hit["score"]))
         ]
         retrieval_score = sum(scores) / len(scores) if scores else 0.0
+        max_retrieval_score = max(scores) if scores else 0.0
 
     if workspace_dir:
         completion_file = Path(workspace_dir) / "completion_signal.json"
@@ -245,6 +247,33 @@ async def execution_validator_node(state: AgentState) -> dict:
                     else:
                         if "is_complete" in signal:
                             is_complete = bool(signal["is_complete"])
+
+    # Self-graded completion signals are not trusted over measured retrieval
+    # quality: generated code routinely claims coverage/confidence 1.0 even
+    # when the best hit is weak or off-topic, which used to end the loop
+    # after a single irrelevant retrieval. Cap the scores by the best hit
+    # score and, on the first low-quality turn, force one recovery turn
+    # (bounded fanout via the reasoner) instead of completing.
+    recovery_required = False
+    if artifact_result.status in {"completed", "partial"} and selected_evidence:
+        quality_cap: float | None = None
+        if max_retrieval_score < 0.35:
+            quality_cap = 0.45
+        elif max_retrieval_score < 0.55:
+            quality_cap = 0.7
+        if quality_cap is not None:
+            coverage_score = min(coverage_score, quality_cap)
+            confidence_score = min(confidence_score, quality_cap)
+            max_turns = int(state.get("max_turns", 10) or 10)
+            if not state.get("artifact_recovery_attempted") and current_turn < max_turns:
+                recovery_required = True
+                is_complete = False
+                stop_reason = None
+                logger.info(
+                    "Low retrieval quality (max_score=%.2f) caps scores and "
+                    "forces one recovery turn",
+                    max_retrieval_score,
+                )
 
     if current_turn > 1:
         if coverage_score <= old_coverage:
@@ -290,8 +319,9 @@ async def execution_validator_node(state: AgentState) -> dict:
         "retrieval_artifact_status": artifact_result.status,
         "retrieval_artifact_error": None,
         "artifact_recovery_count": state.get("artifact_recovery_count", 0),
-        "artifact_recovery_required": False,
-        "artifact_recovery_attempted": False,
+        "artifact_recovery_required": recovery_required,
+        "artifact_recovery_attempted": bool(state.get("artifact_recovery_attempted")) or recovery_required,
+        "last_failed_code": code if recovery_required else state.get("last_failed_code"),
         "evidence_reuse_approved": state.get("evidence_reuse_approved", False),
         "evidence_count": evidence_count,
         "retrieval_score": retrieval_score,

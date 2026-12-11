@@ -6,7 +6,7 @@ import logging
 from openai import OpenAI
 from app.rag.embeddings.base import EmbeddingProvider
 from app.config.settings import settings
-from app.core.llm.key_pool import get_default_key_pool
+from app.core.llm.key_pool import get_default_key_pool, primary_api_key
 from app.core.llm.resolver import resolve_llm_route
 from app.core.llm.types import key_fingerprint
 
@@ -44,7 +44,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         client = self._clients.get(fingerprint)
         if client is None:
             client = OpenAI(
-                api_key=api_key or "mock-key",
+                api_key=primary_api_key(api_key) or "mock-key",
                 base_url=route.base_url or None,
                 max_retries=0,
             )

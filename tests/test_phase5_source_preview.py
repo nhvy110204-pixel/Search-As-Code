@@ -21,6 +21,7 @@ from app.services.rag.source_preview import (
     SourceLocatorError,
     SourceNotFoundError,
     SourcePreviewService,
+    VisualAssetStore,
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "documents" / "phase4_page_aware_sample.pdf"
@@ -154,6 +155,46 @@ def test_cache_hit_and_corrupt_cache_recovery(tmp_path: Path, monkeypatch: pytes
     assert recovered.cache_hit is False
     assert calls == 1
     assert service.render_page(document.id, user_id, digest, 0).cache_hit is True
+
+
+def test_cache_write_failure_serves_rendered_page_uncached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, user_id, document, _ = _service(tmp_path)
+    digest = sha256(FIXTURE.read_bytes()).hexdigest()
+
+    def failing_write(path: Path, data: bytes) -> None:
+        raise PermissionError("destination locked")
+
+    monkeypatch.setattr(service.asset_store, "write", failing_write)
+
+    asset = service.render_page(document.id, user_id, digest, 0)
+    assert asset.cache_hit is False
+    assert asset.data.startswith(b"\x89PNG")
+
+
+def test_asset_store_write_retries_transient_replace_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = VisualAssetStore(tmp_path)
+    target = tmp_path / "page.asset"
+    attempts = 0
+    real_replace = Path.replace
+
+    def flaky_replace(self: Path, other: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("locked")
+        return real_replace(self, other)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    monkeypatch.setattr("app.services.rag.source_preview.time.sleep", lambda _s: None)
+
+    store.write(target, b"\x89PNG\r\n\x1a\npayload")
+
+    assert attempts == 3
+    assert store.read(target) == (b"\x89PNG\r\n\x1a\npayload", "image/png")
 
 
 def test_citation_preview_preserves_asset_type_and_hides_private_fields(tmp_path: Path) -> None:

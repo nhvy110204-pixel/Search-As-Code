@@ -73,6 +73,15 @@ from app.services.agent.runtime.cancellation import (
     CancellationController,
     CancellationReason,
 )
+from app.services.agent.runtime.loop import (
+    AgentLoopRunner,
+    LangGraphNodeHost,
+    RecoverableAgentError,
+    TerminalAgentError,
+)
+from app.services.agent.runtime.sse_adapter import SACEventAdapter
+from app.services.agent.runtime.state import AgentRunState, RunIdentity
+from app.services.agent.runtime.stream_bus import AgentEvent, StreamBus
 from app.services.agent.runtime.telemetry import get_telemetry_recorder
 from app.shared.language import detect_response_language
 
@@ -190,6 +199,13 @@ def _schedule_budget_flush(coro) -> asyncio.Task:
     _PENDING_BUDGET_FLUSH_TASKS.add(task)
     task.add_done_callback(_PENDING_BUDGET_FLUSH_TASKS.discard)
     return task
+
+
+def _create_native_runner(bus: StreamBus, cancellation: CancellationController) -> AgentLoopRunner:
+    """Build the native runner (Phase 3). Patchable seam for tests."""
+    return AgentLoopRunner(
+        host=LangGraphNodeHost(), bus=bus, cancellation=cancellation
+    )
 
 
 class _StepUsageAccumulator:
@@ -776,9 +792,12 @@ class ChatStreamService:
             metadata={"run_id": str(prepared.run_id)},
         )
         settled = False
+        runner_task: asyncio.Task | None = None
 
         async def settle_for_cancellation(
             reason: CancellationReason | None,
+            *,
+            event_id_override: int | None = None,
         ) -> dict[str, str] | None:
             """Persist the single terminal settlement for a cancellation.
 
@@ -786,6 +805,11 @@ class ChatStreamService:
             fallback so every path settles exactly once with the same SSE
             error payload. Returns the error event to yield (or None when
             the run was already settled).
+
+            ``event_id_override`` is required on paths whose events are
+            numbered by someone else (native adapter counter, fallback
+            service counter): the local ``event_id`` variable only tracks
+            the LangGraph mapper, and reusing it would duplicate SSE ids.
             """
             nonlocal settled
             if settled:
@@ -846,7 +870,16 @@ class ChatStreamService:
                     "stop_reason": "client_disconnected",
                     "message": "Client disconnected before the stream completed",
                 }
-            return self.streamer._create_event(event_id, "error", payload)
+            if event_id_override is not None:
+                resolved_event_id = event_id_override
+            else:
+                # The local event_id only advances when this loop assigns it
+                # from the mapper; the mapper counter is always authoritative.
+                try:
+                    resolved_event_id = graph_event_mapper.next_event_id
+                except NameError:
+                    resolved_event_id = event_id
+            return self.streamer._create_event(resolved_event_id, "error", payload)
 
         async def flush_budget_usage() -> tuple[bool, bool]:
             """Write the pending usage of the current step to the budget service.
@@ -993,15 +1026,159 @@ class ChatStreamService:
                     is_fallback=False,
                     timings=timings,
                 )
+                next_settle_id = event_id
                 async for simple_event in simple_events:
                     if await cancellation.poll_once():
                         settle_event = await settle_for_cancellation(
-                            cancellation.reason
+                            cancellation.reason,
+                            event_id_override=next_settle_id,
                         )
                         if settle_event is not None:
                             yield settle_event
                         return
                     yield simple_event
+                    try:
+                        next_settle_id = int(simple_event.get("id", next_settle_id)) + 1
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                return
+
+            if settings.AGENT_RUNTIME_ENGINE == "native":
+                # Phase 3: native AgentLoopRunner + StreamBus + SACEventAdapter
+                # run beside LangGraph behind the feature flag (default off).
+                timings.set_execution_mode("sac")
+                bus = StreamBus(run_id=str(prepared.run_id))
+                runner = _create_native_runner(bus, cancellation)
+                adapter = SACEventAdapter(
+                    self.streamer,
+                    str(prepared.assistant_message_id),
+                    first_event_id=event_id,
+                )
+                run_state = AgentRunState.from_initial_values(
+                    RunIdentity(
+                        run_id=prepared.run_id,
+                        task_id=prepared.sac_task_id or prepared.run_id,
+                        session_id=prepared.session_id,
+                        user_id=prepared.user_id,
+                        project_id=project_uuid,
+                        assistant_message_id=prepared.assistant_message_id,
+                        response_language=prepared.response_language or "en",
+                        directive=directive_text,
+                    ),
+                    initial_state,
+                )
+                runner_config = {
+                    "configurable": {
+                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                        "user_api_keys": decrypted_keys,
+                        "user_llm_config": personal_llm_config,
+                    },
+                    "callbacks": [langfuse_callback] if langfuse_callback else [],
+                }
+                runner_task = asyncio.create_task(
+                    runner.run(run_state, runner_config)
+                )
+                buffered_delta: list[AgentEvent] = []
+                subscription = bus.subscribe(from_seq=0).__aiter__()
+                while True:
+                    next_task = asyncio.ensure_future(anext(subscription))
+                    cancel_task = asyncio.ensure_future(cancellation.wait())
+                    try:
+                        done, _pending = await asyncio.wait(
+                            {next_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not cancel_task.done():
+                            cancel_task.cancel()
+                        if not next_task.done():
+                            next_task.cancel()
+                        await asyncio.gather(
+                            cancel_task, next_task, return_exceptions=True
+                        )
+                    if cancel_task in done and next_task not in done:
+                        runner_task.cancel()
+                        await asyncio.gather(
+                            next_task, runner_task, return_exceptions=True
+                        )
+                        settle_event = await settle_for_cancellation(
+                            cancellation.reason,
+                            event_id_override=adapter.next_event_id,
+                        )
+                        if settle_event is not None:
+                            yield settle_event
+                        return
+                    try:
+                        bus_event = next_task.result()
+                    except StopAsyncIteration:
+                        break
+                    if bus_event.type == "message.delta":
+                        buffered_delta.append(bus_event)
+                        continue
+                    for sse_event in adapter.adapt(bus_event):
+                        yield sse_event
+                    if bus_event.type == "run.completed":
+                        break
+                try:
+                    await runner_task
+                except RecoverableAgentError as exc:
+                    # Map to the recoverable shape the generic handler and
+                    # the direct-RAG fallback already understand.
+                    raise RuntimeError("graph unavailable") from exc
+                final_answer = (
+                    run_state.synthesis.validated_final_answer
+                    or run_state.values.get("final_answer")
+                    or ""
+                )
+                if not final_answer:
+                    raise RuntimeError("Agent graph ended without a validated answer")
+                total_tokens_native = int(
+                    run_state.values.get("total_tokens", 0) or 0
+                )
+                if total_tokens_native:
+                    usage_accumulator.record(
+                        "native-run", total_tokens_native, 0
+                    )
+                settled = True
+                elapsed_sec = time.perf_counter() - started_at
+                with timings.measure("sac_response_persistence"):
+                    await asyncio.to_thread(
+                        self.outcome.mark_completed,
+                        prepared,
+                        final_answer,
+                        total_tokens_native,
+                        0,
+                        started_at,
+                        time.perf_counter(),
+                        citation_evidence=run_state.synthesis.validated_evidence,
+                    )
+                for buffered in buffered_delta:
+                    for sse_event in adapter.adapt(buffered):
+                        yield sse_event
+                for sse_event in adapter.adapt_many(
+                    [
+                        AgentEvent(
+                            seq=0,
+                            run_id=str(prepared.run_id),
+                            type="message.done",
+                            payload={
+                                "message_id": str(prepared.assistant_message_id),
+                                "content": final_answer,
+                                "citations": run_state.synthesis.citations,
+                                "prompt_tokens": total_tokens_native,
+                                "completion_tokens": 0,
+                                "total_tokens": total_tokens_native,
+                                "duration_ms": int(elapsed_sec * 1000),
+                                "tps": 0,
+                                "produced_files": [],
+                                "is_fallback": False,
+                                "execution_mode": "sac",
+                                "stage_timings_ms": dict(timings.stage_timings_ms),
+                            },
+                        )
+                    ]
+                ):
+                    yield sse_event
                 return
 
             # Run LangGraph using astream_events
@@ -1041,7 +1218,7 @@ class ChatStreamService:
                     if not next_task.done():
                         next_task.cancel()
                     await asyncio.gather(
-                        cancel_task, return_exceptions=True
+                        cancel_task, next_task, return_exceptions=True
                     )
                 if cancel_task in done and next_task not in done:
                     await asyncio.gather(next_task, return_exceptions=True)
@@ -1445,7 +1622,7 @@ class ChatStreamService:
                 "Task usage budget exceeded", started_at, None,
             )
             yield self.streamer._create_event(
-                event_id,
+                graph_event_mapper.next_event_id,
                 "error",
                 {
                     "message_id": str(prepared.assistant_message_id),
@@ -1466,7 +1643,7 @@ class ChatStreamService:
                     type(exc).__name__, started_at, None,
                 )
                 yield self.streamer._create_event(
-                    event_id,
+                    graph_event_mapper.next_event_id,
                     "error",
                     {
                         "message_id": str(prepared.assistant_message_id),
@@ -1477,6 +1654,9 @@ class ChatStreamService:
                 return
 
             timings.set_execution_mode("direct_rag_fallback")
+            # The mapper counter is authoritative for the next id (the local
+            # event_id lags it after mapped yields).
+            fallback_start_id = graph_event_mapper.next_event_id
             fallback_events = await self.direct_rag_fallback.stream_events(
                 prepared=prepared,
                 project_id=project_uuid,
@@ -1485,24 +1665,41 @@ class ChatStreamService:
                 personal_llm_config=personal_llm_config,
                 started_at=started_at,
                 content_parts=content_parts,
-                event_id=event_id,
+                event_id=fallback_start_id,
                 fallback_reason=type(exc).__name__,
                 execution_mode="direct_rag_fallback",
                 is_fallback=True,
                 timings=timings,
             )
+            next_settle_id = fallback_start_id
             async for fallback_event in fallback_events:
                 if await cancellation.poll_once():
                     settle_event = await settle_for_cancellation(
-                        cancellation.reason
+                        cancellation.reason,
+                        event_id_override=next_settle_id,
                     )
                     if settle_event is not None:
                         yield settle_event
                     return
                 yield fallback_event
+                try:
+                    next_settle_id = int(fallback_event.get("id", next_settle_id)) + 1
+                except (TypeError, ValueError, AttributeError):
+                    pass
             return
 
         finally:
+            # Phase 3: never leak a running native-loop task.
+            if runner_task is not None and not runner_task.done():
+                runner_task.cancel()
+                try:
+                    await asyncio.shield(
+                        asyncio.gather(runner_task, return_exceptions=True)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
             # Phase 2: stop the cancellation watchers first (shielded so a
             # cancellation in flight cannot strand them).
             try:

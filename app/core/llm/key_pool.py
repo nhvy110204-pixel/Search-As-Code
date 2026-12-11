@@ -34,6 +34,24 @@ def _max_strikes() -> int:
     return int(getattr(settings, "LLM_KEY_POOL_MAX_STRIKES", 2) or 2)
 
 
+def primary_api_key(value: str | list[str] | tuple[str, ...] | None) -> str | None:
+    """Reduce a credential to the single key a non-rotating consumer needs.
+
+    Adopted from DeepTutor's ``primary_api_key``: a configured credential can
+    be ``str | list[str]`` once rotation lands, but boundaries that cannot
+    rotate (an SDK client built once, an auth header, provider adapters)
+    must pick one key in one agreed place — passing the list through would
+    render as ``"['sk-a', 'sk-b']"`` and surface as an invisible 401. An
+    empty key is not a key in either shape: ``""``, ``[]`` and ``[""]`` all
+    answer ``None``.
+    """
+    first: Any = value[0] if isinstance(value, (list, tuple)) and value else value
+    if not isinstance(first, str):
+        return None
+    stripped = first.strip()
+    return stripped or None
+
+
 def _in_test_env() -> bool:
     return (
         "pytest" in sys.modules
@@ -83,6 +101,11 @@ class InMemoryKeyPool:
                 state = self._states.get((pool_id, key_fingerprint(key)))
                 cooldown_until = state.cooldown_until if state else 0.0
                 if cooldown_until <= now:
+                    # DeepTutor parity: an expired cooldown clears its
+                    # strikes lazily the first time the key is handed out.
+                    if state is not None and state.cooldown_until:
+                        state.cooldown_until = 0.0
+                        state.strikes = 0
                     return key
                 if earliest is None or cooldown_until < earliest[0]:
                     earliest = (cooldown_until, key)
@@ -133,6 +156,29 @@ class InMemoryKeyPool:
         retry_after_seconds: float | None = None,
     ) -> None:
         self.record_failure(pool_id, api_key, retry_after_seconds=retry_after_seconds)
+
+    def mark_429(
+        self,
+        pool_id: str,
+        api_key: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        """DeepTutor-named alias: record one HTTP 429 against a key."""
+        self.record_failure(
+            pool_id, api_key, retry_after_seconds=retry_after_seconds
+        )
+
+    async def mark_429_async(
+        self,
+        pool_id: str,
+        api_key: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        self.record_failure(
+            pool_id, api_key, retry_after_seconds=retry_after_seconds
+        )
 
     def record_success(self, pool_id: str, api_key: str) -> None:
         if not api_key:
@@ -313,6 +359,29 @@ class RedisKeyPool:
             retry_after_seconds=retry_after_seconds,
         )
 
+    def mark_429(
+        self,
+        pool_id: str,
+        api_key: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        """DeepTutor-named alias: record one HTTP 429 against a key."""
+        self.record_failure(
+            pool_id, api_key, retry_after_seconds=retry_after_seconds
+        )
+
+    async def mark_429_async(
+        self,
+        pool_id: str,
+        api_key: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        await self.record_failure_async(
+            pool_id, api_key, retry_after_seconds=retry_after_seconds
+        )
+
     def record_success(self, pool_id: str, api_key: str) -> None:
         if not api_key:
             return
@@ -352,4 +421,5 @@ __all__ = [
     "RedisKeyPool",
     "get_default_key_pool",
     "key_fingerprint",
+    "primary_api_key",
 ]

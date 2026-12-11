@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, status
 from openai import OpenAI
 from app.config.settings import settings
+from app.core.llm.key_pool import primary_api_key
 from app.schemas.dto.models import ModelOption, ModelsResponse
 
 class ModelService:
@@ -23,8 +24,14 @@ class ModelService:
         return endpoint.rstrip("/")
 
     @staticmethod
-    def get_openai_models(api_key: str | None = None) -> ModelsResponse:
-        key = api_key or settings.OPENAI_API_KEY
+    def get_openai_models(api_key: str | list[str] | tuple[str, ...] | None = None) -> ModelsResponse:
+        # DeepTutor boundary rule: reduce credential lists to one key here,
+        # never let a list reach an SDK/header (renders as "['sk-a']" -> 401).
+        key = (
+            primary_api_key(api_key)
+            or primary_api_key(getattr(settings, "PLATFORM_API_KEYS", []))
+            or settings.OPENAI_API_KEY
+        )
         if not key:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

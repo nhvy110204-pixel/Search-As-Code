@@ -1,7 +1,7 @@
 from functools import lru_cache
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from cryptography.fernet import Fernet
 from pydantic import ConfigDict, field_validator, model_validator
@@ -134,6 +134,10 @@ class Settings(BaseSettings):
     RERANKER_CACHE_SIZE: int = 2
 
     # Chat streaming
+    # Phase 3: agent engine selection. "langgraph" remains the default and
+    # the fallback if anything native goes wrong; "native" runs the
+    # AgentLoopRunner + StreamBus path in parallel behind this flag.
+    AGENT_RUNTIME_ENGINE: Literal["langgraph", "native"] = "langgraph"
     CHAT_MODEL_NAME: str = "gpt-4o-mini"
     CHAT_MAX_INPUT_CHARS: int = 12000
     CHAT_HISTORY_LIMIT: int = 30

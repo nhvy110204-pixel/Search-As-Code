@@ -43,24 +43,42 @@ def get_langfuse_callback(
     try:
         # Phase 2b: explicit client only — never mutate os.environ (the
         # process environment is shared with sandbox subprocess plumbing).
+        # Current Langfuse SDKs register an explicit Langfuse client per
+        # public key; CallbackHandler then resolves it via get_client.
+        Langfuse(
+            public_key=settings.LANGFUSE_PUBLIC_KEY,
+            secret_key=settings.LANGFUSE_SECRET_KEY,
+            host=settings.LANGFUSE_HOST,
+        )
+        # Langfuse trace ids must be 32 lowercase hex chars (UUID without
+        # dashes); dashed UUIDs are rejected by the SDK.
+        langfuse_trace_id = (
+            trace_id.hex
+            if hasattr(trace_id, "hex")
+            else str(trace_id).replace("-", "")
+        ) if trace_id else None
         try:
+            handler = CallbackHandler(
+                public_key=settings.LANGFUSE_PUBLIC_KEY,
+                trace_context=(
+                    {"trace_id": langfuse_trace_id} if langfuse_trace_id else None
+                ),
+            )
+        except TypeError:
+            # Older LangchainCallbackHandler builds accept the legacy
+            # explicit kwargs instead of trace_context.
             handler = CallbackHandler(
                 public_key=settings.LANGFUSE_PUBLIC_KEY,
                 secret_key=settings.LANGFUSE_SECRET_KEY,
                 host=settings.LANGFUSE_HOST,
                 user_id=str(user_id) if user_id else None,
                 session_id=str(session_id) if session_id else None,
-                trace_id=str(trace_id) if trace_id else None,
+                trace_id=langfuse_trace_id,
             )
-        except TypeError:
-            handler = CallbackHandler(
-                public_key=settings.LANGFUSE_PUBLIC_KEY,
-                secret_key=settings.LANGFUSE_SECRET_KEY,
-                host=settings.LANGFUSE_HOST,
-            )
-        
-        # Add metadata attributes
-        if handler.trace:
+
+        # Add metadata attributes (older handlers expose .trace; newer
+        # builds may not — metadata is best-effort there).
+        if getattr(handler, "trace", None):
             handler.trace.update(
                 metadata={
                     "run_id": str(trace_id) if trace_id else None,
@@ -102,6 +120,57 @@ def _read_sdk_operations(session, task_id: uuid.UUID, turn_number: int) -> list[
     ]
 
 
+def _emit_langfuse_span(
+    client,
+    *,
+    trace_id: object,
+    name: str,
+    start_time: Any,
+    end_time: Any,
+    input: Any,
+    output: Any,
+    metadata: dict[str, Any],
+):
+    """Create one Langfuse span across SDK versions.
+
+    Langfuse v4 removed ``client.span()`` in favour of
+    ``start_observation(as_type="span", trace_context={...})`` (trace ids
+    must be 32 hex chars, no dashes). Older builds keep ``client.span``.
+    """
+    trace_id_hex = str(trace_id).replace("-", "")
+    start_observation = getattr(client, "start_observation", None)
+    if callable(start_observation):
+        observation = start_observation(
+            name=name,
+            trace_context={"trace_id": trace_id_hex},
+            as_type="span",
+            input=input,
+            output=output,
+            metadata=metadata,
+        )
+        end = getattr(observation, "end", None)
+        if callable(end):
+            try:
+                end_time_value = (
+                    int(end_time.timestamp() * 1000)
+                    if hasattr(end_time, "timestamp")
+                    else end_time
+                )
+                end(end_time=end_time_value)
+            except TypeError:
+                end()
+        return observation
+    return client.span(
+        trace_id=str(trace_id),
+        name=name,
+        start_time=start_time,
+        end_time=end_time,
+        input=input,
+        output=output,
+        metadata=metadata,
+    )
+
+
 def _push_operations_to_langfuse(
     task_id: uuid.UUID,
     turn_number: int,
@@ -128,7 +197,8 @@ def _push_operations_to_langfuse(
 
         # Create span directly linked to the trace_id (task_id)
         op_created_at = op["created_at"] or datetime.now(timezone.utc)
-        langfuse_client.span(
+        _emit_langfuse_span(
+            langfuse_client,
             trace_id=str(task_id),
             name=f"sdk.{op['operation_type']}",
             start_time=op_created_at,
@@ -139,7 +209,7 @@ def _push_operations_to_langfuse(
                 "turn_number": turn_number,
                 "cost_usd": op["cost_usd"] or 0.0,
                 "duration_ms": op["duration_ms"]
-            }
+            },
         )
 
     # Flush to send events immediately

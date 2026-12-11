@@ -1,0 +1,516 @@
+"""Native agent loop (Phase 3) — runs beside LangGraph behind a flag.
+
+``AgentLoopRunner`` orchestrates the same step nodes the graph uses
+(planner → reasoner → executor → execution_validator → observer, then the
+finalizer ⇄ citation_validator synthesis loop) through an ``AgentHost``
+protocol, publishing progress to a ``StreamBus`` instead of LangGraph
+lifecycle events. The LangGraph engine remains the default; this runner is
+only selected when ``AGENT_RUNTIME_ENGINE=native``.
+
+Invariants carried over from the graph/stream path (do not weaken):
+* ``evidence_index`` values assigned by ``CitationEvidenceService`` are
+  never renumbered — gaps like ``[1]``, ``[5]`` survive end to end;
+* the grounded answer repair (``sac_answer_repair``) and the orphan-citation
+  suppression run before any ``message.delta`` is published;
+* an LLM failure at turn 1 (no evidence yet) is a recoverable/terminal
+  error, while the same failure after valid evidence was collected degrades
+  gracefully into synthesis instead of discarding the run.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from typing import Any, Protocol
+
+from app.core.llm.types import LLMError
+from app.core.logger import service_boundary
+from app.graph.nodes.citation_validator import citation_validator_node
+from app.graph.nodes.execution_validator import execution_validator_node
+from app.graph.nodes.executor import executor_node
+from app.graph.nodes.finalizer import finalizer_node
+from app.graph.nodes.memory_extractor import memory_extractor_node
+from app.graph.nodes.observer import observer_node
+from app.graph.nodes.planner import planner_node
+from app.graph.nodes.reasoner import reasoner_node
+from app.schemas.dto.source import EvidenceRecord
+from app.services.agent.runtime.cancellation import (
+    CancellationController,
+    StreamCancelled,
+)
+from app.services.agent.runtime.sse_payloads import (
+    hit_matches_evidence as _hit_matches_evidence,
+    retrieval_event_payload as _retrieval_event_payload,
+    safe_debug_text,
+)
+from app.services.agent.runtime.state import AgentRunState
+from app.services.agent.runtime.stream_bus import StreamBus
+from app.services.agent.steps.citation_support import _missing_answer_facets
+from app.services.agent.steps.finalizer_repairs import (
+    _append_grounded_scope_repairs,
+)
+from app.services.rag.citation_evidence import create_citation_evidence_service
+from app.shared.enums import CitationValidationStatus
+
+logger = logging.getLogger(__name__)
+
+_RECOVERABLE_PROVIDER_ERRORS = {
+    "APIConnectionError",
+    "APITimeoutError",
+    "InternalServerError",
+    "RateLimitError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "ConnectError",
+    "RemoteProtocolError",
+    "TimeoutError",
+}
+
+
+class RecoverableAgentError(RuntimeError):
+    """LLM failed retryably before any evidence exists (turn 1).
+
+    The chat service maps this to its recoverable-failure handling
+    (direct-RAG fallback when enabled, otherwise a terminal SSE error).
+    """
+
+
+class TerminalAgentError(RuntimeError):
+    """LLM/step failed with no evidence to fall back on."""
+
+
+class AgentHost(Protocol):
+    """Step implementations the native loop drives (nodes or test doubles)."""
+
+    async def planner(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
+    async def reasoner(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
+    async def executor(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
+    async def execution_validator(
+        self, state: dict[str, Any], config: Any = None
+    ) -> dict[str, Any]: ...
+    async def observer(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
+    async def finalizer(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
+    async def citation_validator(
+        self, state: dict[str, Any], config: Any = None
+    ) -> dict[str, Any]: ...
+    async def memory_extractor(
+        self, state: dict[str, Any], config: Any = None
+    ) -> dict[str, Any]: ...
+
+
+class LangGraphNodeHost:
+    """Default host: the existing LangGraph node functions, unchanged."""
+
+    async def planner(self, state, config=None):
+        return await planner_node(state)
+
+    async def reasoner(self, state, config=None):
+        return await reasoner_node(state, config)
+
+    async def executor(self, state, config=None):
+        return await executor_node(state)
+
+    async def execution_validator(self, state, config=None):
+        return await execution_validator_node(state)
+
+    async def observer(self, state, config=None):
+        return await observer_node(state)
+
+    async def finalizer(self, state, config=None):
+        return await finalizer_node(state, config)
+
+    async def citation_validator(self, state, config=None):
+        return await citation_validator_node(state, config)
+
+    async def memory_extractor(self, state, config=None):
+        return await memory_extractor_node(state, config)
+
+
+def _is_llm_failure(exc: BaseException) -> bool:
+    if isinstance(exc, LLMError):
+        return True
+    if type(exc).__name__ in _RECOVERABLE_PROVIDER_ERRORS:
+        return True
+    return isinstance(getattr(exc, "status_code", None), int)
+
+
+def _has_valid_selected_evidence(run_state: AgentRunState) -> bool:
+    values = run_state.values
+    selected = values.get("selected_evidence") or []
+    if not selected:
+        return False
+    if values.get("selected_evidence_run_id") not in (
+        None,
+        str(run_state.identity.run_id),
+        str(run_state.identity.task_id),
+    ):
+        return False
+    return any(isinstance(item, dict) and item for item in selected)
+
+
+class AgentLoopRunner:
+    """SearchLoop + SynthesisLoop over an ``AgentHost`` (Phase 3)."""
+
+    def __init__(
+        self,
+        host: AgentHost,
+        bus: StreamBus,
+        *,
+        cancellation: CancellationController | None = None,
+        memory_timeout_s: float = 10.0,
+    ) -> None:
+        self._host = host
+        self._bus = bus
+        self._cancellation = cancellation
+        self._memory_timeout_s = memory_timeout_s
+
+    # -- helpers ------------------------------------------------------------
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        self._bus.publish(event_type, payload)
+
+    def _throw_if_cancelled(self) -> None:
+        if self._cancellation is not None:
+            self._cancellation.throw_if_cancelled()
+
+    async def _step(self, name: str, run_state: AgentRunState, config: Any) -> None:
+        started = time.perf_counter()
+        method = getattr(self._host, name)
+        partial = await method(run_state.values, config)
+        run_state.merge(partial or {})
+        logger.info(
+            "native step completed step=%s run_id=%s duration_ms=%.1f",
+            name,
+            run_state.identity.run_id,
+            (time.perf_counter() - started) * 1000,
+        )
+
+    # -- main entry -----------------------------------------------------------
+    @service_boundary("Native Agent Loop")
+    async def run(
+        self, run_state: AgentRunState, config: Any = None
+    ) -> AgentRunState:
+        try:
+            await self._search_loop(run_state, config)
+            await self._synthesis_loop(run_state, config)
+            await self._memory_extraction_step(run_state, config)
+            run_state.sync_from_values()
+            self._emit(
+                "run.completed",
+                {
+                    "status": "completed",
+                    "validated": bool(
+                        run_state.synthesis.validated_final_answer
+                    ),
+                },
+            )
+            return run_state
+        finally:
+            self._bus.mark_closed()
+
+    async def _search_loop(
+        self, run_state: AgentRunState, config: Any
+    ) -> None:
+        values = run_state.values
+        self._emit("agent.plan", {"status": "started"})
+        plan_started = time.perf_counter()
+        await self._step("planner", run_state, config)
+        self._emit(
+            "agent.plan",
+            {
+                "status": "completed",
+                "content": "Đang tìm và đối chiếu tài liệu...",
+                "duration_ms": int((time.perf_counter() - plan_started) * 1000),
+            },
+        )
+
+        while not run_state.is_complete:
+            self._throw_if_cancelled()
+            turn = int(values.get("current_turn", 0) or 0)
+            if turn >= int(values.get("max_turns", 10) or 10):
+                break
+
+            self._emit("agent.code", {"status": "started"})
+            code_started = time.perf_counter()
+            try:
+                await self._step("reasoner", run_state, config)
+            except StreamCancelled:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _is_llm_failure(exc):
+                    if _has_valid_selected_evidence(run_state):
+                        # Graceful degradation: answer from collected evidence.
+                        run_state.search.degraded = True
+                        self._emit(
+                            "agent.debugging",
+                            {
+                                "status": "retrying",
+                                "retry_count": turn + 1,
+                                "error": type(exc).__name__,
+                            },
+                        )
+                        logger.warning(
+                            "Native reasoner LLM failed after evidence collected; "
+                            "degrading to synthesis run_id=%s error=%s",
+                            run_state.identity.run_id,
+                            type(exc).__name__,
+                        )
+                        break
+                    if turn == 0:
+                        raise RecoverableAgentError(
+                            f"Reasoner LLM failed before any evidence: {type(exc).__name__}"
+                        ) from exc
+                    raise TerminalAgentError(
+                        f"Reasoner LLM failed with no usable evidence: {type(exc).__name__}"
+                    ) from exc
+                raise
+            self._emit(
+                "agent.code",
+                {
+                    "status": "completed",
+                    "code": values.get("_pending_code") or "",
+                    "duration_ms": int((time.perf_counter() - code_started) * 1000),
+                },
+            )
+            if not values.get("_pending_code"):
+                # Model answered without code: normal completion path.
+                values["is_complete"] = True
+                run_state.is_complete = True
+                break
+
+            self._emit("agent.executing", {"status": "started"})
+            exec_started = time.perf_counter()
+            await self._step("executor", run_state, config)
+            turns = values.get("turns") or []
+            last_turn = turns[-1] if turns else {}
+            if isinstance(last_turn, dict):
+                self._emit(
+                    "agent.sandbox_output",
+                    {
+                        "stdout": safe_debug_text(last_turn.get("stdout", "")),
+                        "stderr": safe_debug_text(last_turn.get("stderr", "")),
+                        "exit_code": last_turn.get("returncode", 0),
+                        "duration_ms": int((time.perf_counter() - exec_started) * 1000),
+                    },
+                )
+
+            await self._step("execution_validator", run_state, config)
+            turns = values.get("turns") or []
+            if turns and isinstance(turns[-1], dict) and turns[-1].get("returncode", 0) != 0:
+                self._emit(
+                    "agent.debugging",
+                    {"status": "retrying", "retry_count": len(turns)},
+                )
+
+            await self._step("observer", run_state, config)
+            run_state.sync_from_values()
+            if run_state.is_complete or values.get("stop_reason"):
+                break
+
+    async def _synthesis_loop(
+        self, run_state: AgentRunState, config: Any
+    ) -> None:
+        values = run_state.values
+        validated = False
+        for attempt in (1, 2):
+            self._throw_if_cancelled()
+            self._emit(
+                "agent.thinking",
+                {
+                    "status": "started",
+                    "content": "Đang soạn câu trả lời từ tài liệu truy xuất...",
+                },
+            )
+            await self._step("finalizer", run_state, config)
+            run_state.synthesis.draft_answer = values.get("final_answer")
+            self._emit("agent.validating_citations", {"status": "started"})
+            await self._step("citation_validator", run_state, config)
+            run_state.sync_from_values()
+            if not values.get("unverified_claims"):
+                validated = True
+                self._emit(
+                    "agent.validating_citations", {"status": "completed"}
+                )
+                break
+            self._emit(
+                "agent.debugging",
+                {
+                    "status": "retrying",
+                    "retry_count": int(values.get("citation_retry_counter") or attempt),
+                },
+            )
+            if attempt == 2:
+                # Second failure: keep the node's partial grounded answer
+                # (or safe refusal it produced) instead of looping forever.
+                self._emit(
+                    "agent.validating_citations", {"status": "completed"}
+                )
+                break
+        run_state.synthesis.final_answer = values.get("final_answer") or ""
+        await self._apply_final_repairs(run_state)
+        run_state.synthesis.validated_final_answer = (
+            run_state.synthesis.final_answer
+        )
+        values["final_answer"] = run_state.synthesis.final_answer
+        values["validated_evidence"] = run_state.synthesis.validated_evidence
+        if run_state.synthesis.final_answer:
+            self._emit(
+                "message.delta",
+                {"content": run_state.synthesis.final_answer},
+            )
+        _ = validated
+
+    async def _apply_final_repairs(self, run_state: AgentRunState) -> None:
+        """Recreate stream.py's post-graph steps (Phase 3 invariant).
+
+        (a) ``sac_answer_repair`` via ``_append_grounded_scope_repairs`` when
+        facets are missing, then (b) suppress answers whose citation markers
+        have no validated source records (orphan citations).
+        """
+        values = run_state.values
+        final_answer = run_state.synthesis.final_answer or ""
+        validated_evidence = list(run_state.synthesis.validated_evidence or [])
+        directive = str(values.get("directive") or run_state.identity.directive)
+
+        normalized = directive.casefold()
+        comparison_requested = bool(
+            re.search(r"\bdieu\s+17\b", normalized)
+            and re.search(r"\bdieu\s+(?:20|21)\b", normalized)
+            and re.search(r"(?:khác|so sánh|phân biệt|đối chiếu|compare)", normalized)
+        )
+        if _missing_answer_facets(directive, final_answer) or comparison_requested:
+            repair_evidence: list[EvidenceRecord] = []
+            for raw_record in values.get("evidence", []) or []:
+                try:
+                    repair_evidence.append(EvidenceRecord.model_validate(raw_record))
+                except (TypeError, ValueError):
+                    continue
+            if repair_evidence:
+                repair_statuses, repair_contents = await asyncio.to_thread(
+                    create_citation_evidence_service().validate_evidence_with_content,
+                    repair_evidence,
+                    user_id=str(values.get("user_id") or run_state.identity.user_id or ""),
+                    project_id=str(values.get("project_id") or run_state.identity.project_id or ""),
+                )
+                supported = [
+                    record
+                    for record in repair_evidence
+                    if repair_statuses.get(record.evidence_id)
+                    == CitationValidationStatus.SUPPORTED
+                    and isinstance(repair_contents.get(record.evidence_id), str)
+                ]
+                repaired_answer = _append_grounded_scope_repairs(
+                    final_answer, directive, supported, repair_contents
+                )
+                if repaired_answer != final_answer:
+                    final_answer = repaired_answer
+                    cited = {
+                        int(marker)
+                        for marker in re.findall(r"\[(\d+)\]", final_answer)
+                    }
+                    repaired_citations = [
+                        record
+                        for record in supported
+                        if record.evidence_index in cited
+                    ]
+                    if repaired_citations:
+                        validated_evidence = repaired_citations
+                    logger.info(
+                        "Applied grounded answer repair (native loop)",
+                        extra={"run_id": str(run_state.identity.run_id)},
+                    )
+
+        # Build public citations from validated evidence (original indexes).
+        citations: list[dict[str, Any]] = []
+        selected_run_id = values.get("selected_evidence_run_id")
+        selected_turn = values.get("selected_evidence_turn")
+        current_turn = values.get("current_turn", 0)
+        if selected_run_id == str(run_state.identity.run_id) and (
+            selected_turn == current_turn or values.get("evidence_reuse_approved")
+        ):
+            retrieved_hits = values.get("selected_evidence") or []
+        elif values.get("history_reuse_approved"):
+            retrieved_hits = values.get("history_evidence") or []
+        else:
+            retrieved_hits = values.get("selected_evidence") or []
+        for evidence in validated_evidence:
+            evidence_data = (
+                evidence.model_dump(mode="json")
+                if hasattr(evidence, "model_dump")
+                else evidence
+            )
+            if not isinstance(evidence_data, dict):
+                continue
+            try:
+                record = EvidenceRecord.model_validate(evidence_data)
+            except (TypeError, ValueError):
+                continue
+            hit = next(
+                (
+                    candidate
+                    for candidate in retrieved_hits
+                    if isinstance(candidate, dict)
+                    and _hit_matches_evidence(candidate, record)
+                ),
+                None,
+            )
+            if hit is None:
+                continue
+            title = str(hit.get("title") or hit.get("file_name") or "Source document")
+            citations.append(
+                _retrieval_event_payload(
+                    record,
+                    title=title,
+                    score=hit.get("score", 1.0),
+                    snippet=hit.get("content", "")[:250]
+                    if isinstance(hit.get("content"), str)
+                    else "",
+                )
+            )
+        for citation in citations:
+            self._emit("agent.retrieval", citation)
+
+        # Orphan-citation suppression: markers without validated records
+        # must never reach the client as a fabricated answer.
+        if re.search(r"\[(?:\d+|cit-[0-9a-f]{24})\]", final_answer) and not citations:
+            final_answer = (
+                "Mình chưa thể xác minh câu trả lời từ tài liệu của dự án."
+                if run_state.identity.response_language == "vi"
+                else "I could not verify this answer from the project documents."
+            )
+            logger.warning(
+                "Suppressing native answer with orphan citations run_id=%s",
+                run_state.identity.run_id,
+            )
+
+        run_state.synthesis.final_answer = final_answer
+        run_state.synthesis.validated_evidence = validated_evidence
+        run_state.synthesis.citations = citations
+
+    async def _memory_extraction_step(
+        self, run_state: AgentRunState, config: Any
+    ) -> None:
+        """Best-effort LTM extraction: timeout + swallow, never fails the run."""
+        try:
+            partial = await asyncio.wait_for(
+                self._host.memory_extractor(run_state.values, config),
+                timeout=self._memory_timeout_s,
+            )
+            run_state.merge(partial or {})
+        except Exception:
+            logger.warning(
+                "Native memory extraction failed (non-fatal) run_id=%s",
+                run_state.identity.run_id,
+                exc_info=True,
+            )
+
+
+__all__ = [
+    "AgentHost",
+    "AgentLoopRunner",
+    "LangGraphNodeHost",
+    "RecoverableAgentError",
+    "TerminalAgentError",
+]

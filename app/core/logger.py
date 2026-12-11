@@ -27,7 +27,12 @@ def service_boundary(operation_name: str):
                     # Exact-type ValueError only: subclasses (e.g.
                     # SourcePreviewError) keep the historical RuntimeError
                     # wrapping that existing callers rely on.
-                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                    if type(e).__name__ in {
+                        "LLMError",
+                        "RecoverableAgentError",
+                        "TerminalAgentError",
+                        "StreamCancelled",
+                    } or type(e) is ValueError:
                         logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                         raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
@@ -47,7 +52,12 @@ def service_boundary(operation_name: str):
                     # Exact-type ValueError only: subclasses (e.g.
                     # SourcePreviewError) keep the historical RuntimeError
                     # wrapping that existing callers rely on.
-                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                    if type(e).__name__ in {
+                        "LLMError",
+                        "RecoverableAgentError",
+                        "TerminalAgentError",
+                        "StreamCancelled",
+                    } or type(e) is ValueError:
                         logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                         raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
@@ -67,7 +77,12 @@ def service_boundary(operation_name: str):
                     # Exact-type ValueError only: subclasses (e.g.
                     # SourcePreviewError) keep the historical RuntimeError
                     # wrapping that existing callers rely on.
-                    if type(e).__name__ == "LLMError" or type(e) is ValueError:
+                    if type(e).__name__ in {
+                        "LLMError",
+                        "RecoverableAgentError",
+                        "TerminalAgentError",
+                        "StreamCancelled",
+                    } or type(e) is ValueError:
                         logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)
                         raise
                     logger.error(f"Failed operation [{operation_name}]: {str(e)}", exc_info=True)

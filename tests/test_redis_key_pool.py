@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from app.services.llm.key_pool import InMemoryKeyPool, RedisKeyPool, key_fingerprint
+from app.services.llm.key_pool import InMemoryKeyPool, RedisKeyPool, key_fingerprint, primary_api_key
 
 
 def _fp(key: str) -> str:
@@ -161,6 +161,41 @@ def test_redis_failure_falls_back_to_in_memory_pool():
     pool.record_failure("p", "key-a")
     assert pool.acquire("p", keys) == "key-b"
     pool.record_success("p", "key-b")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("sk-a", "sk-a"),
+        ("  sk-a  ", "sk-a"),
+        (["sk-a"], "sk-a"),
+        (["sk-a", "sk-b"], "sk-a"),
+        (("sk-a", "sk-b"), "sk-a"),
+        (["", "sk-b"], None),  # first slot empty -> no key (DeepTutor parity)
+        ("", None),
+        (None, None),
+        ([], None),
+        ([""], None),
+        ((), None),
+    ],
+)
+def test_primary_api_key_reduces_every_credential_shape(value, expected):
+    """DeepTutor boundary rule: one agreed reduction to a single key."""
+    assert primary_api_key(value) == expected
+
+
+def test_mark_429_alias_and_expiry_reset():
+    pool = InMemoryKeyPool(cooldown_seconds=0.05, max_strikes=2)
+    pool.mark_429("p", "key-a")
+    pool.mark_429("p", "key-a")
+    strikes, cooldown_until = pool.state_for("p", "key-a")
+    assert strikes == 0 and cooldown_until > time.time()
+
+    time.sleep(0.06)
+    # First acquire after expiry lazily clears strikes/cooldown (DeepTutor).
+    assert pool.acquire("p", ("key-a",)) == "key-a"
+    strikes, cooldown_until = pool.state_for("p", "key-a")
+    assert strikes == 0 and cooldown_until == 0.0
 
 
 @pytest.mark.anyio

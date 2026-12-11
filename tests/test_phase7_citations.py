@@ -678,7 +678,7 @@ async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch)
         )
     )
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.get_llm_client",
+        "app.services.agent.steps.citation_support.get_llm_client",
         lambda *_args, **_kwargs: verifier,
     )
     evidence, _ = service.prepare_evidence([raw_hit], project_id=str(project_id))

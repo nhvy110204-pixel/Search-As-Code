@@ -6,6 +6,7 @@ from app.core.llm.key_pool import (
     RedisKeyPool,
     get_default_key_pool,
     key_fingerprint,
+    primary_api_key,
 )
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "RedisKeyPool",
     "get_default_key_pool",
     "key_fingerprint",
+    "primary_api_key",
 ]

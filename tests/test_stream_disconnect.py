@@ -170,6 +170,104 @@ async def test_client_disconnect_settles_disconnected_exactly_once(
     service.outcome.mark_completed.assert_not_called()
     serialized = "".join(event["data"] for event in events)
     assert '"disconnected"' in serialized
+    # Phase 3 review fix: settle event ids must stay strictly increasing
+    # even on the simple_rag path (whose events are numbered downstream).
+    ids = [int(event["id"]) for event in events]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+
+@pytest.mark.anyio
+async def test_total_timeout_interrupts_hung_graph_without_events(
+    monkeypatch, tmp_path
+):
+    """Phase 3 review fix: deadline races anext, not just event boundaries."""
+    import time as _time
+
+    from app.config.settings import settings
+
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+    monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
+
+    async def graph(*args, **kwargs):
+        yield {
+            "event": "on_chain_start",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        await asyncio.sleep(30)  # hung node emits nothing further
+        yield {"event": "on_chain_end", "metadata": {}, "data": {}}
+
+    with patch(
+        "app.graph.graphs.agent_graph.agent_graph.astream_events",
+        side_effect=graph,
+    ):
+        started = _time.perf_counter()
+        events = [
+            event
+            async for event in service.stream_events(
+                prepared, AsyncMock(return_value=False)
+            )
+        ]
+        elapsed = _time.perf_counter() - started
+
+    assert elapsed < 2.0
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "stream_timeout"
+    ids = [int(event["id"]) for event in events]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+    assert '"stream_timeout"' in "".join(e["data"] for e in events)
+
+
+@pytest.mark.anyio
+async def test_fallback_branch_cancel_settles_with_monotonic_ids(
+    monkeypatch, tmp_path
+):
+    """Cancel during direct-RAG fallback: settle id follows fallback ids."""
+    run_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, project_id)
+    prepared = _prepared(run_id)
+
+    async def graph(*args, **kwargs):
+        yield {
+            "event": "on_chain_start",
+            "metadata": {"langgraph_node": "planner"},
+            "data": {},
+        }
+        raise RuntimeError("graph unavailable")
+
+    async def fake_fallback_events(**kwargs):
+        yield {"id": "10", "event": "agent.plan", "data": "{}"}
+        yield {"id": "11", "event": "message.delta", "data": "{}"}
+        await asyncio.sleep(0.05)
+        yield {"id": "12", "event": "message.done", "data": "{}"}
+
+    async def fake_stream_events(**kwargs):
+        return fake_fallback_events()
+
+    service.direct_rag_fallback.stream_events = fake_stream_events
+    polls = {"n": 0}
+
+    async def is_disconnected():
+        polls["n"] += 1
+        return polls["n"] > 2
+
+    with patch(
+        "app.graph.graphs.agent_graph.agent_graph.astream_events",
+        side_effect=graph,
+    ):
+        events = [
+            event
+            async for event in service.stream_events(prepared, is_disconnected)
+        ]
+
+    service.outcome.mark_disconnected.assert_called_once()
+    ids = [int(event["id"]) for event in events]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+    assert '"disconnected"' in "".join(e["data"] for e in events)
 
 
 @pytest.mark.anyio

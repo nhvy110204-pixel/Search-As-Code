@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import Path
 import tempfile
+import time
 from uuid import UUID
 from urllib.parse import urlencode
 
@@ -102,6 +103,25 @@ class VisualAssetStore:
             return None
         return None
 
+    def _replace_with_retry(self, source: Path, target: Path) -> None:
+        # On Windows, os.replace raises PermissionError when the destination
+        # is briefly locked (antivirus scanning the new file, or a concurrent
+        # request reading/writing the same cached page). The lock is
+        # transient, so retry with a small backoff before giving up.
+        attempts = 5
+        for attempt in range(attempts):
+            try:
+                source.replace(target)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    # A concurrent writer may already have produced a valid
+                    # cache entry for this deterministic asset; keep it.
+                    if self.read(target) is not None:
+                        return
+                    raise
+                time.sleep(0.05 * (2**attempt))
+
     def write(self, path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path: str | None = None
@@ -115,7 +135,7 @@ class VisualAssetStore:
             ) as temporary_file:
                 temporary_file.write(data)
                 temporary_path = temporary_file.name
-            Path(temporary_path).replace(path)
+            self._replace_with_retry(Path(temporary_path), path)
         finally:
             if temporary_path:
                 temporary = Path(temporary_path)
@@ -307,7 +327,14 @@ class SourcePreviewService:
         try:
             self.asset_store.write(cache_path, data)
         except OSError as exc:
-            raise SourceAssetError("Rendered page could not be cached") from exc
+            # The cache is only an optimization: the page rendered fine, so
+            # serve it uncached instead of failing the whole preview (e.g.
+            # transient Windows file locks on the destination).
+            logger.warning(
+                "Unable to cache rendered source page; serving uncached asset: %s",
+                exc,
+                extra={"document_id": str(document_id)},
+            )
         return RenderedAsset(document_id, digest, page_index, crop, mime_type, data, False)
 
     @service_boundary("build_citation_preview")

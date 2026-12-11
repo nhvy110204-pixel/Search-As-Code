@@ -206,6 +206,20 @@ class LLMGateway:
     def _routes_for(self, prepared: PreparedLLMCall) -> tuple[LLMRouteConfig, ...]:
         return (prepared.route, *prepared.fallback_routes)
 
+    def _attempts_for(self, route: LLMRouteConfig) -> int:
+        """Attempts budget for one route (DeepTutor rotation parity).
+
+        DeepTutor's rotating client tries ``max(2, len(pool))`` keys; here
+        the retry policy is the floor and every configured key gets at
+        least one attempt, capped so a very large key list cannot turn one
+        call into an unbounded retry storm.
+        """
+        return max(
+            1,
+            self._retry_policy.max_attempts,
+            min(len(route.api_keys), 10),
+        )
+
     def _effective_messages(self, prepared: PreparedLLMCall, messages: Any) -> Any:
         return messages if messages is not None else list(prepared.messages)
 
@@ -287,7 +301,8 @@ class LLMGateway:
         for route_index, base_route in enumerate(routes):
             if token is not None:
                 token.throw_if_cancelled()
-            for attempt in range(max(1, self._retry_policy.max_attempts)):
+            attempts = self._attempts_for(base_route)
+            for attempt in range(attempts):
                 route = await self._rotate(base_route)
                 try:
                     if not route.api_key:
@@ -336,7 +351,7 @@ class LLMGateway:
                     )
                     last_error = mapped
                     await self._record_failure(route, mapped)
-                    if not is_retryable(mapped) or attempt == self._retry_policy.max_attempts - 1:
+                    if not is_retryable(mapped) or attempt == attempts - 1:
                         break
                     delay = compute_backoff_delay(
                         attempt,
@@ -422,7 +437,8 @@ class LLMGateway:
         for route_index, base_route in enumerate(routes):
             if token is not None:
                 token.throw_if_cancelled()
-            for attempt in range(max(1, self._retry_policy.max_attempts)):
+            attempts = self._attempts_for(base_route)
+            for attempt in range(attempts):
                 route = await self._rotate(base_route)
                 iterator = None
                 try:
@@ -482,7 +498,7 @@ class LLMGateway:
                         # would duplicate it, so surface the failure.
                         self._record("stream", route.provider, False, mapped)
                         raise mapped
-                    if not is_retryable(mapped) or attempt == self._retry_policy.max_attempts - 1:
+                    if not is_retryable(mapped) or attempt == attempts - 1:
                         break
                     delay = compute_backoff_delay(
                         attempt,
@@ -551,7 +567,8 @@ class LLMGateway:
         routes = (base_route, *base_route.fallback_routes) if base_route.is_platform else (base_route,)
         last_error: LLMError | None = None
         for route_index, candidate in enumerate(routes):
-            for attempt in range(max(1, self._retry_policy.max_attempts)):
+            attempts = self._attempts_for(candidate)
+            for attempt in range(attempts):
                 rotated = await self._rotate(candidate)
                 try:
                     if not rotated.api_key:
@@ -571,7 +588,7 @@ class LLMGateway:
                     )
                     last_error = mapped
                     await self._record_failure(rotated, mapped)
-                    if not is_retryable(mapped) or attempt == self._retry_policy.max_attempts - 1:
+                    if not is_retryable(mapped) or attempt == attempts - 1:
                         break
                     delay = compute_backoff_delay(
                         attempt,

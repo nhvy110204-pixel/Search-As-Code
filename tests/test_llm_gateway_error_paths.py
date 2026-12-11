@@ -229,6 +229,56 @@ async def test_embed_retries_429_then_succeeds():
 
 
 @pytest.mark.anyio
+async def test_gateway_tries_every_configured_key_before_giving_up():
+    """DeepTutor parity: attempts >= number of keys in the pool.
+
+    With a policy of a single attempt, a 3-key route must still rotate
+    through all three keys before surfacing the 429.
+    """
+    attempted: list[str] = []
+
+    class KeyedCompletions:
+        def __init__(self, api_key: str, *, succeed: bool):
+            self.api_key = api_key
+            self.succeed = succeed
+
+        async def create(self, **kwargs):
+            attempted.append(self.api_key)
+            if not self.succeed:
+                raise _status_error(429)
+            return SimpleNamespace(
+                model="fake-model",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content="rotated-ok", reasoning_content="", tool_calls=[]
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            )
+
+    clients = {
+        "key-1": SimpleNamespace(chat=SimpleNamespace(completions=KeyedCompletions("key-1", succeed=False)), embeddings=SimpleNamespace(create=None)),
+        "key-2": SimpleNamespace(chat=SimpleNamespace(completions=KeyedCompletions("key-2", succeed=False)), embeddings=SimpleNamespace(create=None)),
+        "key-3": SimpleNamespace(chat=SimpleNamespace(completions=KeyedCompletions("key-3", succeed=True)), embeddings=SimpleNamespace(create=None)),
+    }
+    adapter = OpenAICompatAdapter(client_factory=lambda route: clients[route.api_key])
+    gateway = LLMGateway(
+        key_pool=InMemoryKeyPool(),
+        adapter=adapter,
+        retry_policy=RetryPolicy(max_attempts=1, base_delay_s=0.0, jitter=False),
+    )
+    route = _route(api_key="key-1", platform_keys=("key-2", "key-3"))
+    result = await gateway.complete(
+        PreparedLLMCall(route=route), [{"role": "user", "content": "hi"}]
+    )
+    assert result.content == "rotated-ok"
+    assert attempted == ["key-1", "key-2", "key-3"]
+
+
+@pytest.mark.anyio
 async def test_embed_wrong_vector_count_is_not_retryable():
     attempts = {"n": 0}
 
