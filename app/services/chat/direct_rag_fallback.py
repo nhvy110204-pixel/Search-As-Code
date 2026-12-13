@@ -10,13 +10,12 @@ from threading import Lock
 from collections.abc import AsyncIterator
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 
 from app.config.settings import settings
 from app.core.logger import service_boundary
 from app.core.qdrant import qdrant_manager
-from app.core.llm_factory import get_llm_client
+from app.services.llm.gateway import get_llm_gateway
 from app.core.unit_of_work import UnitOfWork
 from app.core.utils import count_tokens
 from app.rag.embeddings.manager import EmbeddingManager
@@ -102,18 +101,20 @@ async def _translate_retrieval_query(query: str, project_id: str, keys: dict[str
         if cached:
             _TRANSLATED_QUERY_CACHE.move_to_end(cache_key)
             return cached
-    translation_llm = get_llm_client(
-        {"configurable": {"user_api_keys": keys, "user_llm_config": personal_config}},
-        streaming=False,
-    )
     prompt = (
         "Translate the following Vietnamese information-retrieval query into concise English. "
         "Preserve names, code identifiers, and technical terms. Return only the English query, "
         "with no explanation or quotation marks.\n\n"
         f"Query: {query}"
     )
-    response = await translation_llm.ainvoke([HumanMessage(content=prompt)])
-    translated = str(response.content or "").strip().strip('"`')
+    result = await get_llm_gateway().complete_once(
+        [{"role": "user", "content": prompt}],
+        user_llm_config=personal_config,
+        legacy_api_keys=keys,
+        reasoning_effort=(personal_config or {}).get("reasoning_effort"),
+        caller="chat.direct_rag",
+    )
+    translated = str(result.content or "").strip().strip('"`')
     if not translated:
         return ""
     with _TRANSLATED_QUERY_LOCK:
@@ -370,7 +371,6 @@ class DirectRAGFallbackService:
                     },
                 )
                 event_id += 1
-                llm = get_llm_client({"configurable": {"user_api_keys": decrypted_keys, "user_llm_config": personal_llm_config}}, streaming=True)
                 sys_prompt = (
                     "Bạn là trợ lý AI RAGFlash chuyên nghiệp. Hãy trả lời câu hỏi của người dùng một cách chính xác, "
                     "dễ hiểu và có cấu trúc rõ ràng dựa trên các tài liệu được cung cấp dưới đây. "
@@ -404,20 +404,38 @@ class DirectRAGFallbackService:
                 first_token_recorded = False
                 usage_input_tokens = 0
                 usage_output_tokens = 0
+                # The pre-gateway path streamed via a raw LangChain client
+                # with no idle watchdog; idle_timeout_s=0.0 keeps that
+                # behaviour (watchdog treats <= 0 as "no timeout").
+                gateway = get_llm_gateway()
+                prepared_call = gateway.prepare_call(
+                    user_llm_config=personal_llm_config,
+                    legacy_api_keys=decrypted_keys,
+                    stream=True,
+                    reasoning_effort=(personal_llm_config or {}).get("reasoning_effort"),
+                    idle_timeout_s=0.0,
+                    caller="chat.direct_rag",
+                )
+                synth_messages = [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": human_text},
+                ]
                 try:
-                    async for chunk in llm.astream([SystemMessage(content=sys_prompt), HumanMessage(content=human_text)]):
-                        usage_metadata = getattr(chunk, "usage_metadata", None)
-                        if isinstance(usage_metadata, dict):
+                    async for chunk in gateway.stream(prepared_call, synth_messages):
+                        usage = getattr(chunk, "usage", None)
+                        if isinstance(usage, dict):
                             usage_input_tokens = max(
                                 usage_input_tokens,
-                                int(usage_metadata.get("input_tokens", 0) or 0),
+                                int(usage.get("input_tokens", 0) or 0),
                             )
                             usage_output_tokens = max(
                                 usage_output_tokens,
-                                int(usage_metadata.get("output_tokens", 0) or 0),
+                                int(usage.get("output_tokens", 0) or 0),
                             )
+                        # Synthesis uses answer text only; reasoning deltas
+                        # are not part of the grounded fallback answer.
                         c_text = extract_text_content(
-                            getattr(chunk, "content", str(chunk))
+                            getattr(chunk, "delta_text", "") or ""
                         )
                         if c_text:
                             if not first_token_recorded:

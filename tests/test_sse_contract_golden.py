@@ -291,6 +291,12 @@ def _install_host(monkeypatch, host: ScriptedHost):
         return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
 
     monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
+    # The golden transcript locks the native-loop contract; keep the
+    # simple-RAG router out of this scenario regardless of its heuristics.
+    monkeypatch.setattr(
+        "app.services.chat.stream.should_use_simple_rag",
+        lambda *args, **kwargs: False,
+    )
 
 
 def _success_host() -> ScriptedHost:

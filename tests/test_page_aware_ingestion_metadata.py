@@ -47,6 +47,52 @@ def test_page_metadata_maps_located_table_block() -> None:
     assert metadata["page_locator_status"] == "located"
 
 
+def test_page_metadata_unions_crops_of_blocks_on_same_page() -> None:
+    metadata = _page_metadata(
+        "First paragraph. Second paragraph.",
+        [
+            {
+                "type": "text",
+                "text": "First paragraph.",
+                "page_index": 2,
+                "crop": [0.1, 0.2, 0.5, 0.4],
+            },
+            {
+                "type": "text",
+                "text": "Second paragraph.",
+                "page_index": 2,
+                "crop": [0.2, 0.35, 0.9, 0.8],
+            },
+        ],
+        {},
+    )
+
+    assert metadata["crop"] == [0.1, 0.2, 0.9, 0.8]
+
+
+def test_page_metadata_drops_crop_spanning_multiple_pages() -> None:
+    metadata = _page_metadata(
+        "First paragraph. Second paragraph.",
+        [
+            {
+                "type": "text",
+                "text": "First paragraph.",
+                "page_index": 2,
+                "crop": [0.1, 0.2, 0.5, 0.4],
+            },
+            {
+                "type": "text",
+                "text": "Second paragraph.",
+                "page_index": 3,
+                "crop": [0.2, 0.35, 0.9, 0.8],
+            },
+        ],
+        {},
+    )
+
+    assert metadata.get("crop") is None
+
+
 def test_page_metadata_maps_diagram_refs_without_filesystem_path() -> None:
     metadata = _page_metadata(
         "Architecture diagram",

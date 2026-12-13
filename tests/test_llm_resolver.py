@@ -54,6 +54,35 @@ def test_byok_wins_over_legacy_and_platform(platform):
     assert route.is_platform is False
 
 
+def test_byok_deepseek_without_base_url_gets_official_endpoint(platform):
+    platform()
+    route = resolve_llm_route(
+        user_llm_config={
+            "provider": "deepseek",
+            "api_key": "ds-key",
+            "base_url": None,
+            "model": "deepseek-v4-pro",
+        }
+    )
+    assert route.base_url == "https://api.deepseek.com"
+
+    route = resolve_llm_route(
+        user_llm_config={
+            "provider": "deepseek",
+            "api_key": "ds-key",
+            "base_url": "https://proxy.example/v1",
+            "model": "deepseek-v4-pro",
+        }
+    )
+    assert route.base_url == "https://proxy.example/v1"
+
+
+def test_platform_fallback_route_gets_default_base_url(platform):
+    platform(fallback=[{"provider": "deepseek", "api_keys": ["ds-1"], "model": "deepseek-chat"}])
+    route = resolve_llm_route()
+    assert route.base_url == "https://api.deepseek.com"
+
+
 def test_legacy_openai_key_wins_over_platform(platform):
     platform(keys=["platform-1"], openai_key="direct-key")
     route = resolve_llm_route(

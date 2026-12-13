@@ -82,6 +82,11 @@ def _service(monkeypatch, tmp_path) -> ChatStreamService:
         "app.services.core.redis_service.redis_cache_service.redis",
         MockRedis(),
     )
+    # Native-engine contract tests: keep fact questions off the simple-RAG path.
+    monkeypatch.setattr(
+        "app.services.chat.stream.should_use_simple_rag",
+        lambda *_args, **_kwargs: False,
+    )
     return service
 
 

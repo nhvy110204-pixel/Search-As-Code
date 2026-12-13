@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.llm.types import LLMError, LLMFailureCode, LLMRouteConfig, PreparedLLMCall, redact_secrets
+from app.core.llm.types import LLMError, LLMFailureCode, LLMRouteConfig, LLMStreamChunk, PreparedLLMCall, redact_secrets
 from app.services.chat.streamer import ChatStreamer
 from app.services.llm.adapters.openai_compat import OpenAICompatAdapter
 from app.services.llm.gateway import LLMGateway
@@ -318,7 +318,16 @@ async def test_fallback_exhaustion_surfaces_the_last_error():
         attempted.append(route.api_key)
         return failing
 
-    gateway = _gateway(failing, factory=factory)
+    from app.core.llm.circuit_breaker import CircuitBreakerRegistry
+
+    # Isolate fallback semantics from the circuit breaker: both routes share
+    # one platform pool breaker key, and 5+ counted failures would trip it
+    # and surface the breaker error instead of the last provider error.
+    gateway = _gateway(
+        failing,
+        factory=factory,
+        circuit_breakers=CircuitBreakerRegistry(failure_threshold=1000),
+    )
     primary = _route(api_key="primary-key")
     fallback = _route(api_key="fallback-key")
     prepared = PreparedLLMCall(
@@ -331,30 +340,25 @@ async def test_fallback_exhaustion_surfaces_the_last_error():
     assert "fallback-key" in attempted
 
 
-# -- Anthropic bridge streaming ---------------------------------------------------------
+# -- Anthropic native-adapter streaming ---------------------------------------------------
 
 @pytest.mark.anyio
-async def test_byok_anthropic_stream_uses_langchain_bridge():
-    class FakeAnthropicModel:
-        async def astream(self, messages):
-            yield SimpleNamespace(
-                content="bridge-",
-                usage_metadata=None,
-                response_metadata={},
+async def test_byok_anthropic_stream_uses_native_adapter():
+    class FakeAnthropicAdapter:
+        async def stream(self, route, messages, **kwargs):
+            yield LLMStreamChunk(delta_text="native-", model=route.model, provider=route.provider)
+            yield LLMStreamChunk(
+                delta_text="stream",
+                usage={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+                finish_reason="stop",
+                model=route.model,
+                provider=route.provider,
             )
-            yield SimpleNamespace(
-                content="stream",
-                usage_metadata={"input_tokens": 4, "output_tokens": 2},
-                response_metadata={"finish_reason": "stop"},
-            )
-
-    def factory(config, model_name=None, streaming=True):
-        return FakeAnthropicModel()
 
     dummy_client = SimpleNamespace(
         chat=SimpleNamespace(completions=None), embeddings=SimpleNamespace(create=None)
     )
-    gateway = _gateway(dummy_client, langchain_factory=factory)
+    gateway = _gateway(dummy_client, anthropic_adapter=FakeAnthropicAdapter())
     route = LLMRouteConfig(
         provider="anthropic",
         model="claude-3-5-sonnet-latest",
@@ -367,7 +371,7 @@ async def test_byok_anthropic_stream_uses_langchain_bridge():
             PreparedLLMCall(route=route), [{"role": "user", "content": "hi"}]
         )
     ]
-    assert "".join(c.delta_text for c in chunks) == "bridge-stream"
+    assert "".join(c.delta_text for c in chunks) == "native-stream"
     assert chunks[-1].finish_reason == "stop"
 
 

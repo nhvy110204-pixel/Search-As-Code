@@ -98,9 +98,13 @@ class ChatStreamValidator:
         limits = limits or get_plan(None)
         message_limit = message_limit if message_limit is not None else limits.daily_messages
 
+        # Bound the window by the stream deadline: runs left in STARTED/
+        # STREAMING by a crashed/restarted process are zombies and must not
+        # block the user forever.
         active_count = self.stream_run_repo.count_user_runs(
             user_id,
             statuses={ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING},
+            created_after=now - timedelta(seconds=settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS),
         )
         if active_count >= limits.concurrent_streams:
             raise _limit_error("too_many_streams", "Too many active chat streams")

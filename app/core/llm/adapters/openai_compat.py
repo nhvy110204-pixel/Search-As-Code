@@ -19,6 +19,7 @@ from app.core.llm.types import (
     LLMResult,
     LLMStreamChunk,
     LLMRouteConfig,
+    normalize_provider,
     normalize_usage,
 )
 
@@ -49,6 +50,27 @@ def _content_to_text(content: Any) -> str:
             if text is not None:
                 texts.append(str(text))
     return "".join(texts)
+
+
+def reasoning_kwargs(provider: str, effort: str | None) -> dict[str, Any]:
+    """Wire mapping for one validated reasoning level.
+
+    OpenAI-family providers take the top-level ``reasoning_effort`` field.
+    DeepSeek reasoners expose only a binary thinking switch, so ``minimal``
+    maps to ``thinking.type=disabled`` (no top-level field) and ``high`` to
+    thinking enabled plus ``reasoning_effort=high`` — the same split
+    DeepTutor's ``build_openai_compatible_reasoning_kwargs`` applies.
+    """
+    if not effort:
+        return {}
+    if normalize_provider(provider) == "deepseek":
+        if effort == "minimal":
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        return {
+            "reasoning_effort": effort,
+            "extra_body": {"thinking": {"type": "enabled"}},
+        }
+    return {"reasoning_effort": effort}
 
 
 def normalize_messages(messages: Any) -> list[dict[str, Any]]:
@@ -127,6 +149,7 @@ class OpenAICompatAdapter:
         temperature: float | None = None,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResult:
         client = await self._client(route)
         kwargs: dict[str, Any] = {
@@ -139,6 +162,7 @@ class OpenAICompatAdapter:
             kwargs["max_tokens"] = max_tokens
         if response_format is not None:
             kwargs["response_format"] = response_format
+        kwargs.update(reasoning_kwargs(route.provider, reasoning_effort))
         response = await client.chat.completions.create(**kwargs)
 
         choices = list(getattr(response, "choices", None) or [])
@@ -173,6 +197,7 @@ class OpenAICompatAdapter:
         temperature: float | None = None,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         client = await self._client(route)
         kwargs: dict[str, Any] = {
@@ -186,6 +211,7 @@ class OpenAICompatAdapter:
             kwargs["max_tokens"] = max_tokens
         if response_format is not None:
             kwargs["response_format"] = response_format
+        kwargs.update(reasoning_kwargs(route.provider, reasoning_effort))
 
         try:
             stream = await client.chat.completions.create(

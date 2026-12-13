@@ -16,9 +16,11 @@ from sqlalchemy.orm import Session
 from app.config.settings import settings
 from app.core.database import SessionLocal, get_db
 from app.core.internal_sdk_auth import SDKTaskContext, get_sdk_task_context
+from app.core.llm.pricing import estimate_cost_usd
 from app.core.unit_of_work import UnitOfWork
 from app.services.llm.gateway import get_llm_gateway
 from app.sdk.low_level.retrieval import (
+    document_outline as backend_document_outline,
     log_sdk_operation_async, retrieve as backend_retrieve,
     fanout_detailed as backend_fanout_detailed,
     list_document_summaries as backend_list_summaries, sdk_task_context,
@@ -227,6 +229,16 @@ def document_summaries(context: SDKTaskContext = Depends(get_sdk_task_context)):
         return backend_list_summaries()
 
 
+@router.get("/document-outline")
+def document_outline(
+    document_id: str | None = None,
+    limit: int = 200,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+):
+    with _context_manager(context):
+        return backend_document_outline(document_id=document_id, limit=limit)
+
+
 @router.post("/embed")
 async def embed(
     payload: EmbedRequest,
@@ -251,10 +263,10 @@ async def embed(
 
 
 async def _llm_response(resolved_keys: dict[str, Any], prompt: str) -> tuple[str, int, int]:
-    # Phase 1: every internal-SDK LLM call (query, extract-many and the
+    # Every internal-SDK LLM call (query, extract-many and the
     # cross-language retrieval translation) goes through LLMGateway with the
-    # shared resolver precedence. BYOK Anthropic/Google routes are served by
-    # the gateway's Phase-1 LangChain bridge (standard models, no wrapper).
+    # shared resolver precedence; every provider is served by its native
+    # gateway adapter.
     gateway = get_llm_gateway()
     prepared = gateway.prepare_call(
         user_llm_config=resolved_keys.get("user_llm_config"),
@@ -278,10 +290,13 @@ async def _record_llm_usage(
 ) -> float:
     """Charge the LLM usage without blocking the event loop."""
     token_count = max(0, input_tokens) + max(0, output_tokens)
-    cost = (
-        max(0, input_tokens) * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
-        + max(0, output_tokens) * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
-    ) / 1000
+    cost = estimate_cost_usd(
+        settings.CHAT_MODEL_NAME,
+        max(0, input_tokens),
+        max(0, output_tokens),
+        fallback_input_per_1k=settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD,
+        fallback_output_per_1k=settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD,
+    )
     exceeded = await record_task_usage_async(context.task_id, token_count, cost)
     if platform_key and await record_platform_daily_usage_async(
         context.user_id, token_count, cost

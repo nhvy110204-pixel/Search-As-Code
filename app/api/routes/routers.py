@@ -13,6 +13,8 @@ from app.api.controllers.models import router as models_router
 from app.api.controllers.search import router as search_router
 from app.api.controllers.source_preview import router as source_preview_router
 from app.api.controllers.user_llm_keys import router as user_llm_keys_router
+from app.api.controllers.llm_catalog import router as llm_catalog_router
+from app.api.controllers.llm_discovery import router as llm_discovery_router
 from app.api.controllers.usage import router as usage_router
 from app.api.controllers.internal_sdk import router as internal_sdk_router
 from app.api.controllers.task_artifacts import router as task_artifacts_router
@@ -34,6 +36,8 @@ api_router.include_router(models_router)
 api_router.include_router(search_router)
 api_router.include_router(source_preview_router)
 api_router.include_router(user_llm_keys_router)
+api_router.include_router(llm_catalog_router)
+api_router.include_router(llm_discovery_router)
 api_router.include_router(usage_router)
 api_router.include_router(internal_sdk_router)
 api_router.include_router(task_artifacts_router)

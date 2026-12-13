@@ -19,7 +19,7 @@ from app.services.agent.steps.reasoner import reasoner_node
 def _async_chunks(text: str):
     async def iterate():
         for start in range(0, len(text), 12):
-            yield SimpleNamespace(content=text[start : start + 12])
+            yield SimpleNamespace(delta_text=text[start : start + 12])
 
     return iterate()
 
@@ -104,19 +104,19 @@ async def test_save_and_recall_memory(mock_upsert, mock_embed, db_session, test_
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.memory_extractor.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 @patch("app.services.agent.memory_service.embed")
 async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db_session, test_user):
     # Mock SDK embedding
     mock_embed.return_value = [[0.2] * 1536]
-    
-    # Mock ChatOpenAI to return a JSON array string representing extracted facts
+
+    # Mock gateway complete() to return a JSON array of extracted facts
     mock_llm_instance = MagicMock()
     mock_get_llm_client.return_value = mock_llm_instance
-    
+
     mock_response = MagicMock()
     mock_response.content = '["User prefers pure python standard libraries.", "The database port is 5432."]'
-    mock_llm_instance.ainvoke = AsyncMock(return_value=mock_response)
+    mock_llm_instance.complete = AsyncMock(return_value=mock_response)
     
     user_id = test_user.id
     state = {
@@ -148,16 +148,16 @@ async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
-@patch("app.services.agent.steps.memory_extractor.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 @patch("app.services.agent.memory_service.embed")
-async def test_agent_graph_full_memory_loop(mock_embed, mock_extractor_llm, mock_reasoner_client, db_session, test_user):
+async def test_agent_graph_full_memory_loop(mock_embed, mock_gateway, db_session, test_user):
     # Mock embeddings
     mock_embed.return_value = [[0.3] * 1536]
-    
-    # Mock Reasoner LLM (Turn 1 returns code, Turn 2 returns final answer)
+
+    # One fake gateway serves both steps: stream() for the reasoner,
+    # complete() for the memory extractor.
     mock_reasoner_instance = MagicMock()
-    mock_reasoner_client.return_value = mock_reasoner_instance
+    mock_gateway.return_value = mock_reasoner_instance
     
     resp_reasoner_1 = MagicMock()
     resp_reasoner_1.content = """
@@ -177,16 +177,14 @@ print("Port written!")
         _async_chunks(resp_reasoner_1.content),
         _async_chunks(resp_reasoner_2.content),
     ]
-    mock_reasoner_instance.astream = MagicMock(
+    mock_reasoner_instance.stream = MagicMock(
         side_effect=lambda *_args, **_kwargs: reasoner_streams.pop(0)
     )
-    
-    # Mock Extractor LLM (returns one preference)
-    mock_extractor_instance = MagicMock()
-    mock_extractor_llm.return_value = mock_extractor_instance
+
+    # Mock Extractor complete() (returns one preference)
     resp_extractor = MagicMock()
     resp_extractor.content = '["User uses local development port 8080."]'
-    mock_extractor_instance.ainvoke = AsyncMock(return_value=resp_extractor)
+    mock_reasoner_instance.complete = AsyncMock(return_value=resp_extractor)
     
     user_id = test_user.id
     initial_state = {

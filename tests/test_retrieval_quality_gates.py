@@ -101,6 +101,37 @@ async def test_validator_caps_self_graded_scores_and_forces_recovery(
 
 
 @pytest.mark.anyio
+async def test_validator_skips_recovery_when_script_would_repeat(
+    monkeypatch, tmp_path
+):
+    # Turn 1 already ran the deterministic normalized fanout template, so
+    # the recovery turn would regenerate the identical script (which the
+    # reasoner then rejects). The validator must accept current evidence
+    # instead of burning a turn on a repeat.
+    monkeypatch.setattr(
+        "app.services.agent.steps.execution_validator.load_turn_evidence",
+        lambda *args, **kwargs: _load_with_score(0.51),
+    )
+    directive = (
+        "Theo mẫu nội quy lao động, thời giờ làm việc buổi sáng và buổi "
+        "chiều là mấy giờ? Thời gian nghỉ trưa và nghỉ hàng tuần như thế nào?"
+    )
+    state = _validator_state(tmp_path)
+    state["directive"] = directive
+    state["turns"][0]["generated_code"] = _build_safe_retrieval_recovery_code(
+        directive
+    )
+    result = await execution_validator_node(state)
+
+    assert result["coverage_score"] <= 0.7
+    assert result["artifact_recovery_required"] is False
+    assert result["artifact_recovery_attempted"] is True
+    assert result["is_complete"] is True
+    assert result["stop_reason"] == "completed"
+    assert result["selected_evidence"]
+
+
+@pytest.mark.anyio
 async def test_validator_accepts_completion_after_recovery_attempt(
     monkeypatch, tmp_path
 ):
@@ -171,6 +202,16 @@ def test_fanout_vietnamese_base_query_is_extracted_and_normalized():
     ) is True
 
 
+def test_outline_aware_code_is_not_normalized_to_fanout():
+    code = (
+        "outline = sdk.document_outline()\n"
+        "hits = await sdk.retrieve('Thời giờ làm việc', limit=5)\n"
+    )
+    assert _should_normalize_multifaceted_retrieval(
+        "Tài liệu gồm bao nhiêu điều, tên gọi của từng điều là gì?", code
+    ) is False
+
+
 def test_short_query_variants_include_diacritic_folded_form():
     variants = _short_query_variants("hàm len() trong Python")
     assert "ham len() trong Python tutorial" in variants
@@ -189,7 +230,7 @@ def test_vietnamese_query_with_diacritics_is_fanout_eligible():
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_reasoner_normalizes_short_question_retrieve_to_fanout(
     mock_get_llm_client,
 ):
@@ -201,7 +242,7 @@ async def test_reasoner_normalizes_short_question_retrieve_to_fanout(
         "hits = await sdk.retrieve('list in Python', limit=8)\n"
         "```"
     )
-    mock_llm.astream = MagicMock(return_value=_async_chunks(mock_response.content))
+    mock_llm.stream = MagicMock(return_value=_async_chunks(mock_response.content))
 
     state = {
         "task_id": "test-short-question",

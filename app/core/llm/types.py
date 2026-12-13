@@ -127,6 +127,15 @@ OPENAI_COMPAT_PROVIDERS = frozenset(
     {"openai", "openai_compat", "azure", "openrouter", "deepseek", "vllm", "ollama", "custom"}
 )
 
+#: Official endpoints for compat providers whose wire host differs from
+#: OpenAI's. Without these, a BYOK key created without a custom base URL
+#: would be sent to api.openai.com and fail there. Providers absent here
+#: (openai, azure, local runtimes) keep the SDK default / user-supplied URL.
+PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
 #: Providers that keep using the standard LangChain models in Phase 1-2 via
 #: ``llm_factory`` (native adapters arrive in Phase 1b). No custom
 #: ``BaseChatModel`` wrapper is ever written for them.
@@ -198,6 +207,9 @@ class PreparedLLMCall:
     messages: tuple[dict[str, Any], ...] = ()
     temperature: float | None = None
     max_tokens: int | None = None
+    # Reasoning level already validated against the route's model
+    # (see ``catalog.supported_reasoning_efforts``); None = provider default.
+    reasoning_effort: str | None = None
     response_format: dict[str, Any] | None = None
     stream: bool = False
     # Idle per-chunk timeout (watchdog). None -> settings default.
@@ -314,6 +326,7 @@ def normalize_usage(raw: Any) -> dict[str, int] | None:
 __all__ = [
     "LANGCHAIN_BRIDGE_PROVIDERS",
     "OPENAI_COMPAT_PROVIDERS",
+    "PROVIDER_DEFAULT_BASE_URLS",
     "LLMError",
     "LLMFailureCode",
     "LLMResult",

@@ -47,6 +47,7 @@ class LLMSDK:
             user_llm_config=personal_config,
             legacy_api_keys=user_api_keys,
             caller="sdk.llm",
+            reasoning_effort=(personal_config or {}).get("reasoning_effort"),
         )
         self.model_name = self._prepared.model
         self.client = None

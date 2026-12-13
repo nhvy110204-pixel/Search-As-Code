@@ -12,6 +12,7 @@ from app.services.agent.steps.citation_validator import citation_validator_node
 from app.services.agent.steps.finalizer import finalizer_node
 from app.services.agent.steps.evidence_io import load_turn_evidence
 from app.schemas.dto.source import EvidenceRecord, SourceRefResponse
+from app.services.agent.runtime.sse_payloads import hit_matches_evidence
 from app.services.rag.citation_evidence import CitationEvidenceService
 from app.services.rag.citation_manager import CitationManager
 from app.shared.retrieval_artifacts import (
@@ -115,15 +116,15 @@ def _finalizer_state(tmp_path, project_id, hits, user_id=None):
 def _async_chunks(text: str):
     async def iterate():
         for start in range(0, len(text), 12):
-            yield SimpleNamespace(content=text[start : start + 12])
+            yield SimpleNamespace(delta_text=text[start : start + 12])
 
     return iterate()
 
 
 def _mock_finalizer(monkeypatch, response_text="Answer [1]"):
     llm = MagicMock()
-    llm.astream = MagicMock(return_value=_async_chunks(response_text))
-    monkeypatch.setattr("app.services.agent.steps.finalizer.get_llm_client", lambda *args, **kwargs: llm)
+    llm.stream = MagicMock(return_value=_async_chunks(response_text))
+    monkeypatch.setattr("app.services.llm.gateway.get_llm_gateway", lambda: llm)
     monkeypatch.setattr(
         "app.services.core.redis_service.redis_cache_service",
         SimpleNamespace(redis=SimpleNamespace(get=lambda _key: b"[]", setex=lambda *_args: None)),
@@ -158,6 +159,86 @@ def test_evidence_identity_and_mapping_are_stable_and_public_safe():
     assert not crop_issues
     assert cropped_evidence[0].evidence_id != first[0].evidence_id
     assert cropped_evidence[0].crop == (0.0, 0.0, 0.5, 0.5)
+
+
+def _batch_crop_repo(repos, chunk):
+    """Swap the fake chunk repo for one exposing the batch-by-ids method."""
+    calls = []
+
+    def get_chunks_by_ids(chunk_ids):
+        calls.append(list(chunk_ids))
+        return [chunk]
+
+    repos["document_chunks"] = SimpleNamespace(
+        get_chunks_by_ids=get_chunks_by_ids,
+        get=lambda _id: chunk,
+    )
+    return calls
+
+
+def test_prepare_evidence_fills_missing_crop_from_database():
+    service, repos, _, project_id, _, chunk, raw_hit = _setup()
+    chunk.crop = [0.1, 0.2, 0.6, 0.8]
+    calls = _batch_crop_repo(repos, chunk)
+    assert raw_hit["metadata"]["crop"] is None
+
+    records, issues = service.prepare_evidence([raw_hit], project_id=str(project_id))
+
+    assert not issues
+    assert len(records) == 1
+    assert records[0].crop == (0.1, 0.2, 0.6, 0.8)
+    assert "crop=" in records[0].preview_url
+    # One batch query for the single missing chunk, not a per-hit lookup.
+    assert calls == [[chunk.id]]
+
+    # The filled evidence matches the stale Qdrant hit (crop=None) again,
+    # while a differing non-None crop or identity still does not match.
+    assert hit_matches_evidence(raw_hit, records[0])
+    wrong_crop = json.loads(json.dumps(raw_hit))
+    wrong_crop["metadata"]["crop"] = [0.0, 0.0, 0.5, 0.5]
+    assert not hit_matches_evidence(wrong_crop, records[0])
+    wrong_document = json.loads(json.dumps(raw_hit))
+    wrong_document["metadata"]["document_id"] = str(uuid4())
+    assert not hit_matches_evidence(wrong_document, records[0])
+
+
+def test_prepare_evidence_keeps_existing_crop_without_database_lookup():
+    service, repos, _, project_id, _, chunk, raw_hit = _setup()
+    chunk.crop = [0.1, 0.1, 0.2, 0.2]
+    calls = _batch_crop_repo(repos, chunk)
+    cropped = json.loads(json.dumps(raw_hit))
+    cropped["metadata"]["crop"] = [0.0, 0.0, 0.5, 0.5]
+
+    records, issues = service.prepare_evidence([cropped], project_id=str(project_id))
+
+    assert not issues
+    assert records[0].crop == (0.0, 0.0, 0.5, 0.5)
+    assert calls == []
+
+
+def test_prepare_evidence_without_database_crop_keeps_none_and_creates_evidence():
+    service, repos, _, project_id, _, chunk, raw_hit = _setup()
+    chunk.crop = None
+    _batch_crop_repo(repos, chunk)
+
+    records, issues = service.prepare_evidence([raw_hit], project_id=str(project_id))
+
+    assert not issues
+    assert len(records) == 1
+    assert records[0].crop is None
+
+
+def test_prepare_evidence_does_not_fill_crop_from_mismatched_chunk():
+    service, repos, _, project_id, _, chunk, raw_hit = _setup()
+    chunk.crop = [0.1, 0.2, 0.6, 0.8]
+    chunk.document_id = uuid4()
+    _batch_crop_repo(repos, chunk)
+
+    records, issues = service.prepare_evidence([raw_hit], project_id=str(project_id))
+
+    assert not issues
+    assert len(records) == 1
+    assert records[0].crop is None
 
 
 def test_missing_identity_invalid_crop_and_missing_locator_are_rejected():
@@ -230,7 +311,7 @@ async def test_finalizer_ignores_non_dict_items_and_keeps_original_evidence_inde
     )
 
     result = await finalizer_node(state)
-    prompt = llm.astream.call_args.args[0][1].content
+    prompt = llm.stream.call_args.args[1][1].content
 
     assert "PRIVATE" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -269,7 +350,7 @@ async def test_finalizer_excludes_wrong_project_evidence_from_llm_prompt(
 
     state = _finalizer_state(tmp_path, project_id, [wrong_project_hit, valid_hit], user_id)
     result = await finalizer_node(state)
-    prompt = llm.astream.call_args.args[0][1].content
+    prompt = llm.stream.call_args.args[1][1].content
 
     assert "FOREIGN PROJECT SECRET EVIDENCE" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -299,7 +380,7 @@ async def test_finalizer_excludes_evidence_missing_identity_or_locator(
     state = _finalizer_state(tmp_path, project_id, [invalid_hit], user_id)
     result = await finalizer_node(state)
 
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
     assert "MUST NOT REACH LLM" not in result["final_answer"]
     assert result["evidence"] == []
 
@@ -321,7 +402,7 @@ async def test_finalizer_excludes_duplicate_ambiguous_sources_from_prompt(
     state = _finalizer_state(tmp_path, project_id, [first_hit, duplicate_hit], user_id)
     result = await finalizer_node(state)
 
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
     assert "AMBIGUOUS SOURCE FIRST COPY" not in result["final_answer"]
     assert "AMBIGUOUS SOURCE SECOND COPY" not in result["final_answer"]
     assert result["evidence"] == []
@@ -344,7 +425,7 @@ async def test_finalizer_refuses_when_no_valid_evidence_remains(tmp_path, monkey
         _finalizer_state(tmp_path, project_id, [hit], user_id)
     )
 
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
     validate.assert_not_called()
     assert result["stop_reason"] == "insufficient_evidence"
     assert "INVALID EVIDENCE THAT MUST NOT REACH LLM" not in result["final_answer"]
@@ -368,7 +449,7 @@ async def test_finalizer_keeps_original_numeric_index_for_valid_evidence(
     result = await finalizer_node(
         _finalizer_state(tmp_path, project_id, [invalid_hit, valid_hit], user_id)
     )
-    prompt = llm.astream.call_args.args[0][1].content
+    prompt = llm.stream.call_args.args[1][1].content
 
     assert "INVALID FIRST ITEM" not in prompt
     assert "Authoritative source chunk content." in prompt
@@ -484,7 +565,7 @@ async def test_finalizer_ignores_legacy_files_without_graph_selected_evidence(
 
     result = await finalizer_node(state)
 
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
     assert "Authoritative source chunk content." not in result["final_answer"]
     assert result["evidence"] == []
 
@@ -523,7 +604,7 @@ async def test_finalizer_can_rewrite_prior_answer_with_revalidated_citations(
     )
 
     result = await finalizer_node(state)
-    prompt = llm.astream.call_args.args[0][1].content
+    prompt = llm.stream.call_args.args[1][1].content
     validation = await citation_validator_node(
         {
             **state,
@@ -535,7 +616,7 @@ async def test_finalizer_can_rewrite_prior_answer_with_revalidated_citations(
     )
 
     assert "The answer explains three design principles [1]." in prompt
-    assert "only when those same markers map to" in llm.astream.call_args.args[0][0].content
+    assert "only when those same markers map to" in llm.stream.call_args.args[1][0].content
     assert "Authoritative source chunk content." in prompt
     assert result["final_answer"] == "Ba nguyên tắc thiết kế [1]."
     assert [record.evidence_index for record in result["evidence"]] == [1]
@@ -557,13 +638,13 @@ async def test_finalizer_does_not_send_unauthorized_or_stale_chunk_content_to_ll
     repos["projects"].get_project = lambda _id: None
 
     await finalizer_node(state)
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
 
     repos["projects"].get_project = lambda _id: SimpleNamespace(owner_user_id=user_id)
     chunk.source_digest = "f" * 64
     second_state = _finalizer_state(tmp_path / "second", project_id, [hit], user_id)
     await finalizer_node(second_state)
-    assert llm.astream.call_count == 0
+    assert llm.stream.call_count == 0
 
 
 def test_live_pdf_digest_page_and_project_owner_validation():
@@ -671,15 +752,15 @@ async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch)
         lambda: service,
     )
     verifier = MagicMock()
-    verifier.ainvoke = AsyncMock(
+    verifier.complete = AsyncMock(
         return_value=SimpleNamespace(
             # The strict verifier classifies claim instances, not raw markers.
             content='{"supported_claim_ids": [], "unsupported_claim_ids": ["C0"]}'
         )
     )
     monkeypatch.setattr(
-        "app.services.agent.steps.citation_support.get_llm_client",
-        lambda *_args, **_kwargs: verifier,
+        "app.services.llm.gateway.get_llm_gateway",
+        lambda: verifier,
     )
     evidence, _ = service.prepare_evidence([raw_hit], project_id=str(project_id))
     result = await citation_validator_node(
@@ -704,7 +785,7 @@ async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch)
 
     assert result["unverified_claims"] == ["1"]
     assert result["citation_validation_results"][0].status == CitationValidationStatus.UNSUPPORTED
-    verifier.ainvoke.assert_awaited_once()
+    verifier.complete.assert_awaited_once()
 
 
 @pytest.mark.anyio

@@ -45,6 +45,15 @@ def update_llm_key(
     return service.update(current_user.id, key_id, payload)
 
 
+@router.post("/{key_id}/discover-models", response_model=UserLLMKeyResponse)
+async def refresh_discovered_models(
+    key_id: UUID,
+    current_user: User = Depends(get_current_user),
+    service: UserLLMKeyService = Depends(get_user_llm_key_service),
+):
+    return await service.refresh_discovered_models(current_user.id, key_id)
+
+
 @router.delete("/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_llm_key(
     key_id: UUID,

@@ -25,7 +25,7 @@ from app.shared.retrieval_artifacts import (
 def _async_chunks(text: str):
     async def iterate():
         for start in range(0, len(text), 12):
-            yield SimpleNamespace(content=text[start : start + 12])
+            yield SimpleNamespace(delta_text=text[start : start + 12])
 
     return iterate()
 
@@ -138,7 +138,7 @@ async def test_planner_node_initialization():
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_reasoner_node_execution(mock_get_llm_client):
     # Mock LLM streaming chunks
     mock_llm_instance = MagicMock()
@@ -152,7 +152,7 @@ from app.sdk import sdk
 results = await sdk.retrieve("CVE-2023-38606")
 ```
 """
-    mock_llm_instance.astream = MagicMock(return_value=_async_chunks(mock_response.content))
+    mock_llm_instance.stream = MagicMock(return_value=_async_chunks(mock_response.content))
     
     # State with system message and initial workspace files
     state = {
@@ -173,7 +173,7 @@ results = await sdk.retrieve("CVE-2023-38606")
     res = await reasoner_node(state)
     
     # Verify mock was called
-    mock_llm_instance.astream.assert_called_once()
+    mock_llm_instance.stream.assert_called_once()
     
     # Check return state
     assert res["_pending_code"] == 'from app.sdk import sdk\nresults = await sdk.retrieve("CVE-2023-38606")'
@@ -183,12 +183,12 @@ results = await sdk.retrieve("CVE-2023-38606")
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_reasoner_receives_previous_answer_and_current_translation_request(
     mock_get_llm_client,
 ):
     llm = MagicMock()
-    llm.astream = MagicMock(
+    llm.stream = MagicMock(
         return_value=_async_chunks("I will translate the previous answer without adding facts.")
     )
     mock_get_llm_client.return_value = llm
@@ -214,7 +214,7 @@ async def test_reasoner_receives_previous_answer_and_current_translation_request
     }
 
     result = await reasoner_node(state)
-    human_input = llm.astream.call_args.args[0][1].content
+    human_input = llm.stream.call_args.args[1][1].content
 
     assert "The book explains three design principles [1]." in human_input
     assert "Original User Directive: Trả lời lại bằng tiếng Việt" in human_input
@@ -224,12 +224,12 @@ async def test_reasoner_receives_previous_answer_and_current_translation_request
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_factual_follow_up_with_history_still_requests_current_evidence(
     mock_get_llm_client,
 ):
     llm = MagicMock()
-    llm.astream = MagicMock(
+    llm.stream = MagicMock(
         return_value=_async_chunks(
             "I will retrieve the evidence for that follow-up.\n"
             "```python\n"
@@ -257,7 +257,7 @@ async def test_factual_follow_up_with_history_still_requests_current_evidence(
     }
 
     result = await reasoner_node(state)
-    human_input = llm.astream.call_args.args[0][1].content
+    human_input = llm.stream.call_args.args[1][1].content
 
     assert "There are three principles [1]." in human_input
     assert "For a factual follow-up, retrieve evidence" in human_input

@@ -318,6 +318,9 @@ class IngestionService:
                 user_id=user_id
             )
             document.status = DocumentStatus.PROCESSING
+            # Clear checkpoint state so the pipeline re-runs every step
+            # instead of resuming from the previous run's DONE markers.
+            document.pipeline_state = {}
             uow.commit()
 
             # Invalidate cache
@@ -374,6 +377,9 @@ class IngestionService:
                     user_id=user_id
                 )
                 doc.status = DocumentStatus.PROCESSING
+                # Clear checkpoint state so the pipeline re-runs every step
+                # instead of resuming from the previous run's DONE markers.
+                doc.pipeline_state = {}
                 task_ids.append(str(task.id))
                 ingest_document.delay(str(task.id), str(doc.id), str(project_id))
 

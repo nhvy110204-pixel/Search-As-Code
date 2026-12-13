@@ -16,7 +16,8 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
-from app.core.llm_factory import get_llm_client
+from app.services.llm.gateway import prepare_gateway_call
+from app.shared.text_content import extract_text_content
 from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 from app.shared.enums import CitationValidationStatus, StopReason
 
@@ -967,9 +968,11 @@ async def _semantically_unsupported_markers(
         )
     )
     try:
-        llm = get_llm_client(config, streaming=False)
-        response = await llm.ainvoke([system, human], config=config)
-        parsed = _parse_json_response(getattr(response, "content", response))
+        gateway, prepared_call = prepare_gateway_call(
+            config, caller="agent.citation_support"
+        )
+        result = await gateway.complete(prepared_call, [system, human])
+        parsed = _parse_json_response(extract_text_content(result.content))
         supported = set(parsed.get("supported_claim_ids", []))
         unsupported = set(parsed.get("unsupported_claim_ids", []))
         expected = set(claim_ids.values())

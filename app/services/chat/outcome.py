@@ -233,6 +233,16 @@ class ChatStreamOutcomeHandler:
             self._record_metrics(run_values, task_status)
             redis_cache_service.invalidate_history(prepared.session_id)
         finally:
+            # Every terminal outcome must free the concurrent-stream slot.
+            # Some exit paths (e.g. client disconnect) never reach the stream
+            # generator's own cleanup, leaving a zombie Redis entry that
+            # blocks the user until its deadline expires.
+            try:
+                r = redis_cache_service.redis
+                if r is not None:
+                    r.zrem(f"chat:active:{prepared.user_id}", str(prepared.run_id))
+            except Exception as exc:
+                logger.warning("Failed to release active stream slot from Redis: %s", exc)
             db.close()
 
     _TERMINAL_RUN_STATUSES = frozenset(

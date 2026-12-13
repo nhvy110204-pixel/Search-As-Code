@@ -216,19 +216,22 @@ async def test_observer_accepts_compute_completion_despite_stagnation():
     assert result["stop_reason"] == StopReason.COMPLETED
 
 
-class _FakeLLM:
+class _FakeGateway:
     def __init__(self, text: str):
         self._text = text
 
-    async def astream(self, messages, config=None):
-        yield SimpleNamespace(content=self._text)
+    def prepare_call(self, **_kwargs):
+        return SimpleNamespace()
+
+    async def stream(self, _prepared, _messages):
+        yield SimpleNamespace(delta_text=self._text)
 
 
 @pytest.mark.anyio
 async def test_finalizer_compute_branch_answers_from_stdout(monkeypatch):
     monkeypatch.setattr(
-        "app.services.agent.steps.finalizer.get_llm_client",
-        lambda config, streaming=True: _FakeLLM("Tổng là 30 và trung bình cộng là 5.0."),
+        "app.services.llm.gateway.get_llm_gateway",
+        lambda: _FakeGateway("Tổng là 30 và trung bình cộng là 5.0."),
     )
     state = {
         "directive": DIRECTIVE,
@@ -314,14 +317,17 @@ async def test_citation_validator_compute_bypass_blocked_by_markers():
     assert result["unverified_claims"], "marker path must not pass via compute bypass"
 
 
-class _CapturingLLM:
+class _CapturingGateway:
     def __init__(self, text: str):
         self._text = text
         self.messages = None
 
-    async def astream(self, messages, config=None):
+    def prepare_call(self, **_kwargs):
+        return SimpleNamespace()
+
+    async def stream(self, _prepared, messages):
         self.messages = messages
-        yield SimpleNamespace(content=self._text)
+        yield SimpleNamespace(delta_text=self._text)
 
 
 @pytest.mark.anyio
@@ -358,10 +364,10 @@ async def test_finalizer_mixed_evidence_and_compute_artifact(monkeypatch):
         "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: FakeEvidenceService(),
     )
-    capturing_llm = _CapturingLLM("Tổng là 30 [1].")
+    capturing_llm = _CapturingGateway("Tổng là 30 [1].")
     monkeypatch.setattr(
-        "app.services.agent.steps.finalizer.get_llm_client",
-        lambda config, streaming=True: capturing_llm,
+        "app.services.llm.gateway.get_llm_gateway",
+        lambda: capturing_llm,
     )
 
     task_id = str(uuid.uuid4())
@@ -456,8 +462,8 @@ class _ComputeLoopHost:
 @pytest.mark.anyio
 async def test_native_loop_compute_completion_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "app.services.agent.steps.finalizer.get_llm_client",
-        lambda config, streaming=True: _FakeLLM("Tổng là 30 và trung bình cộng là 5.0."),
+        "app.services.llm.gateway.get_llm_gateway",
+        lambda: _FakeGateway("Tổng là 30 và trung bình cộng là 5.0."),
     )
     run_id = uuid.uuid4()
     identity = RunIdentity(

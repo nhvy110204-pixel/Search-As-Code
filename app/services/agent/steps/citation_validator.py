@@ -9,7 +9,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from app.services.agent.steps.agent_state import AgentState
-from app.core.llm_factory import get_llm_client
 from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.shared.enums import CitationValidationStatus, StopReason

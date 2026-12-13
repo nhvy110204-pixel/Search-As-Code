@@ -93,10 +93,13 @@ def test_direct_rag_streams_only_the_finalized_answer(monkeypatch):
         def __exit__(self, *_args):
             return None
 
-    class LLM:
-        async def astream(self, _messages):
-            yield SimpleNamespace(content="Grounded ")
-            yield SimpleNamespace(content="answer [1].")
+    class FakeGateway:
+        def prepare_call(self, **_kwargs):
+            return SimpleNamespace()
+
+        async def stream(self, _prepared, _messages):
+            yield SimpleNamespace(delta_text="Grounded ", usage=None)
+            yield SimpleNamespace(delta_text="answer [1].", usage=None)
             timings["llm_finished_at"] = time.perf_counter()
             sequence.append("llm_finished")
 
@@ -138,8 +141,8 @@ def test_direct_rag_streams_only_the_finalized_answer(monkeypatch):
         EvidenceService,
     )
     monkeypatch.setattr(
-        "app.services.chat.direct_rag_fallback.get_llm_client",
-        lambda *_args, **_kwargs: LLM(),
+        "app.services.chat.direct_rag_fallback.get_llm_gateway",
+        lambda: FakeGateway(),
     )
 
     chat = SimpleNamespace(

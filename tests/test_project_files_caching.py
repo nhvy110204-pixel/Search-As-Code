@@ -29,7 +29,7 @@ def mock_redis():
 @pytest.mark.anyio
 @patch("app.services.core.redis_service.redis_cache_service")
 @patch("app.services.agent.steps.finalizer.SessionLocal")
-@patch("app.services.agent.steps.finalizer.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_finalizer_cache_miss_populates_redis(
     mock_llm_client, mock_session_local, mock_redis_service, mock_redis
 ):

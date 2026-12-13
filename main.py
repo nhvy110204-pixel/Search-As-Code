@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 import asyncio
 import urllib.request
@@ -18,6 +19,15 @@ from app.observability.tracing import init_tracing
 from app.services.rag.reranker import warmup_reranker
 
 logger = logging.getLogger(__name__)
+
+# Root logging: without this, app loggers propagate to the lastResort handler
+# (WARNING+ only, legacy console encoding) and INFO diagnostics are lost.
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    encoding="utf-8",
+    force=True,
+)
 
 app = FastAPI(debug=settings.APP_DEBUG)
 

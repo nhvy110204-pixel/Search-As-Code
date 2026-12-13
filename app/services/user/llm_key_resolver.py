@@ -2,9 +2,8 @@
 
 Thứ tự ưu tiên:
 1. Khóa được chỉ định cho phiên (`llm_key_id`) nếu còn active và thuộc về người dùng.
-2. Khóa mặc định của người dùng (mới nhất trong các khóa mặc định).
-3. Khóa active bất kỳ (mới nhất).
-4. Khóa OpenAI legacy lưu trong `users.encrypted_custom_api_keys`.
+2. Khóa active mới nhất của người dùng.
+3. Khóa OpenAI legacy lưu trong `users.encrypted_custom_api_keys`.
 """
 
 from __future__ import annotations
@@ -44,7 +43,7 @@ def resolve_user_llm_config(uow, user_id: UUID, key_id: UUID | None = None) -> R
 
     stored = [item for item in uow.user_llm_keys.list_for_user(user_id) if item.is_active]
     stored.sort(
-        key=lambda item: (bool(item.is_default), item.updated_at or item.created_at),
+        key=lambda item: item.updated_at or item.created_at,
         reverse=True,
     )
 

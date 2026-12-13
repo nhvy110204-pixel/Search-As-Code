@@ -224,10 +224,19 @@ async def test_happy_path_keeps_original_evidence_indexes_and_emits_delta_last()
     assert "message.delta" in [e.type for e in events]
     delta = next(e for e in events if e.type == "message.delta")
     retrieval_indexes = [
-        e.payload["evidence_index"] for e in events if e.type == "agent.retrieval"
+        e.payload["evidence_index"]
+        for e in events
+        if e.type == "agent.retrieval" and not e.payload.get("preview")
     ]
     # Original service indexes preserved (gap [1], [5]) — never renumbered.
     assert retrieval_indexes == [1, 5]
+    # Pre-validation previews are emitted first and never register indexes.
+    preview_indexes = [
+        e.payload["evidence_index"]
+        for e in events
+        if e.type == "agent.retrieval" and e.payload.get("preview")
+    ]
+    assert preview_indexes and all(index == 0 for index in preview_indexes)
     assert delta.payload["content"] == "Final answer [1] [5]"
     # Delta published only after citations validated.
     types = [e.type for e in events]

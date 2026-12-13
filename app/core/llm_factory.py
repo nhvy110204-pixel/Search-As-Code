@@ -1,4 +1,9 @@
-"""LangChain model factory (Phase 1).
+"""LangChain model factory (legacy).
+
+Every production LLM caller now goes through ``LLMGateway`` (chat stream,
+agent steps, SDK, direct-RAG). This factory is retained only for the
+resolver-parity tests that construct standard LangChain models offline;
+do not add new production callers here.
 
 Builds the *standard* ``ChatOpenAI`` / ``ChatAnthropic`` /
 ``ChatGoogleGenerativeAI`` models from the shared core resolver
@@ -27,6 +32,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
 
+from app.core.llm.catalog import supported_reasoning_efforts
 from app.core.llm.key_pool import InMemoryKeyPool
 from app.core.llm.resolver import resolve_llm_route
 from app.core.llm.types import normalize_provider
@@ -76,6 +82,36 @@ def get_llm_client(
         model_override=model_name,
     )
 
+    # The level travels inside the BYOK config dict (gateway bridge and the
+    # direct-RAG fallback both put it there); validate it against the
+    # resolved model here so an unsupported level never reaches the wire.
+    requested_effort = (personal_config or {}).get("reasoning_effort") or None
+    effort: str | None = None
+    if requested_effort in supported_reasoning_efforts(route.provider, route.model):
+        effort = requested_effort
+    # Constructor kwargs per provider shape; ``effort`` below keeps only the
+    # plain ``reasoning_effort=`` form each client itself understands.
+    client_kwargs: dict = {}
+    model_kwargs: dict = {}
+    normalized = normalize_provider(route.provider)
+    if effort == "none" and normalized == "google":
+        # Gemini 2.5 expresses "thinking off" as a zero budget; its
+        # ``reasoning_effort`` enum has no "none".
+        client_kwargs["thinking_budget"] = 0
+        effort = None
+    elif effort == "none" and normalized == "anthropic":
+        client_kwargs["thinking"] = {"type": "disabled"}
+        effort = None
+    elif effort == "adaptive" and normalized == "anthropic":
+        client_kwargs["thinking"] = {"type": "adaptive"}
+        effort = None
+    elif effort == "minimal" and normalized == "deepseek":
+        # Binary thinking switch (see the OpenAI-compat adapter mapping).
+        model_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        effort = None
+    elif effort and normalized == "deepseek":
+        model_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+
     # Historical offline behaviour: with nothing configured, constructing a
     # model must still succeed (calls are stubbed in tests/dev).
     api_key = route.api_key or "mock-key"
@@ -85,11 +121,13 @@ def get_llm_client(
         return ChatAnthropic(
             api_key=api_key, model=route.model,
             temperature=0.0, streaming=streaming, max_retries=0,
+            reasoning_effort=effort, **client_kwargs,
         )
     if provider == "google":
         return ChatGoogleGenerativeAI(
             google_api_key=api_key, model=route.model,
             temperature=0.0, streaming=streaming,
+            reasoning_effort=effort, **client_kwargs,
         )
     if provider in {"openai", "azure", "openrouter", "deepseek", "vllm", "ollama", "custom"}:
         if route.is_platform:
@@ -111,6 +149,8 @@ def get_llm_client(
             temperature=0.0,
             streaming=streaming,
             max_retries=0,
+            reasoning_effort=effort,
+            model_kwargs=model_kwargs,
         )
 
     raise ValueError(f"Unsupported BYOK provider: {route.provider or 'unknown'}")

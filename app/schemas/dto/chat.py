@@ -16,6 +16,11 @@ class ChatStreamRequest(BaseModel):
         None,
         description="Khóa LLM cá nhân (BYOK) dùng cho phiên này; bỏ trống = dùng khóa mặc định hoặc khóa nền tảng",
     )
+    reasoning_effort: Optional[str] = Field(
+        None,
+        max_length=16,
+        description="Mức độ suy luận cho lượt này; backend chỉ chuyển tiếp khi model đang dùng chấp nhận mức đó (xem catalog), còn lại bỏ qua",
+    )
 
 
 @dataclass(frozen=True)
@@ -38,3 +43,4 @@ class PreparedChatStream:
     conversation_history: list[dict[str, Any]] | None = None
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     llm_key_id: uuid.UUID | None = None
+    reasoning_effort: str | None = None

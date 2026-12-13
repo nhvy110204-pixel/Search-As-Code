@@ -1,3 +1,5 @@
+import re
+import unicodedata
 from typing import List, Any, Dict, Sequence
 from app.sdk.types import FanoutOutcome, SearchHit
 
@@ -119,3 +121,96 @@ def official_vendor_advisory(url: str) -> bool:
         "adobe.com", "ibm.com", "intel.com", "amd.com", "nvd.nist.gov", "cve.org"
     ]
     return any(domain in url_lower for domain in official_domains)
+
+
+_FACET_STOPWORDS = frozenset({
+    # Vietnamese function words (accent-stripped) and English equivalents.
+    "va", "cua", "la", "co", "duoc", "trong", "cho", "voi", "nhu", "the",
+    "nao", "nay", "do", "se", "khong", "mot", "cac", "nhung", "hoac", "khi",
+    "neu", "thi", "den", "tu", "ve", "tren", "duoi", "khi", "nao",
+    "and", "the", "of", "to", "in", "for", "on", "with", "is", "are", "a", "an",
+})
+
+
+def _facet_tokens(text: str) -> list[str]:
+    """Accent-insensitive tokens for facet coverage (handles VN ``đ``)."""
+    lowered = (text or "").replace("đ", "d").replace("Đ", "D").casefold()
+    decomposed = unicodedata.normalize("NFD", lowered)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    tokens = re.findall(r"[a-z0-9]+", stripped)
+    return [
+        token for token in tokens
+        if token not in _FACET_STOPWORDS and (len(token) >= 2 or token.isdigit())
+    ]
+
+
+def _hit_source_id(hit: Any) -> str:
+    if isinstance(hit, dict):
+        metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+        return str(metadata.get("chunk_id") or hit.get("id") or "")
+    metadata = getattr(hit, "metadata", None) or {}
+    if isinstance(metadata, dict) and metadata.get("chunk_id"):
+        return str(metadata["chunk_id"])
+    return str(getattr(hit, "id", "") or "")
+
+
+def check_facets(facets: List[str], hits: List[Any]) -> Dict[str, Any]:
+    """Deterministic lexical coverage check for multi-facet questions.
+
+    A facet is covered when every significant term of the facet appears in
+    a single hit's content (accent-insensitive). This replaces self-graded
+    completion scores: generated code should report this coverage instead
+    of asserting ``coverage_score: 1.0``.
+
+    Returns ``{"coverage": float, "covered": [...], "missing": [...],
+    "facets": [{"facet", "covered", "hit_ids", "missing_terms"}]}`` where
+    ``hit_ids`` are chunk ids (falling back to hit ids) supporting the facet.
+    An empty facet list reports coverage ``1.0`` (nothing is missing).
+    """
+    hit_token_sets: list[tuple[str, set[str]]] = []
+    for hit in hits or []:
+        content = hit.get("content") if isinstance(hit, dict) else getattr(hit, "content", "")
+        hit_token_sets.append((_hit_source_id(hit), set(_facet_tokens(str(content or "")))))
+
+    facet_results: list[Dict[str, Any]] = []
+    covered_facets: list[str] = []
+    missing_facets: list[str] = []
+    for facet in facets or []:
+        facet_text = str(facet)
+        terms = _facet_tokens(facet_text)
+        required = set(terms)
+        supporting = [
+            source_id
+            for source_id, tokens in hit_token_sets
+            if required and required <= tokens
+        ]
+        covered = bool(supporting)
+        if covered:
+            covered_facets.append(facet_text)
+        else:
+            missing_facets.append(facet_text)
+        best_missing = sorted(required) if required else []
+        if not covered and hit_token_sets and required:
+            # Report terms missing from the best-overlapping hit.
+            best_overlap = max(
+                (len(required & tokens) for _, tokens in hit_token_sets),
+                default=0,
+            )
+            for _, tokens in hit_token_sets:
+                if len(required & tokens) == best_overlap:
+                    best_missing = sorted(required - tokens)
+                    break
+        facet_results.append({
+            "facet": facet_text,
+            "covered": covered,
+            "hit_ids": supporting[:3],
+            "missing_terms": [] if covered else best_missing,
+        })
+
+    total = len(facet_results)
+    return {
+        "coverage": (len(covered_facets) / total) if total else 1.0,
+        "covered": covered_facets,
+        "missing": missing_facets,
+        "facets": facet_results,
+    }

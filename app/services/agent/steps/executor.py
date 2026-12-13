@@ -130,6 +130,15 @@ async def executor_node(state: AgentState) -> dict:
         elif result.returncode != 0:
             execution_status = "sandbox_error"
             safe_stderr = result.stderr
+            stderr_lines = [
+                line for line in (result.stderr or "").splitlines() if line.strip()
+            ]
+            logger.warning(
+                "Sandbox execution failed turn=%s returncode=%s error=%s",
+                turn_num,
+                result.returncode,
+                stderr_lines[-1][:300] if stderr_lines else "",
+            )
         else:
             execution_status = "completed"
             safe_stderr = result.stderr

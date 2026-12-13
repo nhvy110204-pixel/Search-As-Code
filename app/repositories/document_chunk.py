@@ -152,6 +152,17 @@ class DocumentChunkRepository(
         )
         return self.db.execute(query).scalars().all()
 
+    def get_chunks_by_ids(
+        self,
+        chunk_ids: Sequence[UUID],
+    ) -> List[DocumentChunk]:
+        """Return chunks by id in one batch query (caller checks identity)."""
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        if not unique_ids:
+            return []
+        query = self._get_query().where(DocumentChunk.id.in_(unique_ids))
+        return list(self.db.execute(query).scalars().all())
+
     def get_chunk_count_by_document(
         self,
         document_id: UUID,

@@ -42,6 +42,7 @@ from app.services.agent.runtime.cancellation import (
 from app.services.agent.runtime.sse_payloads import (
     hit_matches_evidence as _hit_matches_evidence,
     retrieval_event_payload as _retrieval_event_payload,
+    retrieval_preview_payload as _retrieval_preview_payload,
     safe_debug_text,
 )
 from app.services.agent.runtime.state import AgentRunState
@@ -208,6 +209,39 @@ class AgentLoopRunner:
         finally:
             self._bus.mark_closed()
 
+    def _emit_retrieval_previews(
+        self, run_state: AgentRunState, emitted: set[str]
+    ) -> None:
+        """Emit progress previews for evidence selected this turn.
+
+        Runs right after the execution validator selects evidence and long
+        before the finalizer validates citations, so the client can show
+        which passages were found while synthesis is still pending. Preview
+        payloads carry ``preview: True`` and never register as citations;
+        the validated citation event later in synthesis reuses the same
+        chunk-keyed step id on the client.
+        """
+        values = run_state.values
+        if values.get("selected_evidence_turn") != values.get("current_turn"):
+            return
+        hits = [
+            hit for hit in (values.get("selected_evidence") or [])
+            if isinstance(hit, dict)
+        ]
+        def _score(hit: dict[str, Any]) -> float:
+            score = hit.get("score")
+            return float(score) if isinstance(score, (int, float)) else 0.0
+
+        for hit in sorted(hits, key=_score, reverse=True)[:8]:
+            payload = _retrieval_preview_payload(hit)
+            if payload is None:
+                continue
+            chunk_id = str(payload["chunk_id"])
+            if chunk_id in emitted:
+                continue
+            emitted.add(chunk_id)
+            self._emit("agent.retrieval", payload)
+
     async def _search_loop(
         self, run_state: AgentRunState, config: Any
     ) -> None:
@@ -224,6 +258,7 @@ class AgentLoopRunner:
             },
         )
 
+        emitted_preview_ids: set[str] = set()
         while not run_state.is_complete:
             self._throw_if_cancelled()
             turn = int(values.get("current_turn", 0) or 0)
@@ -297,6 +332,7 @@ class AgentLoopRunner:
                 )
 
             await self._step("execution_validator", run_state, config)
+            self._emit_retrieval_previews(run_state, emitted_preview_ids)
             turns = values.get("turns") or []
             if turns and isinstance(turns[-1], dict) and turns[-1].get("returncode", 0) != 0:
                 self._emit(

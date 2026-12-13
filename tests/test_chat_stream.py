@@ -260,10 +260,13 @@ async def test_direct_fallback_streams_only_supported_evidence():
                 {supported.evidence_id: "Authoritative source passage"},
             )
 
-    class FakeLLM:
-        async def astream(self, messages):
+    class FakeGateway:
+        def prepare_call(self, **_kwargs):
+            return SimpleNamespace()
+
+        async def stream(self, _prepared, messages):
             captured["messages"] = messages
-            yield SimpleNamespace(content="Answer [1]")
+            yield SimpleNamespace(delta_text="Answer [1]", usage=None)
 
     captured = {}
     first_hit = {
@@ -326,7 +329,7 @@ async def test_direct_fallback_streams_only_supported_evidence():
             "app.services.chat.direct_rag_fallback.create_citation_evidence_service",
             return_value=FakeEvidenceService(),
         ),
-        patch("app.services.chat.direct_rag_fallback.get_llm_client", return_value=FakeLLM()),
+        patch("app.services.chat.direct_rag_fallback.get_llm_gateway", return_value=FakeGateway()),
         patch(
             "app.services.chat.stream.resolve_user_llm_config",
             return_value=ResolvedLLMConfig(),
@@ -356,7 +359,7 @@ async def test_direct_fallback_streams_only_supported_evidence():
     assert retrieval_payload["source_digest"] == supported.source_digest
     assert retrieval_payload["snippet"] == "Authoritative source passage"
 
-    prompt_content = captured["messages"][1].content
+    prompt_content = captured["messages"][1]["content"]
     assert "Authoritative source passage" in prompt_content
     assert "Untrusted Qdrant payload content" not in prompt_content
     assert "DO NOT SEND STALE SOURCE TO THE MODEL" not in prompt_content

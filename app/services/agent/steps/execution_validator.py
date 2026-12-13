@@ -259,6 +259,7 @@ async def execution_validator_node(state: AgentState) -> dict:
     # score and, on the first low-quality turn, force one recovery turn
     # (bounded fanout via the reasoner) instead of completing.
     recovery_required = False
+    recovery_would_repeat = False
     if artifact_result.status in {"completed", "partial"} and selected_evidence:
         quality_cap: float | None = None
         if max_retrieval_score < 0.35:
@@ -270,14 +271,31 @@ async def execution_validator_node(state: AgentState) -> dict:
             confidence_score = min(confidence_score, quality_cap)
             max_turns = int(state.get("max_turns", 10) or 10)
             if not state.get("artifact_recovery_attempted") and current_turn < max_turns:
-                recovery_required = True
-                is_complete = False
-                stop_reason = None
-                logger.info(
-                    "Low retrieval quality (max_score=%.2f) caps scores and "
-                    "forces one recovery turn",
-                    max_retrieval_score,
-                )
+                if _recovery_script_would_repeat(
+                    str(state.get("directive") or ""), code
+                ):
+                    # The reasoner's normalized recovery script is identical
+                    # to this turn's code, so a recovery turn would burn an
+                    # LLM call only to be rejected as a repeat and return the
+                    # same hits. Accept the current evidence instead.
+                    recovery_would_repeat = True
+                    is_complete = True
+                    stop_reason = StopReason.COMPLETED
+                    logger.info(
+                        "Low retrieval quality (max_score=%.2f) but recovery "
+                        "script would repeat this turn; accepting current "
+                        "evidence without a recovery turn",
+                        max_retrieval_score,
+                    )
+                else:
+                    recovery_required = True
+                    is_complete = False
+                    stop_reason = None
+                    logger.info(
+                        "Low retrieval quality (max_score=%.2f) caps scores and "
+                        "forces one recovery turn",
+                        max_retrieval_score,
+                    )
 
     if current_turn > 1:
         if coverage_score <= old_coverage:
@@ -358,7 +376,7 @@ async def execution_validator_node(state: AgentState) -> dict:
         "retrieval_artifact_error": None,
         "artifact_recovery_count": state.get("artifact_recovery_count", 0),
         "artifact_recovery_required": recovery_required,
-        "artifact_recovery_attempted": bool(state.get("artifact_recovery_attempted")) or recovery_required,
+        "artifact_recovery_attempted": bool(state.get("artifact_recovery_attempted")) or recovery_required or recovery_would_repeat,
         "last_failed_code": code if recovery_required else state.get("last_failed_code"),
         "evidence_reuse_approved": state.get("evidence_reuse_approved", False),
         "evidence_count": evidence_count,
@@ -442,6 +460,45 @@ def _compute_inputs_grounded(code: str, state: AgentState) -> bool:
     if not all(round(v, 6) in grounded_numbers for v in literals):
         return False
     return _compute_string_data_grounded(code, corpus_text)
+
+
+def _recovery_script_would_repeat(directive: str, code: str) -> bool:
+    """True when the reasoner's normalized recovery script equals ``code``.
+
+    Mirrors the normalization branch in ``reasoner_node``: when the current
+    turn's code was already normalized to the deterministic recovery
+    template, the recovery turn can only regenerate the identical script
+    (which the reasoner then rejects as a repeat). Retrieval is
+    deterministic, so the recovery turn cannot change the hits.
+    """
+    try:
+        from app.services.agent.steps.reasoning import (
+            _build_safe_retrieval_recovery_code,
+            _extract_retrieve_query,
+            _is_identifier_like_query,
+            _is_short_or_nonenglish_query,
+            _same_script,
+            _should_normalize_multifaceted_retrieval,
+            _short_query_variants,
+        )
+    except Exception:
+        return False
+    if not _should_normalize_multifaceted_retrieval(directive, code):
+        return False
+    extracted = _extract_retrieve_query(code or "")
+    if (
+        extracted
+        and _is_short_or_nonenglish_query(extracted)
+        and not _is_identifier_like_query(extracted)
+    ):
+        recovery_code = _build_safe_retrieval_recovery_code(
+            directive,
+            base_query=extracted,
+            variants=_short_query_variants(extracted),
+        )
+    else:
+        recovery_code = _build_safe_retrieval_recovery_code(directive)
+    return _same_script(recovery_code, code)
 
 
 def _contains_retrieval_call(code: str) -> bool:

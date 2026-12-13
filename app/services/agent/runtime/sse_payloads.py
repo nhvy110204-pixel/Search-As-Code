@@ -65,6 +65,78 @@ def retrieval_event_payload(
     return payload
 
 
+def retrieval_preview_payload(hit: dict[str, Any]) -> dict[str, Any] | None:
+    """Progress preview for a freshly selected (not yet validated) hit.
+
+    Emitted right after the execution validator selects evidence, long
+    before the finalizer validates citations. Carries the same locator
+    fields as ``retrieval_event_payload`` plus ``preview: True`` so the
+    client renders a progress chip without registering it as a citation.
+    Returns ``None`` for hits without a usable document/chunk identity.
+    """
+    metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+    chunk_id = str(metadata.get("chunk_id") or "")
+    document_id = str(metadata.get("document_id") or "")
+    if not chunk_id or not document_id:
+        return None
+    raw_title = str(
+        hit.get("title")
+        or metadata.get("file_name")
+        or metadata.get("title")
+        or "Source document"
+    )
+    safe_title = str(raw_title).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    safe_title = _SECRET_TEXT_PATTERN.sub("[redacted]", safe_title) or "Source document"
+    snippet_raw = " ".join(str(hit.get("content") or "").split())
+    safe_snippet = _SECRET_TEXT_PATTERN.sub("[redacted]", snippet_raw[:200])
+    safe_snippet = _PRIVATE_PATH_PATTERN.sub("[path redacted]", safe_snippet)
+    page_index = metadata.get("page_index")
+    page_number = metadata.get("page_number")
+    if not isinstance(page_number, int) and isinstance(page_index, int):
+        page_number = page_index + 1
+    crop_value = metadata.get("crop")
+    image_refs = metadata.get("image_refs") if isinstance(metadata.get("image_refs"), list) else []
+    payload: dict[str, Any] = {
+        "id": chunk_id,
+        "evidence_id": chunk_id,
+        "evidence_index": 0,
+        "document_id": document_id,
+        "chunk_id": chunk_id,
+        "page_number": page_number,
+        "page_index": page_index,
+        "crop": list(crop_value) if isinstance(crop_value, (list, tuple)) else None,
+        "preview_url": None,
+        "source_digest": metadata.get("source_digest"),
+        "title": safe_title,
+        "file_name": safe_title,
+        "snippet": safe_snippet,
+        "asset_type": str(metadata.get("asset_type") or "text"),
+        "image_refs": [
+            ref for ref in image_refs
+            if isinstance(ref, str) and ref and "/" not in ref and "\\" not in ref
+        ],
+        "preview": True,
+    }
+    score = hit.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
+        payload["score"] = score
+    return payload
+
+
+def _crops_match(left: Any, right: Any) -> bool:
+    """Tolerant crop comparison (see ``citation_evidence._crops_match``):
+    Postgres JSONB decimal round-trips drift the last ulp vs Qdrant floats,
+    so exact equality would never match a real cropped hit."""
+    if left is None or right is None:
+        return left is None and right is None
+    if len(left) != len(right):
+        return False
+    return all(
+        math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-9)
+        for a, b in zip(left, right)
+    )
+
+
 def hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
     metadata = hit.get("metadata")
     if not isinstance(metadata, dict):
@@ -78,7 +150,10 @@ def hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
         and metadata.get("source_digest") == evidence.source_digest
         and type(page_index) is int
         and page_index == evidence.page_index
-        and crop == expected_crop
+        # Legacy Qdrant points may lack crop; CitationEvidenceService fills it
+        # from Postgres, so a missing hit crop must not break the match. All
+        # identity fields above/below still have to match exactly.
+        and (crop is None or _crops_match(crop, expected_crop))
         and metadata.get("parser_signature") == evidence.parser_signature
     )
 
@@ -86,5 +161,6 @@ def hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
 __all__ = [
     "hit_matches_evidence",
     "retrieval_event_payload",
+    "retrieval_preview_payload",
     "safe_debug_text",
 ]

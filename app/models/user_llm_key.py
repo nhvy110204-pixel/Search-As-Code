@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, ForeignKey, String, Text, Index, text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, String, Text, Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import AIEntityMixin, Base
@@ -24,16 +25,14 @@ class UserLLMKey(AIEntityMixin, Base):
     default_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
     key_hint: Mapped[str] = mapped_column(String(32), nullable=False)
-    is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    # Live model ids this credential can see, persisted at fetch time so the
+    # picker survives reloads/devices without re-probing the provider.
+    discovered_models: Mapped[list] = mapped_column(JSON, default=list, nullable=False, server_default=text("'[]'"))
+    discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped["User"] = relationship("User", back_populates="llm_keys")
 
     __table_args__ = (
         Index("idx_user_llm_keys_owner_provider", "user_id", "provider"),
-        Index(
-            "uq_user_llm_keys_active_default_provider", "user_id", "provider",
-            unique=True,
-            postgresql_where=text("is_default = true AND is_active = true AND is_deleted = false"),
-        ),
     )

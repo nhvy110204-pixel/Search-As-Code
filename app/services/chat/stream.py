@@ -22,7 +22,7 @@ from app.config.plans import get_plan
 from app.config.settings import settings
 from app.core.database import SessionLocal
 from app.core.langfuse_tracing import get_langfuse_callback
-from app.core.llm_factory import get_llm_client
+from app.core.llm.pricing import estimate_cost_usd
 from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
 from app.models.chat_session import ChatSession
@@ -564,6 +564,7 @@ class ChatStreamService:
                 query_hash=query_hash if lock_acquired else None,
                 response_language=response_language,
                 llm_key_id=effective_key_id,
+                reasoning_effort=payload.reasoning_effort,
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -699,6 +700,14 @@ class ChatStreamService:
                 )
                 personal_keys = resolved.api_keys
                 personal_llm_config = resolved.personal_config
+                if prepared.reasoning_effort and personal_llm_config:
+                    # Ride along inside the BYOK config: the agent SDK, the
+                    # gateway bridge and the direct-RAG factory all read the
+                    # validated level from this one dict.
+                    personal_llm_config = {
+                        **personal_llm_config,
+                        "reasoning_effort": prepared.reasoning_effort,
+                    }
         except Exception as e:
             logger.error("Failed to fetch chat session/user via UnitOfWork in stream_sac_events: %s", e)
         finally:
@@ -872,10 +881,13 @@ class ChatStreamService:
             if not used_tokens:
                 usage_accumulator.clear_pending_steps()
                 return False, False
-            estimated_cost = (
-                pending_input * settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD
-                + pending_output * settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD
-            ) / 1000
+            estimated_cost = estimate_cost_usd(
+                (personal_llm_config or {}).get("model") or settings.CHAT_MODEL_NAME,
+                pending_input,
+                pending_output,
+                fallback_input_per_1k=settings.ESTIMATED_INPUT_COST_PER_1K_TOKENS_USD,
+                fallback_output_per_1k=settings.ESTIMATED_OUTPUT_COST_PER_1K_TOKENS_USD,
+            )
             count_step = usage_accumulator.has_pending_step
             usage_accumulator.write_in_flight = True
             try:

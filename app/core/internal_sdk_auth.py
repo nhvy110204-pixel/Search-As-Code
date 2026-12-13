@@ -22,11 +22,26 @@ class SDKTaskContext:
     turn_number: int
 
 
+def _sdk_secret() -> str | None:
+    """Internal SDK signing secret.
+
+    Production requires the dedicated ``INTERNAL_SDK_TOKEN_SECRET`` (enforced
+    by settings validation). Outside production we fall back to the JWT
+    secret so the local sandbox subprocess can use the HTTP SDK client
+    without extra configuration.
+    """
+    if settings.INTERNAL_SDK_TOKEN_SECRET:
+        return settings.INTERNAL_SDK_TOKEN_SECRET
+    if settings.APP_ENV == "prod":
+        return None
+    return settings.JWT_SECRET_KEY or None
+
+
 def issue_sdk_task_token(
     *, task_id: uuid.UUID, user_id: uuid.UUID, project_id: uuid.UUID,
     turn_number: int, ttl_seconds: int = 180,
 ) -> str:
-    secret = settings.INTERNAL_SDK_TOKEN_SECRET
+    secret = _sdk_secret()
     if not secret:
         raise RuntimeError("INTERNAL_SDK_TOKEN_SECRET is required for runner SDK access")
     now = datetime.now(timezone.utc)
@@ -47,7 +62,7 @@ def get_sdk_task_context(
 ) -> SDKTaskContext:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid runner token")
-    secret = settings.INTERNAL_SDK_TOKEN_SECRET
+    secret = _sdk_secret()
     if not secret:
         raise HTTPException(status_code=503, detail="Internal SDK is not configured")
     try:

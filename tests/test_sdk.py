@@ -79,6 +79,58 @@ def test_sdk_processing():
     assert deduped[0]["val"] == 1
     assert deduped[1]["val"] == 2
 
+def test_sdk_check_facets():
+    hits = [
+        SearchHit(
+            id="emb-1",
+            content="Sáng: Từ 8:30 đến 12:00. Chiều: Từ 13:00 đến 17:30.",
+            metadata={"chunk_id": "chunk-a"},
+        ),
+        SearchHit(
+            id="emb-2",
+            content="Nghỉ trưa từ 12:00 đến 13:00. Nghỉ hàng tuần thứ Bảy và Chủ nhật.",
+            metadata={"chunk_id": "chunk-b"},
+        ),
+    ]
+    result = sdk.check_facets(
+        [
+            "sáng từ 8:30 đến 12:00",
+            "nghỉ hàng tuần thứ bảy chủ nhật",
+            "nghỉ phép năm 30 ngày",
+        ],
+        hits,
+    )
+    assert result["coverage"] == pytest.approx(2 / 3)
+    assert result["covered"] == [
+        "sáng từ 8:30 đến 12:00",
+        "nghỉ hàng tuần thứ bảy chủ nhật",
+    ]
+    assert result["missing"] == ["nghỉ phép năm 30 ngày"]
+    assert result["facets"][0]["hit_ids"] == ["chunk-a"]
+    assert result["facets"][1]["hit_ids"] == ["chunk-b"]
+    assert "phep" in result["facets"][2]["missing_terms"]
+    # No facets -> nothing missing.
+    assert sdk.check_facets([], hits)["coverage"] == 1.0
+
+
+def test_extract_outline_headings():
+    from app.sdk.low_level.retrieval import _extract_outline_headings
+
+    content = (
+        "## **Điều 5. Thời giờ làm việc và nghỉ ngơi**\n"
+        "1. Thời giờ làm việc như sau:\n"
+        "**2. Thời giờ nghỉ ngơi:**\n"
+        "Điều 7. Nghỉ phép năm\n"
+        "Người lao động được nghỉ phép năm.\n"
+    )
+    headings = _extract_outline_headings(content)
+    assert headings == [
+        {"title": "Điều 5. Thời giờ làm việc và nghỉ ngơi", "level": 1},
+        {"title": "2. Thời giờ nghỉ ngơi:", "level": 2},
+        {"title": "Điều 7. Nghỉ phép năm", "level": 1},
+    ]
+
+
 @pytest.mark.anyio
 @patch("app.core.qdrant.qdrant_manager.search_vectors")
 @patch("app.rag.embeddings.manager.EmbeddingManager.get_provider")

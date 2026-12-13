@@ -5,11 +5,9 @@ import re
 from typing import Optional
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_openai import ChatOpenAI
 from app.config.settings import settings
 from app.services.agent.steps.agent_state import AgentState
-from app.core.llm_factory import get_llm_client
-from app.shared.text_content import extract_text_content
+from app.services.llm.gateway import prepare_gateway_call
 from app.shared.enums import StopReason
 
 logger = logging.getLogger(__name__)
@@ -77,8 +75,10 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
     # 2. Biên dịch prompt bộ nhớ làm việc ngắn gọn
     working_memory = build_working_memory(state)
 
-    # 3. Khởi tạo mô hình ChatOpenAI thông qua LLM Factory
-    llm = get_llm_client(config, streaming=True)
+    # 3. Resolve the gateway route for this step's credentials/effort
+    gateway, prepared_call = prepare_gateway_call(
+        config, stream=True, caller="agent.reasoner"
+    )
 
     # 4. Gọi LLM chỉ với system prompt và bộ nhớ làm việc
     # Điều này giữ cửa sổ ngữ cảnh nhỏ và ngăn chặn phình token.
@@ -90,15 +90,14 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
     model_call_failed = False
     try:
         response_parts: list[str] = []
-        async for chunk in llm.astream(messages_payload, config=config):
-            content = extract_text_content(getattr(chunk, "content", ""))
-            if content:
-                response_parts.append(content)
+        async for chunk in gateway.stream(prepared_call, messages_payload):
+            if chunk.delta_text:
+                response_parts.append(chunk.delta_text)
         response_text = "".join(response_parts)
     except Exception as e:
         model_call_failed = True
         response_text = f"LLM error: {str(e)}"
-        logger.error("Lỗi khi gọi mô hình ChatOpenAI: %s", str(e), exc_info=True)
+        logger.error("Lỗi khi gọi mô hình qua LLMGateway: %s", str(e), exc_info=True)
 
     # 5. Trích xuất code block
     code = _extract_code_block(response_text)
@@ -160,18 +159,26 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
     # 6. Xây dựng AIMessage để ghi log lịch sử
     ai_message = AIMessage(content=response_text)
 
+    # A rejected identical recovery script ends the search with the previous
+    # turn's evidence when reuse was approved; that is a completion via
+    # evidence reuse, not a retrieval failure.
+    recovery_exhausted = bool(
+        code is None and state.get("artifact_recovery_required")
+    )
+    if recovery_exhausted:
+        stop_reason = (
+            StopReason.COMPLETED if evidence_reuse_approved
+            else StopReason.RETRIEVAL_FAILURE
+        )
+    else:
+        stop_reason = state.get("stop_reason")
+
     return {
         "_pending_code": code,
         "evidence_reuse_approved": evidence_reuse_approved,
         "history_reuse_approved": history_reuse_approved,
-        "stop_reason": (
-            StopReason.RETRIEVAL_FAILURE
-            if code is None and state.get("artifact_recovery_required")
-            else state.get("stop_reason")
-        ),
-        "is_complete": bool(
-            code is None and state.get("artifact_recovery_required")
-        ) or state.get("is_complete", False),
+        "stop_reason": stop_reason,
+        "is_complete": recovery_exhausted or state.get("is_complete", False),
         "messages": [ai_message],
     }
 

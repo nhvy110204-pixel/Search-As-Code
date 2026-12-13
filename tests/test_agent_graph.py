@@ -19,7 +19,7 @@ from app.services.agent.steps.reasoner import reasoner_node
 def _async_chunks(text: str):
     async def iterate():
         for start in range(0, len(text), 12):
-            yield SimpleNamespace(content=text[start : start + 12])
+            yield SimpleNamespace(delta_text=text[start : start + 12])
 
     return iterate()
 
@@ -47,7 +47,7 @@ def _mock_astream_responses(llm, responses):
     iterator per call rather than `ainvoke` results.
     """
     streams = [_async_chunks(response.content) for response in responses]
-    llm.astream = MagicMock(side_effect=lambda *_args, **_kwargs: streams.pop(0))
+    llm.stream = MagicMock(side_effect=lambda *_args, **_kwargs: streams.pop(0))
 
 
 def _citation_source(monkeypatch):
@@ -168,7 +168,7 @@ async def _run_citation_graph(tmp_path, monkeypatch, user_id, project_id, eviden
     return state
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_agent_graph_full_loop(mock_get_llm_client):
     # Mock LLM instances
     mock_llm_instance = MagicMock()
@@ -237,7 +237,7 @@ print("File written successfully!")
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_agent_graph_sandbox_self_debugging(mock_get_llm_client):
     mock_llm_instance = MagicMock()
     mock_get_llm_client.return_value = mock_llm_instance
@@ -280,7 +280,7 @@ raise ValueError("Simulated sandbox crash")
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.finalizer.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_agent_graph_citation_self_correction(mock_finalizer_client, monkeypatch, tmp_path):
     user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()
@@ -295,13 +295,9 @@ async def test_agent_graph_citation_self_correction(mock_finalizer_client, monke
     )
     # The citation validator's semantic entailment call is mocked to stay
     # offline; source identity/locator validation above it remains active.
-    validator_verifier = MagicMock()
-    validator_verifier.ainvoke = AsyncMock(
+    # The same fake gateway serves complete() (verifier) and stream() (finalizer).
+    mock_finalizer_llm.complete = AsyncMock(
         side_effect=RuntimeError("offline semantic verifier")
-    )
-    monkeypatch.setattr(
-        "app.services.agent.steps.citation_support.get_llm_client",
-        lambda *_args, **_kwargs: validator_verifier,
     )
     final_state = await _run_citation_graph(
         tmp_path, monkeypatch, user_id, project_id, evidence
@@ -315,7 +311,7 @@ async def test_agent_graph_citation_self_correction(mock_finalizer_client, monke
 
 
 @pytest.mark.anyio
-@patch("app.services.agent.steps.finalizer.get_llm_client")
+@patch("app.services.llm.gateway.get_llm_gateway")
 async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monkeypatch, tmp_path):
     user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()
@@ -330,13 +326,8 @@ async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monk
     )
     # Keep the validator's semantic entailment call offline; physical source
     # identity/locator validation still drives the refusal path below.
-    validator_verifier = MagicMock()
-    validator_verifier.ainvoke = AsyncMock(
+    mock_finalizer_llm.complete = AsyncMock(
         side_effect=RuntimeError("offline semantic verifier")
-    )
-    monkeypatch.setattr(
-        "app.services.agent.steps.citation_support.get_llm_client",
-        lambda *_args, **_kwargs: validator_verifier,
     )
     final_state = await _run_citation_graph(
         tmp_path, monkeypatch, user_id, project_id, evidence

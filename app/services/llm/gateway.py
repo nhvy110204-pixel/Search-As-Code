@@ -13,30 +13,32 @@ Guarantees:
 * step-boundary retry with backoff honouring ``Retry-After``, and route
   fallback to ``PLATFORM_FALLBACK_ROUTES`` for platform calls only;
 * idle watchdog (per-chunk timeout + usage-trailer grace) on streams;
+* per-route circuit breaker (``core.llm.circuit_breaker``): counted
+  provider-health failures fast-fail the route for a cool-down instead of
+  hammering a sick provider; auth/config failures never trip it;
 * normalized streaming/non-streaming results (``LLMStreamChunk`` /
   ``LLMResult``) with structured ``LLMError`` failures;
-* **no** ``as_langchain_model()`` and no custom ``BaseChatModel``: BYOK
-  Anthropic/Google routes are served (Phase 1 bridge only) by the standard
-  LangChain models built in ``llm_factory``; native adapters land in 1b.
+* **no** ``as_langchain_model()`` and no custom ``BaseChatModel``: every
+  provider is served by a native adapter (OpenAI-compatible, Anthropic,
+  Google), and every production caller (chat stream, agent steps, SDK)
+  goes through this gateway. ``llm_factory`` remains only as a legacy
+  LangChain construction helper for tests/offline parity checks.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any, Callable
 
-from langchain_core.messages import (
-    AIMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
-
 from app.config.settings import settings
+from app.core.llm.adapters.anthropic import AnthropicAdapter
+from app.core.llm.adapters.google import GoogleAdapter
 from app.core.llm.adapters.openai_compat import OpenAICompatAdapter, normalize_messages
+from app.core.llm.catalog import supported_reasoning_efforts
+from app.core.llm.circuit_breaker import CircuitBreakerRegistry, breaker_key_for_route
 from app.core.llm.client_pool import AsyncClientPool, get_default_client_pool
 from app.core.llm.key_pool import get_default_key_pool
 from app.core.llm.resolver import resolve_llm_route
@@ -48,7 +50,6 @@ from app.core.llm.retry import (
     map_provider_error,
 )
 from app.core.llm.types import (
-    LANGCHAIN_BRIDGE_PROVIDERS,
     LLMError,
     LLMFailureCode,
     LLMResult,
@@ -56,52 +57,12 @@ from app.core.llm.types import (
     LLMStreamChunk,
     PreparedLLMCall,
     normalize_provider,
-    normalize_usage,
 )
 from app.core.llm.watchdog import watch_stream
-from app.core.llm_factory import get_llm_client as _default_langchain_factory
 from app.core.logger import service_boundary
 from app.observability.metrics import LLM_GATEWAY_CALLS_TOTAL, LLM_GATEWAY_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
-
-
-def _flatten_content(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, Mapping):
-        return str(content.get("text") or "")
-    if isinstance(content, (list, tuple)):
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, Mapping):
-                parts.append(str(part.get("text") or ""))
-            else:
-                text = getattr(part, "text", None)
-                if text is not None:
-                    parts.append(str(text))
-        return "".join(parts)
-    return str(content)
-
-
-def _to_langchain_messages(messages: Any):
-    converted = []
-    for message in normalize_messages(messages):
-        role = str(message.get("role") or "user")
-        content = _flatten_content(message.get("content"))
-        if role == "system":
-            converted.append(SystemMessage(content=content))
-        elif role == "assistant":
-            converted.append(AIMessage(content=content))
-        elif role == "tool":
-            converted.append(ToolMessage(content=content, tool_call_id=str(message.get("tool_call_id") or "")))
-        else:
-            converted.append(HumanMessage(content=content))
-    return converted
 
 
 class LLMGateway:
@@ -113,14 +74,30 @@ class LLMGateway:
         key_pool: Any = None,
         client_pool: AsyncClientPool | None = None,
         adapter: OpenAICompatAdapter | None = None,
+        anthropic_adapter: AnthropicAdapter | None = None,
+        google_adapter: GoogleAdapter | None = None,
         retry_policy: RetryPolicy | None = None,
+        circuit_breakers: CircuitBreakerRegistry | None = None,
         langchain_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._key_pool = key_pool if key_pool is not None else get_default_key_pool()
         self._client_pool = client_pool if client_pool is not None else get_default_client_pool()
         self._adapter = adapter or OpenAICompatAdapter(self._client_pool)
+        self._anthropic_adapter = anthropic_adapter or AnthropicAdapter()
+        self._google_adapter = google_adapter or GoogleAdapter()
         self._retry_policy = retry_policy or RetryPolicy.from_settings()
+        # Per-instance registry by default: the process-wide singleton
+        # gateway shares one breaker set, while test/fake gateways stay
+        # isolated from each other's failure history. Explicit None check:
+        # an empty registry is falsy via __len__.
+        self._circuit_breakers = (
+            circuit_breakers if circuit_breakers is not None else CircuitBreakerRegistry()
+        )
+        # Deprecated no-op: Anthropic/Google routes use the native adapters
+        # now; the parameter is retained so existing constructions (and the
+        # old bridge tests) keep working until they are updated.
         self._langchain_factory = langchain_factory
+        _ = langchain_factory
 
     # -- preparation -------------------------------------------------------
     @service_boundary("LLM Gateway")
@@ -138,6 +115,7 @@ class LLMGateway:
         idle_timeout_s: float | None = None,
         usage_grace_s: float = 1.0,
         caller: str = "",
+        reasoning_effort: str | None = None,
     ) -> PreparedLLMCall:
         # Resolver ValueErrors (invalid BYOK provider/config) reach callers
         # typed: service_boundary preserves exact-type ValueError.
@@ -146,12 +124,18 @@ class LLMGateway:
             legacy_api_keys=legacy_api_keys,
             model_override=model_override,
         )
+        # A level the resolved model does not accept would 400 at the
+        # provider; drop it to the provider default instead of failing.
+        effort = reasoning_effort or None
+        if effort is not None and effort not in supported_reasoning_efforts(route.provider, route.model):
+            effort = None
         normalized = tuple(normalize_messages(messages)) if messages else ()
         return PreparedLLMCall(
             route=route,
             messages=normalized,
             temperature=temperature,
             max_tokens=max_tokens,
+            reasoning_effort=effort,
             response_format=response_format,
             stream=stream,
             idle_timeout_s=idle_timeout_s,
@@ -203,6 +187,26 @@ class LLMGateway:
             except Exception:
                 logger.debug("LLM key pool success recording failed", exc_info=True)
 
+    def _breaker_open_error(self, route: LLMRouteConfig) -> LLMError | None:
+        """Fast-fail error when this route's circuit breaker is OPEN.
+
+        Checked before each attempt (outside the try, so the rejection
+        itself is never recorded as a breaker failure). The error is
+        retryable so platform route fallback can still proceed to the
+        next route; for BYOK (single route) it surfaces after the loop.
+        """
+        breaker = self._circuit_breakers.get_or_create(breaker_key_for_route(route))
+        if breaker.allow():
+            return None
+        return LLMError(
+            LLMFailureCode.PROVIDER_ERROR,
+            "Circuit breaker open for this provider route; cooling down",
+            provider=route.provider,
+            model=route.model,
+            retry_after_seconds=breaker.retry_after_s(),
+            is_retryable=True,
+        )
+
     def _routes_for(self, prepared: PreparedLLMCall) -> tuple[LLMRouteConfig, ...]:
         return (prepared.route, *prepared.fallback_routes)
 
@@ -223,60 +227,16 @@ class LLMGateway:
     def _effective_messages(self, prepared: PreparedLLMCall, messages: Any) -> Any:
         return messages if messages is not None else list(prepared.messages)
 
-    def _langchain_client(self, route: LLMRouteConfig, *, streaming: bool):
-        factory = self._langchain_factory or _default_langchain_factory
-        config = {
-            "configurable": {
-                "user_llm_config": {
-                    "provider": route.provider,
-                    "api_key": route.api_key,
-                    "base_url": route.base_url,
-                    "model": route.model,
-                }
-            }
-        }
-        return factory(config, model_name=route.model, streaming=streaming)
-
-    async def _complete_via_langchain(
-        self,
-        route: LLMRouteConfig,
-        messages: Any,
-        *,
-        temperature: float | None,
-        max_tokens: int | None,
-    ) -> LLMResult:
-        llm = self._langchain_client(route, streaming=False)
-        response = await llm.ainvoke(_to_langchain_messages(messages))
-        metadata = getattr(response, "response_metadata", None) or {}
-        return LLMResult(
-            content=_flatten_content(getattr(response, "content", "")),
-            reasoning=_flatten_content(
-                getattr(response, "reasoning_content", None)
-                or getattr(response, "reasoning", "")
-            ),
-            tool_calls=tuple(getattr(response, "tool_calls", None) or ()),
-            usage=normalize_usage(getattr(response, "usage_metadata", None)) or {},
-            finish_reason=metadata.get("finish_reason") if isinstance(metadata, dict) else None,
-            model=route.model,
-            provider=route.provider,
-        )
-
-    async def _raw_stream_via_langchain(
-        self, route: LLMRouteConfig, messages: Any
-    ) -> AsyncIterator[LLMStreamChunk]:
-        llm = self._langchain_client(route, streaming=True)
-        async for chunk in llm.astream(_to_langchain_messages(messages)):
-            metadata = getattr(chunk, "response_metadata", None) or {}
-            yield LLMStreamChunk(
-                delta_text=_flatten_content(getattr(chunk, "content", "")),
-                usage=normalize_usage(getattr(chunk, "usage_metadata", None)),
-                finish_reason=metadata.get("finish_reason") if isinstance(metadata, dict) else None,
-                model=route.model,
-                provider=route.provider,
-            )
-
-    def _is_bridge(self, route: LLMRouteConfig) -> bool:
-        return normalize_provider(route.provider) in LANGCHAIN_BRIDGE_PROVIDERS
+    def _adapter_for(self, route: LLMRouteConfig):
+        """Native adapter for a route, or ``None`` for unsupported providers."""
+        provider = normalize_provider(route.provider)
+        if provider == "anthropic":
+            return self._anthropic_adapter
+        if provider == "google":
+            return self._google_adapter
+        if route.is_openai_compat:
+            return self._adapter
+        return None
 
     # -- complete ------------------------------------------------------------
     @service_boundary("LLM Gateway")
@@ -289,11 +249,13 @@ class LLMGateway:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         token: CancellationToken | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResult:
         started = time.perf_counter()
         effective_messages = self._effective_messages(prepared, messages)
         eff_temperature = prepared.temperature if temperature is None else temperature
         eff_max_tokens = prepared.max_tokens if max_tokens is None else max_tokens
+        eff_effort = prepared.reasoning_effort if reasoning_effort is None else reasoning_effort
         eff_format = prepared.response_format if response_format is None else response_format
         routes = self._routes_for(prepared)
         last_error: LLMError | None = None
@@ -304,6 +266,10 @@ class LLMGateway:
             attempts = self._attempts_for(base_route)
             for attempt in range(attempts):
                 route = await self._rotate(base_route)
+                breaker_error = self._breaker_open_error(route)
+                if breaker_error is not None:
+                    last_error = breaker_error
+                    break
                 try:
                     if not route.api_key:
                         raise LLMError(
@@ -313,22 +279,8 @@ class LLMGateway:
                             model=route.model,
                             is_retryable=False,
                         )
-                    if self._is_bridge(route):
-                        result = await self._complete_via_langchain(
-                            route,
-                            effective_messages,
-                            temperature=eff_temperature,
-                            max_tokens=eff_max_tokens,
-                        )
-                    elif route.is_openai_compat:
-                        result = await self._adapter.complete(
-                            route,
-                            effective_messages,
-                            temperature=eff_temperature,
-                            max_tokens=eff_max_tokens,
-                            response_format=eff_format,
-                        )
-                    else:
+                    adapter = self._adapter_for(route)
+                    if adapter is None:
                         raise LLMError(
                             LLMFailureCode.UNSUPPORTED_PROVIDER,
                             f"Unsupported LLM provider: {route.provider}",
@@ -336,6 +288,14 @@ class LLMGateway:
                             model=route.model,
                             is_retryable=False,
                         )
+                    result = await adapter.complete(
+                        route,
+                        effective_messages,
+                        temperature=eff_temperature,
+                        max_tokens=eff_max_tokens,
+                        response_format=eff_format,
+                        reasoning_effort=eff_effort,
+                    )
                     if not (result.content or result.reasoning or result.tool_calls):
                         raise LLMError(
                             LLMFailureCode.EMPTY_RESPONSE,
@@ -351,6 +311,9 @@ class LLMGateway:
                     )
                     last_error = mapped
                     await self._record_failure(route, mapped)
+                    self._circuit_breakers.record_failure(
+                        breaker_key_for_route(route), mapped.code
+                    )
                     if not is_retryable(mapped) or attempt == attempts - 1:
                         break
                     delay = compute_backoff_delay(
@@ -371,6 +334,7 @@ class LLMGateway:
                         await asyncio.sleep(delay)
                     continue
                 await self._record_success(route)
+                self._circuit_breakers.record_success(breaker_key_for_route(route))
                 self._record("complete", route.provider, True)
                 return replace(
                     result,
@@ -401,6 +365,7 @@ class LLMGateway:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         caller: str = "",
+        reasoning_effort: str | None = None,
     ) -> LLMResult:
         prepared = self.prepare_call(
             user_llm_config=user_llm_config,
@@ -410,6 +375,7 @@ class LLMGateway:
             max_tokens=max_tokens,
             response_format=response_format,
             caller=caller,
+            reasoning_effort=reasoning_effort,
         )
         return await self.complete(prepared, messages)
 
@@ -423,10 +389,12 @@ class LLMGateway:
         temperature: float | None = None,
         max_tokens: int | None = None,
         token: CancellationToken | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         effective_messages = self._effective_messages(prepared, messages)
         eff_temperature = prepared.temperature if temperature is None else temperature
         eff_max_tokens = prepared.max_tokens if max_tokens is None else max_tokens
+        eff_effort = prepared.reasoning_effort if reasoning_effort is None else reasoning_effort
         idle_timeout = prepared.idle_timeout_s
         if idle_timeout is None:
             idle_timeout = float(settings.CHAT_PROVIDER_CHUNK_TIMEOUT_SECONDS)
@@ -440,6 +408,10 @@ class LLMGateway:
             attempts = self._attempts_for(base_route)
             for attempt in range(attempts):
                 route = await self._rotate(base_route)
+                breaker_error = self._breaker_open_error(route)
+                if breaker_error is not None:
+                    last_error = breaker_error
+                    break
                 iterator = None
                 try:
                     if not route.api_key:
@@ -450,17 +422,8 @@ class LLMGateway:
                             model=route.model,
                             is_retryable=False,
                         )
-                    if self._is_bridge(route):
-                        raw = self._raw_stream_via_langchain(route, effective_messages)
-                    elif route.is_openai_compat:
-                        raw = self._adapter.stream(
-                            route,
-                            effective_messages,
-                            temperature=eff_temperature,
-                            max_tokens=eff_max_tokens,
-                            response_format=prepared.response_format,
-                        )
-                    else:
+                    adapter = self._adapter_for(route)
+                    if adapter is None:
                         raise LLMError(
                             LLMFailureCode.UNSUPPORTED_PROVIDER,
                             f"Unsupported LLM provider: {route.provider}",
@@ -468,6 +431,14 @@ class LLMGateway:
                             model=route.model,
                             is_retryable=False,
                         )
+                    raw = adapter.stream(
+                        route,
+                        effective_messages,
+                        temperature=eff_temperature,
+                        max_tokens=eff_max_tokens,
+                        response_format=prepared.response_format,
+                        reasoning_effort=eff_effort,
+                    )
                     iterator = watch_stream(
                         raw,
                         idle_timeout_s=idle_timeout,
@@ -493,6 +464,9 @@ class LLMGateway:
                     )
                     last_error = mapped
                     await self._record_failure(route, mapped)
+                    self._circuit_breakers.record_failure(
+                        breaker_key_for_route(route), mapped.code
+                    )
                     if emitted_any:
                         # Partial content already reached the caller: retrying
                         # would duplicate it, so surface the failure.
@@ -519,6 +493,7 @@ class LLMGateway:
                             except Exception:
                                 pass
                 await self._record_success(route)
+                self._circuit_breakers.record_success(breaker_key_for_route(route))
                 self._record("stream", route.provider, True)
                 return
             if last_error is not None and is_retryable(last_error) and route_index < len(routes) - 1:
@@ -556,7 +531,7 @@ class LLMGateway:
                 model_override=model or settings.EMBEDDING_MODEL_NAME,
             )
         embed_model = model or settings.EMBEDDING_MODEL_NAME
-        if self._is_bridge(base_route):
+        if normalize_provider(base_route.provider) in {"anthropic", "google"}:
             raise LLMError(
                 LLMFailureCode.UNSUPPORTED_PROVIDER,
                 f"Provider {base_route.provider} does not offer embeddings via the gateway",
@@ -626,4 +601,41 @@ async def close_llm_gateway() -> None:
     await get_default_client_pool().close_all()
 
 
-__all__ = ["LLMGateway", "close_llm_gateway", "get_llm_gateway"]
+def prepare_gateway_call(
+    config: Any,
+    *,
+    stream: bool = False,
+    caller: str = "",
+) -> tuple["LLMGateway", PreparedLLMCall]:
+    """Resolve ``(gateway, prepared)`` from an agent-step RunnableConfig.
+
+    Steps receive ``{"configurable": {"user_api_keys": ..., "user_llm_config":
+    ...}}``; this is the single extraction point so every step (and the
+    direct-RAG fallback) resolves credentials, provider/model and the
+    validated reasoning effort identically.
+    """
+    configurable: dict[str, Any] = {}
+    if isinstance(config, dict):
+        candidate = config.get("configurable")
+        if isinstance(candidate, dict):
+            configurable = candidate
+    personal = configurable.get("user_llm_config")
+    if not isinstance(personal, dict):
+        personal = None
+    gateway = get_llm_gateway()
+    prepared = gateway.prepare_call(
+        user_llm_config=personal,
+        legacy_api_keys=configurable.get("user_api_keys"),
+        reasoning_effort=(personal or {}).get("reasoning_effort"),
+        stream=stream,
+        caller=caller,
+    )
+    return gateway, prepared
+
+
+__all__ = [
+    "LLMGateway",
+    "close_llm_gateway",
+    "get_llm_gateway",
+    "prepare_gateway_call",
+]

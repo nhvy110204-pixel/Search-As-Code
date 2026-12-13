@@ -314,6 +314,11 @@ def _build_safe_retrieval_recovery_code(
 def _should_normalize_multifaceted_retrieval(directive: str, code: str | None) -> bool:
     if not code or not re.search(r"sdk\.(?:retrieve|fanout|search\.web_many|search\.deep_search)\s*\(", code):
         return False
+    if "document_outline" in code:
+        # Outline-aware code (whole-document/count/list questions) must not
+        # be flattened into the fanout template: the deterministic heading
+        # scan is the point of the plan, and replacing it loses the outline.
+        return False
     if re.search(
         r"(?:viết|tạo|chạy|sinh)\s+(?:mã|code|script)|"
         r"(?:write|generate|run)\s+(?:python\s+)?(?:code|script)",

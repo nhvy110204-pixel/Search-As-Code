@@ -511,6 +511,35 @@ class SandboxExecutor:
 
                 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 
+                # Prefer the HTTP SDK client in the subprocess: importing the
+                # service-backed SDK pulls the whole LLM gateway chain
+                # (~10s on Windows) into every turn, while the API process
+                # is already warm. Falls back to in-process imports when a
+                # task token cannot be issued (missing ownership context).
+                sdk_env: dict[str, str] = {}
+                if self.user_id and self.project_id:
+                    try:
+                        sdk_token = issue_sdk_task_token(
+                            task_id=uuid.UUID(self.task_id),
+                            user_id=uuid.UUID(self.user_id),
+                            project_id=uuid.UUID(self.project_id),
+                            turn_number=turn_number,
+                        )
+                        sdk_base_url = (
+                            settings.INTERNAL_SDK_BASE_URL
+                            or f"http://127.0.0.1:{os.environ.get('PORT', '8000')}/api/v1/internal/sdk"
+                        ).rstrip("/")
+                        sdk_env = {
+                            "SAC_SDK_URL": sdk_base_url,
+                            "SAC_SDK_TOKEN": sdk_token,
+                        }
+                    except Exception:
+                        logger.debug(
+                            "Local sandbox SDK token unavailable; "
+                            "falling back to in-process SDK imports",
+                            exc_info=True,
+                        )
+
                 def run_subprocess():
                     try:
                         custom_env = {
@@ -532,6 +561,7 @@ class SandboxExecutor:
                             "PROJECT_ID": self.project_id or "",
                             "SAC_EVIDENCE_DIR": str(self.evidence_dir),
                         })
+                        custom_env.update(sdk_env)
                         return subprocess.run(
                             [sys.executable, script_path],
                             capture_output=True,

@@ -9,7 +9,7 @@ import httpx
 
 from app.sdk.types import FanoutOutcome, RetrievalFilters, SearchHit
 from app.sdk.utils import (
-    flatten, infer_vendor, join_result_fields, official_vendor_advisory,
+    check_facets, flatten, infer_vendor, join_result_fields, official_vendor_advisory,
     summarize, unique,
 )
 from app.sdk.low_level.transform import chunk, cluster, parse_field
@@ -61,6 +61,15 @@ def list_document_summaries() -> list[dict[str, Any]]:
     return _RPC.call_sync("GET", "/document-summaries")
 
 
+def document_outline(document_id: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    from urllib.parse import urlencode
+
+    params = {"limit": max(1, min(int(limit or 200), 1000))}
+    if document_id:
+        params["document_id"] = str(document_id)
+    return _RPC.call_sync("GET", f"/document-outline?{urlencode(params)}")
+
+
 async def fanout_detailed(
     base_query: str,
     variants: list[str],
@@ -70,17 +79,35 @@ async def fanout_detailed(
     """Delegate fanout to the backend so runner and local SDK share semantics."""
     if not variants:
         raise ValueError("variants must not be empty")
-    from app.config.settings import settings
 
-    requested = (
-        settings.SDK_FANOUT_MAX_CONCURRENCY if concurrency is None else int(concurrency)
-    )
+    # NOTE: do not import app.config.settings here. The sandbox subprocess
+    # runs with a restricted environment (no DB/JWT vars), so Settings()
+    # instantiation fails even though the client only needs a local clamp;
+    # the backend endpoint re-clamps concurrency to its own limits anyway.
+    requested = 4 if concurrency is None else int(concurrency)
+    # Generated code sometimes passes outline headings / hit dicts as
+    # variants; coerce defensively instead of failing request validation.
+    clean_variants: list[str] = []
+    for variant in variants:
+        if isinstance(variant, str):
+            text = variant
+        elif isinstance(variant, dict):
+            text = str(
+                variant.get("title")
+                or variant.get("query")
+                or variant.get("content")
+                or ""
+            )
+        else:
+            text = str(variant)
+        if text.strip():
+            clean_variants.append(text)
+    if not clean_variants:
+        raise ValueError("variants must contain at least one non-empty query")
     result = await _RPC.call("POST", "/fanout", {
-        "base_query": base_query,
-        "variants": variants,
-        "concurrency": max(
-            1, min(requested, settings.SDK_FANOUT_REQUEST_MAX_CONCURRENCY)
-        ),
+        "base_query": str(base_query),
+        "variants": clean_variants,
+        "concurrency": max(1, min(requested, 16)),
         "timeout_s": timeout_s,
     })
     return FanoutOutcome(
@@ -158,6 +185,8 @@ class SDK:
 
     retrieve = staticmethod(retrieve)
     list_document_summaries = staticmethod(list_document_summaries)
+    document_outline = staticmethod(document_outline)
+    check_facets = staticmethod(check_facets)
     fanout = staticmethod(fanout)
     fanout_detailed = staticmethod(fanout_detailed)
     embed = staticmethod(embed)

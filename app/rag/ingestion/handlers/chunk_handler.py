@@ -149,10 +149,24 @@ def _page_metadata(
             block for block in matched_blocks
             if _block_asset_type(block) == "diagram_image"
         ]
-    crops = [_normalized_crop(block) for block in crop_blocks]
-    valid_crops = [crop for crop in crops if crop is not None]
-    if len(valid_crops) == 1:
-        metadata["crop"] = valid_crops[0]
+    # A chunk usually spans several blocks on one page; keeping the crop only
+    # for single-block chunks drops it for most chunks. Union the block crops
+    # when they all live on the chunk's page so preview can clip the region.
+    crop_pairs = [
+        (_normalized_crop(block), block.get("page_index", block.get("page_idx")))
+        for block in crop_blocks
+    ]
+    valid_crops = [(crop, page) for crop, page in crop_pairs if crop is not None]
+    if valid_crops:
+        crop_pages = {page for _, page in valid_crops}
+        located_page = metadata.get("page_index")
+        if len(crop_pages) == 1 and (located_page is None or crop_pages == {located_page}):
+            metadata["crop"] = [
+                min(crop[0] for crop, _ in valid_crops),
+                min(crop[1] for crop, _ in valid_crops),
+                max(crop[2] for crop, _ in valid_crops),
+                max(crop[3] for crop, _ in valid_crops),
+            ]
 
     refs = []
     for block in matched_blocks:

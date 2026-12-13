@@ -253,8 +253,12 @@ async def test_stream_sac_events_success(monkeypatch, tmp_path):
     assert "".join(answer_deltas) == "Final response [1]"
 
     retrieval_events = [e for e in events if e["event"] == "agent.retrieval"]
-    assert len(retrieval_events) == 1
-    retrieval_event = json.loads(retrieval_events[0]["data"])
+    # A preview chip is emitted first, then replaced by the validated event.
+    validated_retrieval = [
+        e for e in retrieval_events if not json.loads(e["data"]).get("preview")
+    ]
+    assert len(validated_retrieval) == 1
+    retrieval_event = json.loads(validated_retrieval[0]["data"])
     assert retrieval_event["page_number"] == 1
     assert retrieval_event["evidence_index"] == 1
     assert retrieval_event["preview_url"].startswith("/api/v1/source-preview/")

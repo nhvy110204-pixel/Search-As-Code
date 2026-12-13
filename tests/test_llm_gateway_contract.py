@@ -20,6 +20,7 @@ from app.services.llm.adapters.openai_compat import OpenAICompatAdapter
 from app.services.llm.types import (
     LLMError,
     LLMFailureCode,
+    LLMResult,
     LLMRouteConfig,
     PreparedLLMCall,
 )
@@ -362,25 +363,23 @@ async def test_stream_idle_timeout_surfaces_after_emitted_chunks():
 
 
 @pytest.mark.anyio
-async def test_byok_anthropic_uses_the_langchain_bridge(monkeypatch):
+async def test_byok_anthropic_uses_the_native_adapter():
     captured: dict = {}
 
-    class FakeAnthropicModel:
-        async def ainvoke(self, messages):
+    class FakeAnthropicAdapter:
+        async def complete(self, route, messages, **kwargs):
+            captured["route"] = route
             captured["messages"] = messages
-            return SimpleNamespace(
+            captured["kwargs"] = kwargs
+            return LLMResult(
                 content="anthropic-answer",
-                usage_metadata={"input_tokens": 5, "output_tokens": 3},
-                tool_calls=[],
-                response_metadata={"finish_reason": "stop"},
+                usage={"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+                finish_reason="stop",
+                model=route.model,
+                provider=route.provider,
             )
 
-    def factory(config, model_name=None, streaming=True):
-        captured["config"] = config
-        captured["model_name"] = model_name
-        return FakeAnthropicModel()
-
-    gateway = _gateway(FakeClient(), langchain_factory=factory)
+    gateway = _gateway(FakeClient(), anthropic_adapter=FakeAnthropicAdapter())
     route = LLMRouteConfig(
         provider="anthropic",
         model="claude-3-5-sonnet-latest",
@@ -391,10 +390,34 @@ async def test_byok_anthropic_uses_the_langchain_bridge(monkeypatch):
         PreparedLLMCall(route=route), [{"role": "user", "content": "hi"}]
     )
     assert result.content == "anthropic-answer"
-    assert result.usage == {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
-    sent_config = captured["config"]["configurable"]["user_llm_config"]
-    assert sent_config["provider"] == "anthropic"
-    assert captured["model_name"] == "claude-3-5-sonnet-latest"
+    assert result.usage["input_tokens"] == 5
+    assert result.total_tokens == 8
+    assert captured["route"].provider == "anthropic"
+    assert captured["route"].model == "claude-3-5-sonnet-latest"
+
+
+@pytest.mark.anyio
+async def test_gateway_circuit_breaker_fast_fails_after_threshold():
+    from app.core.llm.circuit_breaker import CircuitBreakerRegistry, breaker_key_for_route
+
+    client = FakeClient(FakeCompletions(failures=100))
+    registry = CircuitBreakerRegistry(failure_threshold=2, recovery_timeout_s=60)
+    gateway = _gateway(client, circuit_breakers=registry)
+    route = _route()
+    prepared = PreparedLLMCall(route=route)
+    messages = [{"role": "user", "content": "hi"}]
+
+    with pytest.raises(LLMError):
+        await gateway.complete(prepared, messages)
+    calls_after_trip = len(client.completions.calls)
+    assert calls_after_trip < 3  # breaker tripped mid-loop and stopped retries
+
+    with pytest.raises(LLMError) as excinfo:
+        await gateway.complete(prepared, messages)
+    assert "Circuit breaker open" in excinfo.value.message
+    assert len(client.completions.calls) == calls_after_trip  # fast-fail, no new attempt
+    breaker = registry.get_or_create(breaker_key_for_route(route))
+    assert breaker.state.value == "open"
 
 
 @pytest.mark.anyio

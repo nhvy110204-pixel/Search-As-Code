@@ -68,6 +68,12 @@ def _build_service(tmp_path, monkeypatch, project_id: uuid.UUID) -> ChatStreamSe
         "app.services.core.redis_service.redis_cache_service.redis",
         MockRedis(),
     )
+    # These tests exercise the native runner's budget accounting; the
+    # sample question would otherwise route to the simple-RAG path.
+    monkeypatch.setattr(
+        "app.services.chat.stream.should_use_simple_rag",
+        lambda *_args, **_kwargs: False,
+    )
     return service
 
 

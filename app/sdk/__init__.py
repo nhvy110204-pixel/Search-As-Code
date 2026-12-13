@@ -10,14 +10,17 @@ if os.environ.get("SAC_SDK_URL"):
 else:
     from app.config.settings import settings
     from app.sdk.high_level.search import SearchSDK
-    from app.sdk.high_level.llm import LLMSDK
+    # LLMSDK is intentionally NOT imported here: app.sdk.high_level.llm pulls
+    # in the LLM gateway chain (langchain providers), which costs ~8s of
+    # import time in every sandbox subprocess even when generated code never
+    # calls sdk.llm.*. It is imported lazily on first `llm` access below.
     from app.sdk.low_level.retrieval import (
-        fanout, fanout_detailed, list_document_summaries, retrieve,
+        document_outline, fanout, fanout_detailed, list_document_summaries, retrieve,
     )
     from app.sdk.low_level.processing import rank, dedupe, embed
     from app.sdk.low_level.transform import cluster, chunk, parse_field
     from app.sdk.utils import (
-        join_result_fields, flatten, unique, summarize, infer_vendor,
+        check_facets, join_result_fields, flatten, unique, summarize, infer_vendor,
         official_vendor_advisory,
     )
 
@@ -27,10 +30,26 @@ else:
                 api_key=settings.OPENAI_API_KEY or "",
                 base_url=f"http://localhost:{os.environ.get('PORT', '8000')}/api/v1",
             )
-            self.llm = LLMSDK(config=config)
+            self._config = config
+            self._llm = None
+
+        @property
+        def llm(self):
+            """LLM sub-SDK, imported and constructed on first use only."""
+            if self._llm is None:
+                from app.sdk.high_level.llm import LLMSDK
+
+                self._llm = LLMSDK(config=self._config)
+            return self._llm
+
+        @llm.setter
+        def llm(self, value):
+            self._llm = value
 
         retrieve = staticmethod(retrieve)
         list_document_summaries = staticmethod(list_document_summaries)
+        document_outline = staticmethod(document_outline)
+        check_facets = staticmethod(check_facets)
         fanout = staticmethod(fanout)
         fanout_detailed = staticmethod(fanout_detailed)
         rank = staticmethod(rank)

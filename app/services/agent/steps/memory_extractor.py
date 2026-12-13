@@ -4,8 +4,8 @@ import uuid
 from typing import List, Optional
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_openai import ChatOpenAI
-from app.core.llm_factory import get_llm_client
+from app.services.llm.gateway import prepare_gateway_call
+from app.shared.text_content import extract_text_content
 from app.config.settings import settings
 from app.services.agent.steps.agent_state import AgentState
 from app.services.agent.memory_service import MemoryService
@@ -62,7 +62,9 @@ Example output format:
 """
 
     # 3. Call LLM to extract memories
-    llm = get_llm_client(config, streaming=False)
+    gateway, prepared_call = prepare_gateway_call(
+        config, caller="agent.memory_extractor"
+    )
 
     messages = [
         SystemMessage(content=system_prompt),
@@ -71,8 +73,8 @@ Example output format:
 
     extracted_memories: List[str] = []
     try:
-        response = await llm.ainvoke(messages)
-        content = (response.content or "").strip()
+        result = await gateway.complete(prepared_call, messages)
+        content = extract_text_content(result.content).strip()
         # Clean any accidental markdown fences
         clean_content = content.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         if clean_content:

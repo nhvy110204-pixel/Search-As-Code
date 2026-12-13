@@ -25,6 +25,7 @@ from app.config.settings import settings
 from app.core.llm.types import (
     LANGCHAIN_BRIDGE_PROVIDERS,
     LLMRouteConfig,
+    PROVIDER_DEFAULT_BASE_URLS,
     normalize_provider,
 )
 
@@ -56,12 +57,13 @@ def _parse_fallback_routes(model: str) -> tuple[LLMRouteConfig, ...]:
         single = entry.get("api_key")
         if single and str(single) not in keys:
             keys.append(str(single))
+        provider = normalize_provider(str(entry.get("provider") or "openai"))
         routes.append(
             LLMRouteConfig(
-                provider=normalize_provider(str(entry.get("provider") or "openai")),
+                provider=provider,
                 model=str(entry.get("model") or model),
                 api_key=keys[0] if keys else None,
-                base_url=entry.get("base_url") or None,
+                base_url=entry.get("base_url") or PROVIDER_DEFAULT_BASE_URLS.get(provider),
                 is_platform=True,
                 platform_keys=tuple(keys[1:]),
             )
@@ -101,7 +103,7 @@ def _byok_route(personal: dict[str, Any], *, model_override: str | None) -> LLMR
             provider=provider,
             model=model,
             api_key=str(personal["api_key"]),
-            base_url=personal.get("base_url") or None,
+            base_url=personal.get("base_url") or PROVIDER_DEFAULT_BASE_URLS.get(provider),
             is_platform=False,
         )
     raise ValueError(f"Unsupported BYOK provider: {personal.get('provider') or 'unknown'}")

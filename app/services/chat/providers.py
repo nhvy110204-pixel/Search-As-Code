@@ -51,6 +51,7 @@ class OpenAIChatCompletionProvider:
             user_llm_config=personal_config,
             legacy_api_keys=user_api_keys,
             stream=True,
+            reasoning_effort=(personal_config or {}).get("reasoning_effort"),
             # The ChatStreamer owns the per-chunk timeout for this path
             # (it maps expiry to the provider_timeout SSE code); disabling
             # the gateway idle watchdog here avoids two timers racing.

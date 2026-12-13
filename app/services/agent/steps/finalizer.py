@@ -6,20 +6,16 @@ import uuid
 from typing import Any, Optional
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_openai import ChatOpenAI
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
 from app.services.agent.runtime.db import run_db_task
-from app.shared.text_content import (
-    extract_text_content,
-    sanitize_user_facing_content,
-)
+from app.shared.text_content import sanitize_user_facing_content
 from app.models.document import Document
 from app.services.agent.steps.agent_state import AgentState
 from app.shared.enums import CitationValidationStatus, StopReason
 from app.guardrails.alignment import build_proactive_refusal
-from app.core.llm_factory import get_llm_client
+from app.services.llm.gateway import prepare_gateway_call
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.shared.language import detect_response_language, response_language_instruction
 
@@ -104,7 +100,9 @@ async def _finalize_compute_answer(
     stdout = str(state.get("compute_stdout") or "")
     feedback = state.get("unverified_claims") or []
     try:
-        llm = get_llm_client(config, streaming=True)
+        gateway, prepared_call = prepare_gateway_call(
+            config, stream=True, caller="agent.finalizer"
+        )
         system_prompt = (
             "You are a helpful assistant. The user's question was answered by executing "
             "Python code in a sandbox over input data taken from the question or the "
@@ -125,13 +123,12 @@ async def _finalize_compute_answer(
             f"Execution output:\n{stdout}"
         )
         response_parts: list[str] = []
-        async for chunk in llm.astream(
+        async for chunk in gateway.stream(
+            prepared_call,
             [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)],
-            config=config,
         ):
-            content = extract_text_content(getattr(chunk, "content", ""))
-            if content:
-                response_parts.append(content)
+            if chunk.delta_text:
+                response_parts.append(chunk.delta_text)
         final_answer = sanitize_user_facing_content("".join(response_parts))
         if not final_answer.strip():
             raise ValueError("empty compute answer")
@@ -225,6 +222,20 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         evidence_hits = state.get("history_evidence", [])
     else:
         evidence_hits = []
+    logger.info(
+        "Finalizer evidence selection: is_current=%s selected_count=%s "
+        "selected_run_id=%s run_id=%s selected_turn=%s current_turn=%s "
+        "evidence_reuse_approved=%s history_reuse_approved=%s stop_reason=%s",
+        evidence_is_current,
+        len(state.get("selected_evidence") or []),
+        selected_run_id,
+        run_id,
+        selected_turn,
+        current_turn,
+        state.get("evidence_reuse_approved"),
+        state.get("history_reuse_approved"),
+        stop_reason,
+    )
     evidence_hits = _bounded_evidence_hits(evidence_hits)
     if not evidence_is_current and state.get("selected_evidence"):
         logger.warning("Graph evidence selection is stale or out of scope")
@@ -268,6 +279,19 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
                     "reason": "Evidence source is not current and authorized",
                 }
             )
+    logger.info(
+        "Finalizer evidence validation: prepared=%s verified=%s status_counts=%s",
+        len(evidence_records),
+        len(verified_records),
+        {
+            str(status): sum(
+                1
+                for evidence in evidence_records
+                if validation_statuses.get(evidence.evidence_id) == status
+            )
+            for status in set(validation_statuses.values())
+        },
+    )
     original_evidence_indexes = {
         evidence.evidence_id: evidence.evidence_index
         for evidence in verified_records
@@ -359,7 +383,9 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
 
     # 5. Generate or correct grounded answer via LLM
     try:
-        llm = get_llm_client(config, streaming=True)
+        gateway, prepared_call = prepare_gateway_call(
+            config, stream=True, caller="agent.finalizer"
+        )
         history_lines = []
         for item in state.get("conversation_history", []) or []:
             if (
@@ -500,10 +526,9 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         ]
         
         response_parts: list[str] = []
-        async for chunk in llm.astream(messages, config=config):
-            content = extract_text_content(getattr(chunk, "content", ""))
-            if content:
-                response_parts.append(content)
+        async for chunk in gateway.stream(prepared_call, messages):
+            if chunk.delta_text:
+                response_parts.append(chunk.delta_text)
         final_answer = sanitize_user_facing_content("".join(response_parts))
         final_answer = _append_grounded_scope_repairs(
             final_answer,
