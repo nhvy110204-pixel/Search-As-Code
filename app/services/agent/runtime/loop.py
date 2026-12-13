@@ -1,11 +1,11 @@
-"""Native agent loop (Phase 3) — runs beside LangGraph behind a flag.
+"""Native agent loop (Phase 4: the only chat runtime engine).
 
-``AgentLoopRunner`` orchestrates the same step nodes the graph uses
-(planner → reasoner → executor → execution_validator → observer, then the
-finalizer ⇄ citation_validator synthesis loop) through an ``AgentHost``
-protocol, publishing progress to a ``StreamBus`` instead of LangGraph
-lifecycle events. The LangGraph engine remains the default; this runner is
-only selected when ``AGENT_RUNTIME_ENGINE=native``.
+``AgentLoopRunner`` orchestrates the step services in
+``app/services/agent/steps/`` (planner → reasoner → executor →
+execution_validator → observer, then the finalizer ⇄ citation_validator
+synthesis loop) through an ``AgentHost`` protocol, publishing progress to
+a ``StreamBus`` that ``SACEventAdapter`` translates into the public SSE
+contract.
 
 Invariants carried over from the graph/stream path (do not weaken):
 * ``evidence_index`` values assigned by ``CitationEvidenceService`` are
@@ -26,14 +26,14 @@ from typing import Any, Protocol
 
 from app.core.llm.types import LLMError
 from app.core.logger import service_boundary
-from app.graph.nodes.citation_validator import citation_validator_node
-from app.graph.nodes.execution_validator import execution_validator_node
-from app.graph.nodes.executor import executor_node
-from app.graph.nodes.finalizer import finalizer_node
-from app.graph.nodes.memory_extractor import memory_extractor_node
-from app.graph.nodes.observer import observer_node
-from app.graph.nodes.planner import planner_node
-from app.graph.nodes.reasoner import reasoner_node
+from app.services.agent.steps.citation_validator import citation_validator_node
+from app.services.agent.steps.execution_validator import execution_validator_node
+from app.services.agent.steps.executor import executor_node
+from app.services.agent.steps.finalizer import finalizer_node
+from app.services.agent.steps.memory_extractor import memory_extractor_node
+from app.services.agent.steps.observer import observer_node
+from app.services.agent.steps.planner import planner_node
+from app.services.agent.steps.reasoner import reasoner_node
 from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.runtime.cancellation import (
     CancellationController,
@@ -99,8 +99,8 @@ class AgentHost(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class LangGraphNodeHost:
-    """Default host: the existing LangGraph node functions, unchanged."""
+class NodeHost:
+    """Default host: the step services, unchanged."""
 
     async def planner(self, state, config=None):
         return await planner_node(state)
@@ -510,7 +510,7 @@ class AgentLoopRunner:
 __all__ = [
     "AgentHost",
     "AgentLoopRunner",
-    "LangGraphNodeHost",
+    "NodeHost",
     "RecoverableAgentError",
     "TerminalAgentError",
 ]

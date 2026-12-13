@@ -1,6 +1,6 @@
 import uuid
 from typing import Any, Dict, Optional
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.chat_session import ChatSession
@@ -22,7 +22,7 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
         filters: Optional[Dict[str, Any]] = None,
     ) -> tuple[list[ChatSession], int]:
         """Paginate chat sessions. Returns (sessions, total)."""
-        query = select(ChatSession)
+        query = select(ChatSession).where(ChatSession.is_deleted == False)
 
         if filters:
             if "project_id" in filters and filters["project_id"] is not None:
@@ -38,6 +38,23 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
         results = self.db.execute(query).scalars().all()
 
         return list(results), total
+
+    def update_llm_key(self, session: ChatSession, llm_key_id: Optional[uuid.UUID]) -> ChatSession:
+        """Change only the session's BYOK preference, preserving updated_at.
+
+        Switching model/key is a preference, not conversation activity, so
+        it must not re-order the session by recency. Naming updated_at
+        explicitly in the UPDATE overrides the column's onupdate default.
+        """
+        stmt = (
+            update(ChatSession)
+            .where(ChatSession.id == session.id)
+            .values(llm_key_id=llm_key_id, updated_at=session.updated_at)
+        )
+        self.db.execute(stmt)
+        self.db.flush()
+        self.db.refresh(session)
+        return session
 
     def get_by_project(self, project_id: uuid.UUID, skip: int = 0, limit: int = 100) -> list[ChatSession]:
         """Lấy danh sách chat sessions theo project."""

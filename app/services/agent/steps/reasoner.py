@@ -7,9 +7,9 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from app.config.settings import settings
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.agent_state import AgentState
 from app.core.llm_factory import get_llm_client
-from app.services.chat.streamer import extract_text_content
+from app.shared.text_content import extract_text_content
 from app.shared.enums import StopReason
 
 logger = logging.getLogger(__name__)

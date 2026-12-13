@@ -6,16 +6,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, MagicMock
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
-from app.graph.state.agent_state import AgentState, TurnSummary
-from app.graph.nodes.planner import planner_node
-from app.graph.nodes.executor import executor_node
-from app.graph.nodes.reasoner import (
+from app.services.agent.steps.agent_state import AgentState, TurnSummary
+from app.services.agent.steps.planner import planner_node
+from app.services.agent.steps.executor import executor_node
+from app.services.agent.steps.reasoner import (
     reasoner_node,
     build_working_memory,
     _extract_code_block,
     _same_script,
 )
-from app.graph.nodes.execution_validator import execution_validator_node
+from app.services.agent.steps.execution_validator import execution_validator_node
 from app.shared.retrieval_artifacts import (
     begin_retrieval_artifact,
     complete_retrieval_artifact,
@@ -138,7 +138,7 @@ async def test_planner_node_initialization():
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_reasoner_node_execution(mock_get_llm_client):
     # Mock LLM streaming chunks
     mock_llm_instance = MagicMock()
@@ -183,7 +183,7 @@ results = await sdk.retrieve("CVE-2023-38606")
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_reasoner_receives_previous_answer_and_current_translation_request(
     mock_get_llm_client,
 ):
@@ -224,7 +224,7 @@ async def test_reasoner_receives_previous_answer_and_current_translation_request
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_factual_follow_up_with_history_still_requests_current_evidence(
     mock_get_llm_client,
 ):
@@ -295,7 +295,7 @@ async def test_blocked_open_finalizes_with_prior_same_run_evidence(
     task_id = "same-run"
     selected_evidence = [{"id": "selected-hit", "metadata": {"document_id": "doc"}}]
     monkeypatch.setattr(
-        "app.graph.nodes.executor.validate_code",
+        "app.services.agent.steps.executor.validate_code",
         lambda _code: ["Blocked call: open()"],
     )
     state = {
@@ -332,7 +332,7 @@ async def test_blocked_open_without_prior_evidence_does_not_claim_success(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(
-        "app.graph.nodes.executor.validate_code",
+        "app.services.agent.steps.executor.validate_code",
         lambda _code: ["Blocked call: open()"],
     )
     state = {

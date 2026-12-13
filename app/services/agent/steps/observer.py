@@ -1,5 +1,5 @@
 import logging
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.agent_state import AgentState
 from app.shared.enums import StopReason
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,12 @@ async def observer_node(state: AgentState) -> dict:
     stagnation_counter = state.get("stagnation_counter", 0)
     turns = state.get("turns", [])
     
+    # 0. Compute completion: the validator already verified executed
+    # stdout over grounded inputs; that completion outranks stagnation.
+    if state.get("compute_completed") and state.get("compute_turn") == current_turn:
+        logger.info("Compute completion accepted by observer (Turn %d).", current_turn)
+        return {"is_complete": True, "stop_reason": StopReason.COMPLETED}
+
     # 1. Target Met: Check if we have gathered sufficient evidence
     if coverage_score >= 0.90 and confidence_score >= 0.80:
         if not is_complete:

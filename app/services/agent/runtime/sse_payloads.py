@@ -1,8 +1,7 @@
-"""Pure SSE evidence-payload helpers (moved from sac_graph_streamer).
+"""Pure SSE evidence-payload helpers.
 
-These are transport-agnostic pure functions shared by the LangGraph
-streamer, the native loop and the SSE adapter. ``app.services.chat.
-sac_graph_streamer`` re-exports them for backward compatibility.
+Transport-agnostic pure functions shared by the native loop, the SSE
+adapter and the direct-RAG fallback.
 """
 from __future__ import annotations
 

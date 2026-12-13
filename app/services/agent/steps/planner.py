@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 from langchain_core.messages import SystemMessage, HumanMessage
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.agent_state import AgentState
 from app.services.agent.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)

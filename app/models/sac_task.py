@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 class SACTask(AIEntityMixin, Base):
     """
-    Control Plane Entity: Quản lý toàn bộ vòng đời thực thi của một SaC Task (Thread ID trong LangGraph).
+    Control Plane Entity: Quản lý toàn bộ vòng đời thực thi của một SaC Task (thread id của run).
     Lưu trữ cấu hình, trạng thái cộng dồn (Aggregate Cache Metrics) để tránh thắt nút cổ chai hiệu năng của Database.
     """
     __tablename__ = "sac_tasks"

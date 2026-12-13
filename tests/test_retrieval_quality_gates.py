@@ -19,9 +19,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.graph.evidence_io import EvidenceArtifactLoad
-from app.graph.nodes.execution_validator import execution_validator_node
-from app.graph.nodes.reasoner import reasoner_node
+from app.services.agent.steps.evidence_io import EvidenceArtifactLoad
+from app.services.agent.steps.execution_validator import execution_validator_node
+from app.services.agent.steps.reasoner import reasoner_node
 from app.services.agent.steps.citation_support import (
     _remove_unverified_sentences,
     is_fragmented_answer,
@@ -88,7 +88,7 @@ async def test_validator_caps_self_graded_scores_and_forces_recovery(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(
-        "app.graph.nodes.execution_validator.load_turn_evidence",
+        "app.services.agent.steps.execution_validator.load_turn_evidence",
         lambda *args, **kwargs: _load_with_score(0.41),
     )
     result = await execution_validator_node(_validator_state(tmp_path))
@@ -105,7 +105,7 @@ async def test_validator_accepts_completion_after_recovery_attempt(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(
-        "app.graph.nodes.execution_validator.load_turn_evidence",
+        "app.services.agent.steps.execution_validator.load_turn_evidence",
         lambda *args, **kwargs: _load_with_score(0.41),
     )
     result = await execution_validator_node(
@@ -120,7 +120,7 @@ async def test_validator_accepts_completion_after_recovery_attempt(
 @pytest.mark.anyio
 async def test_validator_keeps_high_scores_uncapped(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        "app.graph.nodes.execution_validator.load_turn_evidence",
+        "app.services.agent.steps.execution_validator.load_turn_evidence",
         lambda *args, **kwargs: _load_with_score(0.92),
     )
     result = await execution_validator_node(_validator_state(tmp_path))
@@ -157,6 +157,26 @@ def test_short_question_single_retrieve_is_normalized_to_fanout():
     assert "tutorial" in recovery_code
 
 
+def test_fanout_vietnamese_base_query_is_extracted_and_normalized():
+    # Phase 4 review P1: model-written sdk.fanout with a Vietnamese base
+    # query must not bypass short-query normalization (benchmark q01/q04:
+    # weak hits from accented single-phrasing queries).
+    code = (
+        "hits = await sdk.fanout('hàm len() trong Python', "
+        "['hàm len() trong Python', 'len() function in Python'], concurrency=2)\n"
+    )
+    assert _extract_retrieve_query(code) == "hàm len() trong Python"
+    assert _should_normalize_multifaceted_retrieval(
+        "Theo tài liệu, hàm len() được dùng để làm gì khi làm việc với list?", code
+    ) is True
+
+
+def test_short_query_variants_include_diacritic_folded_form():
+    variants = _short_query_variants("hàm len() trong Python")
+    assert "ham len() trong Python tutorial" in variants
+    assert len(variants) <= 6
+
+
 def test_vietnamese_query_with_diacritics_is_fanout_eligible():
     assert _is_short_or_nonenglish_query("câu điều kiện trong python") is True
     assert _is_short_or_nonenglish_query("list in Python") is True
@@ -169,7 +189,7 @@ def test_vietnamese_query_with_diacritics_is_fanout_eligible():
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_reasoner_normalizes_short_question_retrieve_to_fanout(
     mock_get_llm_client,
 ):

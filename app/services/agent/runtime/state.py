@@ -1,8 +1,8 @@
 """Native agent-loop state (Phase 3).
 
 ``AgentRunState`` is a structured view over the working state dict the step
-nodes operate on. The components mirror plan §3.2.B.1; ``values`` keeps the
-LangGraph-shaped working dict so existing node functions can run unchanged
+services operate on. The components mirror plan §3.2.B.1; ``values`` keeps
+the plain working dict so existing step functions can run unchanged
 against it, while the structured fields give the native loop (and Phase 4)
 a typed surface that does not depend on LangChain message reducers.
 """
@@ -146,7 +146,7 @@ class AgentRunState:
     search: SearchProgress = field(default_factory=SearchProgress)
     synthesis: SynthesisState = field(default_factory=SynthesisState)
     metrics: MetricsAccumulator = field(default_factory=MetricsAccumulator)
-    # Working LangGraph-shaped state the step nodes read/write. Structured
+    # Working state dict the step services read/write. Structured
     # components above are refreshed from it after every merge.
     values: dict[str, Any] = field(default_factory=dict)
     is_complete: bool = False
@@ -164,7 +164,7 @@ class AgentRunState:
     def merge(self, partial: dict[str, Any] | None) -> None:
         """Merge one step's returned partial state into ``values``.
 
-        Reducer semantics without LangGraph: ``messages`` extends,
+        Reducer semantics defined by the loop: ``messages`` extends,
         ``turns``/``turn_summaries`` replace when the step returned the full
         prefix-extended list (executor style) otherwise extend, everything
         else is assigned.

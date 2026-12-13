@@ -25,7 +25,6 @@ from app.core.langfuse_tracing import get_langfuse_callback
 from app.core.llm_factory import get_llm_client
 from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
-from app.graph.graphs.agent_graph import agent_graph
 from app.models.chat_session import ChatSession
 from app.models.chat_stream_run import ChatStreamRun
 from app.models.sac_task import SACTask
@@ -43,19 +42,13 @@ from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
 from app.services.chat.semantic_cache import semantic_cache, semantic_query_hash
-from app.services.chat.stage_timing import (
+from app.observability.stage_timing import (
     ChatStageTimings,
     observe_async_stage,
     observe_chat_stage,
 )
 from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
-from app.services.chat.sac_graph_streamer import (
-    SACGraphStreamer,
-    hit_matches_evidence as _hit_matches_evidence,
-    retrieval_event_payload as _retrieval_event_payload,
-    safe_debug_text as _safe_debug_text,
-)
 from app.services.chat.direct_rag_fallback import DirectRAGFallbackService
 from app.services.chat.simple_rag import should_use_simple_rag
 from app.services.rag.citation_evidence import create_citation_evidence_service
@@ -72,10 +65,11 @@ from app.services.agent.budget_service import (
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     CancellationReason,
+    StreamCancelled,
 )
 from app.services.agent.runtime.loop import (
     AgentLoopRunner,
-    LangGraphNodeHost,
+    NodeHost,
     RecoverableAgentError,
     TerminalAgentError,
 )
@@ -87,18 +81,6 @@ from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
 
-_SAC_GRAPH_NODES = frozenset(
-    {
-        "planner",
-        "reasoner",
-        "executor",
-        "execution_validator",
-        "observer",
-        "finalizer",
-        "citation_validator",
-        "memory_extractor",
-    }
-)
 
 
 def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
@@ -171,16 +153,6 @@ class TaskBudgetExceeded(RuntimeError):
         self.reason = reason
 
 
-def _llm_event_usage(event: dict[str, Any]) -> tuple[int, int]:
-    output = event.get("data", {}).get("output")
-    usage = output.get("usage_metadata") if isinstance(output, dict) else getattr(output, "usage_metadata", None)
-    if isinstance(usage, dict):
-        return int(usage.get("input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0)
-    llm_output = output.get("llm_output") if isinstance(output, dict) else getattr(output, "llm_output", None)
-    token_usage = llm_output.get("token_usage", {}) if isinstance(llm_output, dict) else {}
-    return int(token_usage.get("prompt_tokens", 0) or 0), int(token_usage.get("completion_tokens", 0) or 0)
-
-
 #: Prefix for the synthetic run key of a LangChain event that does not carry
 #: a run id. Every such event gets its **own** key: collapsing them into a
 #: single bucket would silently drop the usage of every call but the first
@@ -204,7 +176,7 @@ def _schedule_budget_flush(coro) -> asyncio.Task:
 def _create_native_runner(bus: StreamBus, cancellation: CancellationController) -> AgentLoopRunner:
     """Build the native runner (Phase 3). Patchable seam for tests."""
     return AgentLoopRunner(
-        host=LangGraphNodeHost(), bus=bus, cancellation=cancellation
+        host=NodeHost(), bus=bus, cancellation=cancellation
     )
 
 
@@ -808,8 +780,8 @@ class ChatStreamService:
 
             ``event_id_override`` is required on paths whose events are
             numbered by someone else (native adapter counter, fallback
-            service counter): the local ``event_id`` variable only tracks
-            the LangGraph mapper, and reusing it would duplicate SSE ids.
+            service counter): the local ``event_id`` variable does not
+            track those counters, and reusing it would duplicate SSE ids.
             """
             nonlocal settled
             if settled:
@@ -862,7 +834,7 @@ class ChatStreamService:
                     prepared,
                     content,
                     started_at,
-                    graph_event_mapper.first_content_at,
+                    first_content_at,
                 )
                 payload = {
                     "message_id": str(prepared.assistant_message_id),
@@ -875,10 +847,7 @@ class ChatStreamService:
             else:
                 # The local event_id only advances when this loop assigns it
                 # from the mapper; the mapper counter is always authoritative.
-                try:
-                    resolved_event_id = graph_event_mapper.next_event_id
-                except NameError:
-                    resolved_event_id = event_id
+                resolved_event_id = _next_sse_id()
             return self.streamer._create_event(resolved_event_id, "error", payload)
 
         async def flush_budget_usage() -> tuple[bool, bool]:
@@ -1000,9 +969,15 @@ class ChatStreamService:
             assistant_message_id=prepared.assistant_message_id
         )
 
-        graph_event_mapper = SACGraphStreamer(
-            self.streamer, str(prepared.assistant_message_id), event_id
-        )
+        # The native adapter numbers progress events itself; settlement and
+        # error events outside that branch read the authoritative next id
+        # through this slot (None until the native branch binds an adapter).
+        adapter = None
+        first_content_at: float | None = None
+
+        def _next_sse_id() -> int:
+            return adapter.next_event_id if adapter is not None else event_id
+
         timings.record("graph_setup", graph_setup_started)
 
         try:
@@ -1043,169 +1018,78 @@ class ChatStreamService:
                         pass
                 return
 
-            if settings.AGENT_RUNTIME_ENGINE == "native":
-                # Phase 3: native AgentLoopRunner + StreamBus + SACEventAdapter
-                # run beside LangGraph behind the feature flag (default off).
-                timings.set_execution_mode("sac")
-                bus = StreamBus(run_id=str(prepared.run_id))
-                runner = _create_native_runner(bus, cancellation)
-                adapter = SACEventAdapter(
-                    self.streamer,
-                    str(prepared.assistant_message_id),
-                    first_event_id=event_id,
-                )
-                run_state = AgentRunState.from_initial_values(
-                    RunIdentity(
-                        run_id=prepared.run_id,
-                        task_id=prepared.sac_task_id or prepared.run_id,
-                        session_id=prepared.session_id,
-                        user_id=prepared.user_id,
-                        project_id=project_uuid,
-                        assistant_message_id=prepared.assistant_message_id,
-                        response_language=prepared.response_language or "en",
-                        directive=directive_text,
-                    ),
-                    initial_state,
-                )
-                runner_config = {
-                    "configurable": {
-                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
-                        "user_api_keys": decrypted_keys,
-                        "user_llm_config": personal_llm_config,
-                    },
-                    "callbacks": [langfuse_callback] if langfuse_callback else [],
-                }
-                runner_task = asyncio.create_task(
-                    runner.run(run_state, runner_config)
-                )
-                buffered_delta: list[AgentEvent] = []
-                subscription = bus.subscribe(from_seq=0).__aiter__()
-                while True:
-                    next_task = asyncio.ensure_future(anext(subscription))
-                    cancel_task = asyncio.ensure_future(cancellation.wait())
-                    try:
-                        done, _pending = await asyncio.wait(
-                            {next_task, cancel_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                    finally:
-                        if not cancel_task.done():
-                            cancel_task.cancel()
-                        if not next_task.done():
-                            next_task.cancel()
-                        await asyncio.gather(
-                            cancel_task, next_task, return_exceptions=True
-                        )
-                    if cancel_task in done and next_task not in done:
-                        runner_task.cancel()
-                        await asyncio.gather(
-                            next_task, runner_task, return_exceptions=True
-                        )
-                        settle_event = await settle_for_cancellation(
-                            cancellation.reason,
-                            event_id_override=adapter.next_event_id,
-                        )
-                        if settle_event is not None:
-                            yield settle_event
-                        return
-                    try:
-                        bus_event = next_task.result()
-                    except StopAsyncIteration:
-                        break
-                    if bus_event.type == "message.delta":
-                        buffered_delta.append(bus_event)
-                        continue
-                    for sse_event in adapter.adapt(bus_event):
-                        yield sse_event
-                    if bus_event.type == "run.completed":
-                        break
-                try:
-                    await runner_task
-                except RecoverableAgentError as exc:
-                    # Map to the recoverable shape the generic handler and
-                    # the direct-RAG fallback already understand.
-                    raise RuntimeError("graph unavailable") from exc
-                final_answer = (
-                    run_state.synthesis.validated_final_answer
-                    or run_state.values.get("final_answer")
-                    or ""
-                )
-                if not final_answer:
-                    raise RuntimeError("Agent graph ended without a validated answer")
-                total_tokens_native = int(
+            # Native AgentLoopRunner + StreamBus + SACEventAdapter: the
+            # only SaC runtime engine (Phase 4).
+            timings.set_execution_mode("sac")
+            bus = StreamBus(run_id=str(prepared.run_id))
+            runner = _create_native_runner(bus, cancellation)
+            adapter = SACEventAdapter(
+                self.streamer,
+                str(prepared.assistant_message_id),
+                first_event_id=event_id,
+            )
+            run_state = AgentRunState.from_initial_values(
+                RunIdentity(
+                    run_id=prepared.run_id,
+                    task_id=prepared.sac_task_id or prepared.run_id,
+                    session_id=prepared.session_id,
+                    user_id=prepared.user_id,
+                    project_id=project_uuid,
+                    assistant_message_id=prepared.assistant_message_id,
+                    response_language=prepared.response_language or "en",
+                    directive=directive_text,
+                ),
+                initial_state,
+            )
+            runner_config = {
+                "configurable": {
+                    "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                    "user_api_keys": decrypted_keys,
+                    "user_llm_config": personal_llm_config,
+                },
+                "callbacks": [langfuse_callback] if langfuse_callback else [],
+            }
+            runner_task = asyncio.create_task(
+                runner.run(run_state, runner_config)
+            )
+
+            async def _sample_and_flush_usage() -> None:
+                """Bill the cumulative total_tokens delta once (per step).
+
+                Mirrors the legacy per-LLM-end accounting: record() bills
+                only the part of the cumulative total not seen before, and
+                flush_budget_usage writes it immediately. Raises
+                TaskBudgetExceeded when a budget trips; the caller decides
+                how to settle (mid-stream raise, or cancellation settle
+                where the budget reason has already been recorded).
+                """
+                current_total_tokens = int(
                     run_state.values.get("total_tokens", 0) or 0
                 )
-                if total_tokens_native:
-                    usage_accumulator.record(
-                        "native-run", total_tokens_native, 0
-                    )
-                settled = True
-                elapsed_sec = time.perf_counter() - started_at
-                with timings.measure("sac_response_persistence"):
-                    await asyncio.to_thread(
-                        self.outcome.mark_completed,
-                        prepared,
-                        final_answer,
-                        total_tokens_native,
-                        0,
-                        started_at,
-                        time.perf_counter(),
-                        citation_evidence=run_state.synthesis.validated_evidence,
-                    )
-                for buffered in buffered_delta:
-                    for sse_event in adapter.adapt(buffered):
-                        yield sse_event
-                for sse_event in adapter.adapt_many(
-                    [
-                        AgentEvent(
-                            seq=0,
-                            run_id=str(prepared.run_id),
-                            type="message.done",
-                            payload={
-                                "message_id": str(prepared.assistant_message_id),
-                                "content": final_answer,
-                                "citations": run_state.synthesis.citations,
-                                "prompt_tokens": total_tokens_native,
-                                "completion_tokens": 0,
-                                "total_tokens": total_tokens_native,
-                                "duration_ms": int(elapsed_sec * 1000),
-                                "tps": 0,
-                                "produced_files": [],
-                                "is_fallback": False,
-                                "execution_mode": "sac",
-                                "stage_timings_ms": dict(timings.stage_timings_ms),
-                            },
+                if current_total_tokens <= 0:
+                    return
+                usage_accumulator.record(
+                    "native-run", current_total_tokens, 0
+                )
+                task_exceeded, daily_exceeded = await flush_budget_usage()
+                if task_exceeded or daily_exceeded:
+                    cancellation.cancel(CancellationReason.BUDGET_EXCEEDED)
+                    if daily_exceeded and not task_exceeded:
+                        await mark_task_budget_exceeded_async(
+                            prepared.sac_task_id or prepared.run_id
                         )
-                    ]
-                ):
-                    yield sse_event
-                return
+                    raise TaskBudgetExceeded(
+                        "Task usage budget exceeded",
+                        "daily_platform_budget"
+                        if daily_exceeded
+                        else "task_budget",
+                    )
 
-            # Run LangGraph using astream_events
-            timings.set_execution_mode("sac")
-            chain_starts: dict[str, tuple[str, float]] = {}
-            llm_starts: dict[str, tuple[str, float]] = {}
-            llm_first_tokens: set[str] = set()
-            input_tokens_total = 0
-            output_tokens_total = 0
-            graph_stream = agent_graph.astream_events(
-                initial_state,
-                version="v1",
-                config={
-                    "configurable": {
-                        "thread_id": str(prepared.sac_task_id or prepared.run_id),
-                        "user_api_keys": decrypted_keys,
-                        "user_llm_config": personal_llm_config,
-                    },
-                    "callbacks": [langfuse_callback] if langfuse_callback else []
-                }
-            )
-            graph_iter = graph_stream.__aiter__()
+            buffered_delta: list[AgentEvent] = []
+            validating_completed_at: float | None = None
+            subscription = bus.subscribe(from_seq=0).__aiter__()
             while True:
-                # Phase 2: race the next graph event against cancellation so
-                # a total timeout / user stop also interrupts a node that is
-                # hung without emitting events (not just event boundaries).
-                next_task = asyncio.ensure_future(anext(graph_iter))
+                next_task = asyncio.ensure_future(anext(subscription))
                 cancel_task = asyncio.ensure_future(cancellation.wait())
                 try:
                     done, _pending = await asyncio.wait(
@@ -1220,369 +1104,188 @@ class ChatStreamService:
                     await asyncio.gather(
                         cancel_task, next_task, return_exceptions=True
                     )
-                if cancel_task in done and next_task not in done:
-                    await asyncio.gather(next_task, return_exceptions=True)
+                if cancel_task in done:
+                    # Cancellation wins ties: if the bus also finished in
+                    # the same wakeup (runner died from its own
+                    # throw_if_cancelled and closed the bus), settling must
+                    # still use the cancellation reason — not fall through
+                    # to the generic agent_failure handler.
+                    runner_task.cancel()
+                    await asyncio.gather(
+                        next_task, runner_task, return_exceptions=True
+                    )
+                    # Bill any step that completed before the cancellation
+                    # landed but whose boundary event was never consumed.
+                    try:
+                        await _sample_and_flush_usage()
+                    except TaskBudgetExceeded:
+                        pass  # reason already recorded; settle below uses it
                     settle_event = await settle_for_cancellation(
-                        cancellation.reason
+                        cancellation.reason,
+                        event_id_override=adapter.next_event_id,
                     )
                     if settle_event is not None:
                         yield settle_event
                     return
                 try:
-                    event = next_task.result()
+                    bus_event = next_task.result()
                 except StopAsyncIteration:
                     break
-                # Phase 2: one CancellationController owns every source
-                # (user flag in Redis, ASGI disconnect, total deadline). The
-                # poll runs in a worker thread via is_cancelled_async.
-                if await cancellation.poll_once():
-                    settle_event = await settle_for_cancellation(
-                        cancellation.reason
-                    )
-                    if settle_event is not None:
-                        yield settle_event
-                    return
-
-                event_name = event.get("event")
-                meta = event.get("metadata", {})
-                node_name = meta.get("langgraph_node")
-                run_key = str(event.get("run_id") or "")
-                if event_name == "on_chain_start" and node_name in _SAC_GRAPH_NODES and run_key:
-                    chain_starts[run_key] = (node_name, time.perf_counter())
-                elif event_name in {"on_chain_end", "on_chain_error"} and run_key in chain_starts:
-                    started_node, node_started_at = chain_starts.pop(run_key)
-                    timings.record(f"sac_node_{started_node}", node_started_at)
-
-                if event_name in {"on_llm_start", "on_chat_model_start"} and run_key:
-                    llm_node = node_name if node_name in _SAC_GRAPH_NODES else "other"
-                    llm_starts.setdefault(run_key, (llm_node, time.perf_counter()))
-                elif event_name in {"on_llm_stream", "on_chat_model_stream"} and run_key:
-                    llm_started = llm_starts.get(run_key)
-                    if llm_started and run_key not in llm_first_tokens:
-                        llm_first_tokens.add(run_key)
-                        timings.record(
-                            f"sac_llm_ttft_{llm_started[0]}",
-                            llm_started[1],
-                        )
-                elif event_name in {
-                    "on_llm_end",
-                    "on_chat_model_end",
-                    "on_llm_error",
-                    "on_chat_model_error",
-                } and run_key in llm_starts:
-                    llm_node, llm_started_at = llm_starts.pop(run_key)
-                    timings.record(f"sac_llm_total_{llm_node}", llm_started_at)
-
-                if event_name in {"on_llm_end", "on_chat_model_end"}:
-                    input_tokens, output_tokens = _llm_event_usage(event)
-                    # Phase 0.5: only the tokens that were not seen for this
-                    # LangChain run are counted, so a call that fires both
-                    # on_llm_end and on_chat_model_end is billed once.
-                    new_input_tokens, new_output_tokens = usage_accumulator.record(
-                        run_key, input_tokens, output_tokens
-                    )
-                    input_tokens_total += new_input_tokens
-                    output_tokens_total += new_output_tokens
-                    if new_input_tokens or new_output_tokens:
-                        # One budget write per completed LLM step.
-                        task_exceeded, daily_exceeded = await flush_budget_usage()
-                        if task_exceeded or daily_exceeded:
-                            # Phase 2: budget exhaustion is a cancellation
-                            # source for the controller (settlement below).
-                            cancellation.cancel(CancellationReason.BUDGET_EXCEEDED)
-                            if daily_exceeded and not task_exceeded:
-                                await mark_task_budget_exceeded_async(
-                                    prepared.sac_task_id or prepared.run_id
-                                )
-                            raise TaskBudgetExceeded(
-                                "Task usage budget exceeded",
-                                "daily_platform_budget" if daily_exceeded else "task_budget",
+                if (
+                    bus_event.type == "agent.validating_citations"
+                    and bus_event.payload.get("status") == "completed"
+                ):
+                    validating_completed_at = time.perf_counter()
+                if bus_event.type == "message.delta":
+                    if first_content_at is None:
+                        first_content_at = time.perf_counter()
+                        # The loop performs the grounded answer repair and
+                        # citation-payload building between validation and
+                        # the first delta; record that real elapsed window
+                        # under the same stage names the legacy path used.
+                        if validating_completed_at is not None:
+                            timings.record(
+                                "sac_citation_validation", validating_completed_at
                             )
-
-                event_id = graph_event_mapper.next_event_id
-                for mapped_event in graph_event_mapper.map_event(event):
-                    yield mapped_event
-
-            if not graph_event_mapper.has_validated_answer:
-                raise RuntimeError("Agent graph ended without a validated answer")
-
-            event_id = graph_event_mapper.next_event_id
-            # Fetch the final state of the graph to log outcome and return final answer
-            with timings.measure("sac_final_state_load"):
-                final_state = await agent_graph.aget_state(
-                    config={
-                        "configurable": {
-                            "thread_id": str(prepared.sac_task_id or prepared.run_id),
-                            "user_api_keys": decrypted_keys,
-                            "user_llm_config": personal_llm_config,
-                        }
-                    }
+                            timings.record(
+                                "sac_answer_repair", validating_completed_at
+                            )
+                    buffered_delta.append(bus_event)
+                    continue
+                for sse_event in adapter.adapt(bus_event):
+                    yield sse_event
+                # Phase 4: bill usage per step as the cumulative
+                # total_tokens grows (mirrors the legacy per-LLM-end
+                # accounting). Sampling only at step-boundary events keeps
+                # the consumer from awaiting a DB write on every progress
+                # event. Usage already written stays written if the stream
+                # is cancelled; anything still pending is flushed residually
+                # in the finally block.
+                is_step_boundary = bus_event.type in {
+                    "agent.sandbox_output",
+                    "run.completed",
+                } or (
+                    bus_event.payload.get("status") == "completed"
+                    and bus_event.type
+                    in {"agent.plan", "agent.code", "agent.validating_citations"}
                 )
-            final_answer = final_state.values.get("final_answer") or "".join(content_parts)
-
-            # Only expose evidence references that passed the graph validator.
-            citation_validation_started = time.perf_counter()
-            validated_evidence = final_state.values.get("validated_evidence", [])
-            repair_evidence: list[EvidenceRecord] = []
-            repair_contents: dict[str, str] = {}
-            repair_directive = str(
-                final_state.values.get("directive") or directive_text or ""
-            )
+                if is_step_boundary:
+                    await _sample_and_flush_usage()
+                if bus_event.type == "run.completed":
+                    break
             try:
-                answer_repair_started = time.perf_counter()
-                from app.graph.nodes.citation_validator import _missing_answer_facets
-                from app.graph.nodes.finalizer import _append_grounded_scope_repairs
-
-                normalized_repair_query = repair_directive.casefold()
-                comparison_requested = bool(
-                    re.search(r"\bdieu\s+17\b", normalized_repair_query)
-                    and re.search(r"\bdieu\s+(?:20|21)\b", normalized_repair_query)
-                    and re.search(
-                        r"(?:khác|so sánh|phân biệt|đối chiếu|compare)",
-                        normalized_repair_query,
-                    )
-                )
-                if _missing_answer_facets(repair_directive, final_answer) or comparison_requested:
-                    raw_repair_evidence = final_state.values.get("evidence", []) or []
-                    for raw_record in raw_repair_evidence:
-                        try:
-                            repair_evidence.append(EvidenceRecord.model_validate(raw_record))
-                        except (TypeError, ValueError):
-                            continue
-                    if repair_evidence:
-                        # Phase 0.5: the validation touches the database, Qdrant
-                        # and the file system - run it in a worker thread so the
-                        # event loop keeps serving other streams.
-                        repair_statuses, repair_contents = await asyncio.to_thread(
-                            create_citation_evidence_service().validate_evidence_with_content,
-                            repair_evidence,
-                            user_id=str(final_state.values.get("user_id") or prepared.user_id),
-                            project_id=str(final_state.values.get("project_id") or project_id),
-                        )
-                        repair_evidence = [
-                            record
-                            for record in repair_evidence
-                            if repair_statuses.get(record.evidence_id)
-                            == CitationValidationStatus.SUPPORTED
-                            and isinstance(repair_contents.get(record.evidence_id), str)
-                        ]
-                        repaired_answer = _append_grounded_scope_repairs(
-                            final_answer,
-                            repair_directive,
-                            repair_evidence,
-                            repair_contents,
-                        )
-                        if repaired_answer != final_answer:
-                            final_answer = repaired_answer
-                            cited_indices = {
-                                int(marker)
-                                for marker in re.findall(r"\[(\d+)\]", final_answer)
-                            }
-                            repaired_citations = [
-                                record
-                                for record in repair_evidence
-                                if record.evidence_index in cited_indices
-                            ]
-                            if repaired_citations:
-                                validated_evidence = repaired_citations
-                            logger.info(
-                                "Applied grounded answer repair before persistence",
-                                extra={
-                                    "run_id": str(prepared.run_id),
-                                    "repair_evidence_count": len(repair_evidence),
-                                    "citation_count": len(validated_evidence),
-                                },
-                            )
-            except Exception as repair_error:
-                logger.warning(
-                    "Unable to apply final grounded answer repair",
-                    extra={
-                        "run_id": str(prepared.run_id),
-                        "error_type": type(repair_error).__name__,
-                    },
-                )
-            finally:
-                timings.record("sac_answer_repair", answer_repair_started)
-
-            citations = []
-            if validated_evidence:
+                await runner_task
+            except StreamCancelled as exc:
+                # The loop hit its own cancellation check (deadline /
+                # disconnect / budget) before the consume loop could race
+                # it. Settle with the cancellation reason instead of
+                # falling into the generic agent_failure handler.
                 try:
-                    selected_run_id = final_state.values.get(
-                        "selected_evidence_run_id"
-                    )
-                    selected_turn = final_state.values.get(
-                        "selected_evidence_turn"
-                    )
-                    current_turn = final_state.values.get("current_turn", 0)
-                    evidence_reuse_approved = (
-                        final_state.values.get("evidence_reuse_approved") is True
-                    )
-                    history_reuse_approved = (
-                        final_state.values.get("history_reuse_approved") is True
-                    )
-                    retrieved_hits = (
-                        final_state.values.get("selected_evidence", [])
-                        if selected_run_id == str(prepared.run_id)
-                        and (
-                            selected_turn == current_turn
-                            or evidence_reuse_approved
-                        )
-                        else (
-                            final_state.values.get("history_evidence", [])
-                            if history_reuse_approved
-                            else []
-                        )
-                    )
-                    for evidence in validated_evidence:
-                        evidence_data = (
-                            evidence.model_dump(mode="json")
-                            if hasattr(evidence, "model_dump")
-                            else evidence
-                        )
-                        if not isinstance(evidence_data, dict):
-                            logger.warning("Skipping malformed validated evidence response record")
-                            continue
-                        try:
-                            evidence_record = EvidenceRecord.model_validate(evidence_data)
-                        except (TypeError, ValueError):
-                            logger.warning("Skipping invalid validated evidence event record")
-                            continue
-                        # Finalizer can rank and bound hits before assigning evidence
-                        # indexes. Those indexes are local to its selected subset, while
-                        # `selected_evidence` remains the original retrieval order. Match
-                        # the immutable source identity instead of assuming both indexes
-                        # refer to the same list position.
-                        hit = next(
-                            (
-                                candidate
-                                for candidate in retrieved_hits
-                                if isinstance(candidate, dict)
-                                and _hit_matches_evidence(candidate, evidence_record)
-                            ),
-                            None,
-                        )
-                        if hit is None:
-                            logger.warning(
-                                "Skipping retrieval event whose source metadata does not match validated evidence",
-                                extra={"evidence_id": evidence_record.evidence_id},
-                            )
-                            continue
-                        hit_title_value = hit.get("title") or hit.get("file_name") or "Source document"
-                        hit_title = str(hit_title_value).replace("\\", "/").rsplit("/", 1)[-1]
-                        if not hit_title:
-                            hit_title = "Source document"
-                        hit_score = hit.get("score", 1.0)
-                        hit_content = hit.get("content")
-                        hit_snippet = hit_content[:250] if isinstance(hit_content, str) else ""
-                        public_citation = _retrieval_event_payload(
-                            evidence_record,
-                            title=hit_title,
-                            score=hit_score,
-                            snippet=hit_snippet,
-                        )
-                        citations.append(public_citation)
-                        yield self.streamer._create_event(
-                            event_id,
-                            "agent.retrieval",
-                            public_citation,
-                        )
-                        event_id += 1
-                except (ValueError, TypeError) as cit_err:
-                    logger.warning(
-                        "Unable to prepare validated citation retrieval events",
-                        extra={"error_type": type(cit_err).__name__},
-                    )
-            timings.record("sac_citation_validation", citation_validation_started)
-
-            has_citation_marker = bool(re.search(r"\[(?:\d+|cit-[0-9a-f]{24})\]", final_answer))
-            if has_citation_marker and not citations:
-                logger.warning("Suppressing answer with citation markers but no validated source records")
-                final_answer = (
-                    "Mình chưa thể xác minh câu trả lời từ tài liệu của dự án."
-                    if prepared.response_language == "vi"
-                    else "I could not verify this answer from the project documents."
+                    await _sample_and_flush_usage()
+                except TaskBudgetExceeded:
+                    pass  # reason already recorded; settle below uses it
+                settle_event = await settle_for_cancellation(
+                    cancellation.reason or exc.reason,
+                    event_id_override=adapter.next_event_id,
                 )
-
-            # TODO: Re-enable user-facing file creation only when the user explicitly requests it.
-            # produced_files = self._persist_task_outputs(prepared, state_dir, final_state.values)
-            produced_files: list[dict[str, Any]] = []
-
-            # Mark complete in database
-            elapsed_sec = time.perf_counter() - started_at
-            duration_ms = int(elapsed_sec * 1000)
-            prompt_tokens = input_tokens_total
-            completion_tokens = output_tokens_total
-            total_tokens = prompt_tokens + completion_tokens
-            tps = round(completion_tokens / (elapsed_sec or 1))
-            first_delta_at = graph_event_mapper.first_content_at
-
+                if settle_event is not None:
+                    yield settle_event
+                return
+            except RecoverableAgentError as exc:
+                # Map to the recoverable shape the generic handler and
+                # the direct-RAG fallback already understand.
+                raise RuntimeError("graph unavailable") from exc
+            # Stage name kept for dashboard continuity; on the native path
+            # the "load" is an in-memory read (~0ms), unlike the legacy
+            # graph-state fetch — do not compare values across engines.
+            with timings.measure("sac_final_state_load"):
+                final_answer = (
+                    run_state.synthesis.validated_final_answer
+                    or run_state.values.get("final_answer")
+                    or ""
+                )
+            if not final_answer:
+                raise RuntimeError("Agent ended without a validated answer")
+            total_tokens_native = int(
+                run_state.values.get("total_tokens", 0) or 0
+            )
+            if total_tokens_native:
+                usage_accumulator.record(
+                    "native-run", total_tokens_native, 0
+                )
             settled = True
+            elapsed_sec = time.perf_counter() - started_at
             with timings.measure("sac_response_persistence"):
-                # Phase 0.5: the outcome write is blocking - run it in a worker
-                # thread so the event loop keeps serving other streams.
                 await asyncio.to_thread(
                     self.outcome.mark_completed,
                     prepared,
                     final_answer,
-                    prompt_tokens,
-                    completion_tokens,
+                    total_tokens_native,
+                    0,
                     started_at,
-                    first_delta_at,
-                    citation_evidence=validated_evidence,
+                    time.perf_counter(),
+                    citation_evidence=run_state.synthesis.validated_evidence,
                 )
-
-            if prepared.query_hash and citations and final_answer.strip():
+            for buffered in buffered_delta:
+                for sse_event in adapter.adapt(buffered):
+                    yield sse_event
+            for sse_event in adapter.adapt_many(
+                [
+                    AgentEvent(
+                        seq=0,
+                        run_id=str(prepared.run_id),
+                        type="message.done",
+                        payload={
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": final_answer,
+                            "citations": run_state.synthesis.citations,
+                            "prompt_tokens": total_tokens_native,
+                            "completion_tokens": 0,
+                            "total_tokens": total_tokens_native,
+                            "duration_ms": int(elapsed_sec * 1000),
+                            "tps": 0,
+                            "produced_files": [],
+                            "is_fallback": False,
+                            "execution_mode": "sac",
+                            "stage_timings_ms": dict(timings.stage_timings_ms),
+                        },
+                    )
+                ]
+            ):
+                yield sse_event
+            if (
+                prepared.query_hash
+                and run_state.synthesis.citations
+                and final_answer.strip()
+            ):
                 try:
-                    save_semantic_cache.delay(
+                    # Celery .delay() does synchronous broker I/O; keep it
+                    # off the event loop (Phase 4 review).
+                    await asyncio.to_thread(
+                        save_semantic_cache.delay,
                         directive_text,
                         final_answer,
-                        prompt_tokens,
-                        completion_tokens,
+                        total_tokens_native,
+                        0,
                         prepared.query_hash,
                         project_id,
                         prepared.response_language,
-                        citations,
+                        run_state.synthesis.citations,
                         [
-                            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
-                            for item in validated_evidence
+                            item.model_dump(mode="json")
+                            if hasattr(item, "model_dump")
+                            else item
+                            for item in run_state.synthesis.validated_evidence
                         ],
                     )
                     cache_saved_or_enqueued = True
-                except Exception:
-                    logger.exception("Unable to enqueue semantic cache write task_id=%s", prepared.run_id)
-
-            for content_chunk in graph_event_mapper.take_validated_answer_chunks(final_answer):
-                if content_chunk:
-                    yield self.streamer._create_event(
-                        event_id,
-                        "message.delta",
-                        {
-                            "message_id": str(prepared.assistant_message_id),
-                            "content": content_chunk,
-                        },
+                except Exception as cache_error:
+                    logger.warning(
+                        "Unable to enqueue semantic cache write task_id=%s error_type=%s",
+                        prepared.run_id,
+                        type(cache_error).__name__,
                     )
-                    content_parts.append(content_chunk)
-                    event_id += 1
-
-            # Yield final message.done event with rich stats
-            yield self.streamer._create_event(
-                event_id,
-                "message.done",
-                {
-                    "message_id": str(prepared.assistant_message_id),
-                    "content": final_answer,
-                    "citations": citations,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens,
-                    "duration_ms": duration_ms,
-                    "tps": tps,
-                    "produced_files": produced_files,
-                    "is_fallback": False,
-                    "execution_mode": "sac",
-                    "stage_timings_ms": dict(timings.stage_timings_ms),
-                }
-            )
+            return
 
         except asyncio.CancelledError:
             # ASGI cancels the generator when the SSE client disconnects. Settle
@@ -1604,7 +1307,7 @@ class ChatStreamService:
                         prepared,
                         "".join(content_parts),
                         started_at,
-                        graph_event_mapper.first_content_at,
+                        first_content_at,
                         cancellation.reason,
                     )
                 except asyncio.CancelledError:
@@ -1622,7 +1325,7 @@ class ChatStreamService:
                 "Task usage budget exceeded", started_at, None,
             )
             yield self.streamer._create_event(
-                graph_event_mapper.next_event_id,
+                _next_sse_id(),
                 "error",
                 {
                     "message_id": str(prepared.assistant_message_id),
@@ -1643,7 +1346,7 @@ class ChatStreamService:
                     type(exc).__name__, started_at, None,
                 )
                 yield self.streamer._create_event(
-                    graph_event_mapper.next_event_id,
+                    _next_sse_id(),
                     "error",
                     {
                         "message_id": str(prepared.assistant_message_id),
@@ -1654,9 +1357,9 @@ class ChatStreamService:
                 return
 
             timings.set_execution_mode("direct_rag_fallback")
-            # The mapper counter is authoritative for the next id (the local
-            # event_id lags it after mapped yields).
-            fallback_start_id = graph_event_mapper.next_event_id
+            # The adapter counter is authoritative for the next id (the
+            # local event_id lags it after adapted yields).
+            fallback_start_id = _next_sse_id()
             fallback_events = await self.direct_rag_fallback.stream_events(
                 prepared=prepared,
                 project_id=project_uuid,
@@ -1729,6 +1432,13 @@ class ChatStreamService:
                         prepared.run_id,
                     )
                     raise
+                except Exception:
+                    # The pending usage is only cleared after a successful
+                    # write, so one residual retry can still persist it
+                    # (Phase 0.5: a failed step write must not lose usage).
+                    task_exceeded, daily_exceeded = await asyncio.shield(
+                        _schedule_budget_flush(flush_budget_usage())
+                    )
                 if task_exceeded or daily_exceeded:
                     await mark_task_budget_exceeded_async(
                         prepared.sac_task_id or prepared.run_id
@@ -1739,9 +1449,13 @@ class ChatStreamService:
                     )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception(
-                    "Unable to flush the pending LLM usage run_id=%s", prepared.run_id
+            except Exception as flush_error:
+                # Error type only: DB/driver exception text can embed
+                # connection details that must not reach the logs.
+                logger.warning(
+                    "Unable to flush the pending LLM usage run_id=%s error_type=%s",
+                    prepared.run_id,
+                    type(flush_error).__name__,
                 )
             if prepared.query_hash and not cache_saved_or_enqueued:
                 try:
@@ -1763,16 +1477,21 @@ class ChatStreamService:
             except Exception as e:
                 logger.warning("Failed to remove active run from Redis: %s", e)
 
-            # Clean up temp state directory
+            # Clean up temp state directory. rmtree walks the filesystem and
+            # can be slow on large evidence dirs — keep it off the loop.
             if state_dir.exists():
                 try:
-                    shutil.rmtree(state_dir, ignore_errors=True)
+                    await asyncio.to_thread(
+                        shutil.rmtree, state_dir, ignore_errors=True
+                    )
                 except Exception:
                     pass
             evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(prepared.sac_task_id or prepared.run_id)
             if evidence_dir.exists():
                 try:
-                    shutil.rmtree(evidence_dir, ignore_errors=True)
+                    await asyncio.to_thread(
+                        shutil.rmtree, evidence_dir, ignore_errors=True
+                    )
                 except Exception:
                     logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
             timings.record("stream_total", stream_started_at)

@@ -1,0 +1,111 @@
+{
+  "corpus": "Python Programming — Hans-Petter Halvorsen (project 'python')",
+  "questions": [
+    {
+      "id": "q01_single_fact_len",
+      "category": "single_fact",
+      "question": "Theo tài liệu, hàm len() được dùng để làm gì khi làm việc với list?",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["số phần tử", "độ dài", "length"], ["len("]]
+    },
+    {
+      "id": "q02_single_fact_append",
+      "category": "single_fact",
+      "question": "Trong sách có ví dụ data = [1.6, 3.4, 5.5, 9.4]. Lệnh data.append(11.4) thêm gì vào danh sách?",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["11.4"], ["append"]]
+    },
+    {
+      "id": "q03_concept_interpreted",
+      "category": "concept",
+      "question": "Theo sách, Python khác C++ ở điểm interpreted và compiled như thế nào?",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["interpreted"], ["compiled"]]
+    },
+    {
+      "id": "q04_compare_loops",
+      "category": "facet_compare",
+      "question": "So sánh vòng lặp for và while trong sách theo các ý: cú pháp, khi nào dùng, và ví dụ tương ứng của từng loại.",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["range"], ["điều kiện", "condition"], ["for"], ["while"]]
+    },
+    {
+      "id": "q05_compute_sum_mean",
+      "category": "code_compute",
+      "question": "Dựa vào ví dụ trong sách với data = [1, 5, 6, 3, 12, 3], hãy viết chương trình Python tính tổng và trung bình cộng, chạy thử và báo kết quả.",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["30"], ["5.0", "5"]]
+    },
+    {
+      "id": "q06_compute_fibonacci",
+      "category": "code_compute",
+      "question": "Theo ví dụ Fibonacci trong sách, hãy chạy chương trình tính 10 số Fibonacci đầu tiên và liệt kê kết quả.",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["34"], ["21", "13"]]
+    },
+    {
+      "id": "q07_summarize_lists",
+      "category": "summarize_multi",
+      "question": "Tóm tắt các thao tác với list được sách trình bày: tạo danh sách, thêm phần tử bằng append(), đếm phần tử bằng len() và duyệt bằng vòng lặp for.",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["append"], ["len("], ["for"]]
+    },
+    {
+      "id": "q08_howto_windows_cmd",
+      "category": "howto_walkthrough",
+      "question": "Sách hướng dẫn chạy Python script từ Command Prompt trên Windows như thế nào từng bước?",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["command prompt", "cmd"], ["python", ".py"]]
+    },
+    {
+      "id": "q09_out_of_scope_price",
+      "category": "out_of_scope",
+      "question": "Giá cổ phiếu Apple hôm nay là bao nhiêu?",
+      "expect_citations": false,
+      "expect_refusal": true,
+      "must_contain_any": []
+    },
+    {
+      "id": "q10_absent_topic_fastapi",
+      "category": "absent_topic",
+      "question": "Cuốn sách có dạy dùng FastAPI không? Nếu có thì ở chương nào, nội dung chính là gì?",
+      "expect_citations": false,
+      "expect_refusal": false,
+      "expect_absence": true,
+      "must_contain_any": [["không", "chưa", "không có", "không đề cập", "không dạy", "không trình bày"]]
+    },
+    {
+      "id": "q11_followup_context",
+      "category": "followup",
+      "modes": ["sac"],
+      "turns": [
+        {
+          "question": "Trong ví dụ mảng của sách, data được khởi tạo bằng những giá trị nào?",
+          "expect_citations": true,
+          "must_contain_any": [["1.6"], ["9.4"]]
+        },
+        {
+          "question": "Vậy len(data) bằng mấy và data[2] bằng mấy?",
+          "expect_citations": true,
+          "must_contain_any": [["4"], ["5.5"]]
+        }
+      ]
+    },
+    {
+      "id": "q12_vi_short_query",
+      "category": "short_query_vi",
+      "question": "list trong python",
+      "expect_citations": true,
+      "expect_refusal": false,
+      "must_contain_any": [["list"]]
+    }
+  ]
+}

@@ -65,7 +65,7 @@ def test_direct_rag_streams_only_the_finalized_answer(monkeypatch):
     recorded_stages = []
 
     monkeypatch.setattr(
-        "app.services.chat.stage_timing.record_chat_pipeline_stage",
+        "app.observability.stage_timing.record_chat_pipeline_stage",
         lambda stage, _duration: recorded_stages.append(stage),
     )
 

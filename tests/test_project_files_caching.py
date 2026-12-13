@@ -5,14 +5,14 @@ from unittest.mock import MagicMock, patch, AsyncMock
 from datetime import datetime
 from pathlib import Path
 
-from app.graph.nodes.finalizer import finalizer_node
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.finalizer import finalizer_node
+from app.services.agent.steps.agent_state import AgentState
 from app.shared.enums import StopReason
 from app.models.document import Document
 from app.services.document.document_service import DocumentService
 from app.schemas.dto.document import DocumentCreate, DocumentUpdate
 from app.guardrails.router import check_query_relevance
-from app.graph.nodes.executor import executor_node
+from app.services.agent.steps.executor import executor_node
 from app.guardrails.sandbox import SandboxExecutor
 from app.sdk.low_level.retrieval import retrieve
 
@@ -28,8 +28,8 @@ def mock_redis():
 
 @pytest.mark.anyio
 @patch("app.services.core.redis_service.redis_cache_service")
-@patch("app.graph.nodes.finalizer.SessionLocal")
-@patch("app.graph.nodes.finalizer.get_llm_client")
+@patch("app.services.agent.steps.finalizer.SessionLocal")
+@patch("app.services.agent.steps.finalizer.get_llm_client")
 async def test_finalizer_cache_miss_populates_redis(
     mock_llm_client, mock_session_local, mock_redis_service, mock_redis
 ):
@@ -88,7 +88,7 @@ async def test_finalizer_cache_miss_populates_redis(
 
 @pytest.mark.anyio
 @patch("app.services.core.redis_service.redis_cache_service")
-@patch("app.graph.nodes.finalizer.SessionLocal")
+@patch("app.services.agent.steps.finalizer.SessionLocal")
 async def test_finalizer_cache_hit_bypasses_db(
     mock_session_local, mock_redis_service, mock_redis
 ):
@@ -203,8 +203,8 @@ def test_document_service_invalidates_cache(mock_redis_service):
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.executor.SandboxExecutor")
-@patch("app.graph.nodes.executor.validate_code")
+@patch("app.services.agent.steps.executor.SandboxExecutor")
+@patch("app.services.agent.steps.executor.validate_code")
 async def test_executor_node_propagates_project_id(mock_validate, mock_executor_class):
     mock_validate.return_value = []
     mock_executor_inst = MagicMock()

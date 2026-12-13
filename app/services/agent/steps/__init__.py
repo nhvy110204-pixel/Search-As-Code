@@ -1,7 +1,8 @@
-"""Pure step helpers extracted from the LangGraph nodes (Phase 3).
+"""Agent step services (Phase 4: the only chat runtime steps).
 
-Canonical implementations live here; the LangGraph nodes re-import them so
-both engines share exactly one implementation of each helper.
+Canonical implementations live here — the pure helpers plus the step
+functions the native loop orchestrates — so there is exactly one
+implementation of each step.
 """
 from __future__ import annotations
 

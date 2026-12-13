@@ -110,7 +110,7 @@ asyncio.run(run())
 
 @pytest.mark.anyio
 async def test_executor_node_success(tmp_path):
-    from app.graph.nodes.executor import executor_node
+    from app.services.agent.steps.executor import executor_node
     import uuid
     
     state = {

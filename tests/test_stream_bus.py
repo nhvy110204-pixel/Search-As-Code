@@ -9,6 +9,28 @@ from app.services.agent.runtime.stream_bus import StreamBus
 
 
 @pytest.mark.anyio
+async def test_publish_fails_fast_when_subscriber_queue_is_full():
+    """Backpressure: a wedged consumer surfaces as RuntimeError instead of
+    unbounded memory growth (Phase 4 review)."""
+    bus = StreamBus(run_id="run-overflow", max_subscriber_queue=2)
+
+    async def collect():
+        return [event async for event in bus.subscribe(from_seq=0)]
+
+    consumer = asyncio.create_task(collect())
+    await asyncio.sleep(0.01)  # let the subscriber register its queue
+
+    bus.publish("e1", {})
+    bus.publish("e2", {})
+    with pytest.raises(RuntimeError, match="consumer too slow"):
+        bus.publish("e3", {})
+
+    consumer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+
+
+@pytest.mark.anyio
 async def test_seq_is_monotonic_and_payloads_roundtrip():
     bus = StreamBus(run_id="run-1")
     first = bus.publish("agent.plan", {"status": "started"})

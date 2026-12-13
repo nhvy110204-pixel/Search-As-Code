@@ -2,10 +2,12 @@ import ast
 import json
 import logging
 import math
+import re
 from pathlib import Path
 from app.config.settings import settings
-from app.graph.evidence_io import EvidenceArtifactLoad, load_turn_evidence
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.citation_support import numbers_in_text
+from app.services.agent.steps.evidence_io import EvidenceArtifactLoad, load_turn_evidence
+from app.services.agent.steps.agent_state import AgentState
 from app.shared.enums import StopReason
 
 logger = logging.getLogger(__name__)
@@ -223,6 +225,7 @@ async def execution_validator_node(state: AgentState) -> dict:
         retrieval_score = sum(scores) / len(scores) if scores else 0.0
         max_retrieval_score = max(scores) if scores else 0.0
 
+    signal_declared_complete = False
     if workspace_dir:
         completion_file = Path(workspace_dir) / "completion_signal.json"
         if completion_file.exists():
@@ -247,6 +250,7 @@ async def execution_validator_node(state: AgentState) -> dict:
                     else:
                         if "is_complete" in signal:
                             is_complete = bool(signal["is_complete"])
+                            signal_declared_complete = is_complete
 
     # Self-graded completion signals are not trusted over measured retrieval
     # quality: generated code routinely claims coverage/confidence 1.0 even
@@ -280,6 +284,40 @@ async def execution_validator_node(state: AgentState) -> dict:
             stagnation_counter += 1
         else:
             stagnation_counter = 0
+
+    # Compute completion (Phase 4 review): a turn that answered by running
+    # code over input data grounded in the directive/history — with no
+    # retrieval call — produces proof in its stdout, not in evidence hits.
+    # Without this path the loop stagnates and refuses even when the
+    # computed result is sitting in the sandbox output. Eligibility is
+    # deliberately narrow: stdout must be non-empty and every numeric
+    # literal in the code must be grounded in the directive, the
+    # conversation history, or retrieved evidence. The model's own
+    # completion_signal is deliberately NOT required: it is self-reported
+    # either way, while stdout is executed fact (benchmark q05: correct
+    # stdout, no signal file, still refused). A computation over invented
+    # inputs remains ineligible and goes through evidence validation
+    # (and refusal) as before.
+    _ = signal_declared_complete
+    compute_completed = False
+    compute_stdout = ""
+    if (
+        artifact_result.status == "missing"
+        and not _contains_retrieval_call(code)
+        and str(latest_turn.get("stdout") or "").strip()
+        and _compute_inputs_grounded(code, state)
+    ):
+        compute_completed = True
+        compute_stdout = str(latest_turn.get("stdout") or "")
+        coverage_score = 1.0
+        confidence_score = 0.9
+        is_complete = True
+        stop_reason = StopReason.COMPLETED
+        stagnation_counter = 0
+        logger.info(
+            "Compute completion accepted (Turn %d): executed stdout is the proof artifact",
+            current_turn,
+        )
 
     if artifact_result.status == "empty":
         is_complete = True
@@ -331,7 +369,79 @@ async def execution_validator_node(state: AgentState) -> dict:
         "stagnation_counter": stagnation_counter,
         "is_complete": is_complete,
         "stop_reason": stop_reason,
+        "compute_completed": compute_completed,
+        "compute_turn": current_turn if compute_completed else 0,
+        "compute_stdout": compute_stdout if compute_completed else "",
+        "compute_code": code if compute_completed else "",
     }
+
+
+def _numeric_literals(code: str) -> list[float]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    values: list[float] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+        ):
+            values.append(float(node.value))
+    return values
+
+
+def _compute_string_data_grounded(code: str, corpus_text: str) -> bool:
+    """String literals used as data (elements of list/tuple/set literals or
+    dict values) must appear in the grounded corpus. Print labels and other
+    cosmetic strings are excluded — they are output formatting, not input
+    data (Phase 4 review P2: numeric-only grounding let invented text data
+    slip through)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    corpus_lower = (corpus_text or "").casefold()
+    data_strings: list[str] = []
+    for node in ast.walk(tree):
+        candidates: list[ast.AST] = []
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            candidates = list(node.elts)
+        elif isinstance(node, ast.Dict):
+            candidates = list(node.values)
+        for candidate in candidates:
+            if (
+                isinstance(candidate, ast.Constant)
+                and isinstance(candidate.value, str)
+                and len(candidate.value.strip()) >= 2
+            ):
+                data_strings.append(candidate.value)
+    return all(s.casefold() in corpus_lower for s in data_strings)
+
+
+def _compute_inputs_grounded(code: str, state: AgentState) -> bool:
+    """Every non-trivial numeric literal — and every data string literal —
+    in the compute code must appear in the directive, the conversation
+    history, or retrieved evidence. Computation over input data the model
+    invented is not eligible for compute completion. Code with no numeric
+    literals (no grounded data at all) is likewise ineligible: retrieval
+    remains the path."""
+    literals = [v for v in _numeric_literals(code) if v not in (0.0, 1.0)]
+    if not literals:
+        return False
+    corpus_parts = [str(state.get("directive") or "")]
+    for item in state.get("conversation_history") or []:
+        if isinstance(item, dict):
+            corpus_parts.append(str(item.get("content") or ""))
+    for hit in state.get("selected_evidence") or []:
+        if isinstance(hit, dict):
+            corpus_parts.append(str(hit.get("content") or ""))
+    corpus_text = "\n".join(corpus_parts)
+    grounded_numbers = numbers_in_text(corpus_text)
+    if not all(round(v, 6) in grounded_numbers for v in literals):
+        return False
+    return _compute_string_data_grounded(code, corpus_text)
 
 
 def _contains_retrieval_call(code: str) -> bool:

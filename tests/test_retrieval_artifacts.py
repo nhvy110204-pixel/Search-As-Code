@@ -3,8 +3,8 @@ from uuid import uuid4
 
 import pytest
 
-from app.graph.evidence_io import load_turn_evidence
-from app.graph.nodes.execution_validator import execution_validator_node
+from app.services.agent.steps.evidence_io import load_turn_evidence
+from app.services.agent.steps.execution_validator import execution_validator_node
 from app.sdk.low_level.retrieval import RetrievalProviderError, retrieve
 from app.shared.enums import StopReason
 from app.shared.retrieval_artifacts import (

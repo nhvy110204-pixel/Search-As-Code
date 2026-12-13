@@ -1,7 +1,12 @@
 """Golden SSE contract test for the public chat streaming API.
 
-This test locks the public SSE transcript so that later refactors (notably the
-Phase 4 removal of LangGraph) cannot silently change the client contract.
+This test locks the public SSE transcript so that refactors cannot silently
+change the client contract. Phase 4 removed the legacy graph engine; the
+snapshot fixture (``tests/fixtures/sse/sac_success.json``) is unchanged and
+this harness now drives the same scripted scenario through the native
+loop's step host instead of legacy graph lifecycle events. The parity
+proof that both engines produced this transcript lives in
+``tests/test_parity_native_langgraph.py`` (Phase 4, pre-cleanup run).
 
 Snapshot rules (deliberately narrow):
 * Timestamps, durations, run/message/document identifiers, and absolute token
@@ -17,12 +22,13 @@ import os
 import re
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.source import EvidenceRecord
+from app.services.agent.runtime.loop import AgentLoopRunner
 from app.services.chat.stream import ChatStreamService
 
 SNAPSHOT_DIR = Path(__file__).parent / "fixtures" / "sse"
@@ -46,12 +52,12 @@ class MockRedis:
     def exists(self, key):
         return 1 if key in self.store else 0
 
-    def delete(self, key):
-        return self.store.pop(key, None)
-
     def setex(self, key, ttl, value):
         self.store[key] = value
         return True
+
+    def delete(self, key):
+        return self.store.pop(key, None)
 
 
 def _normalize(value):
@@ -174,166 +180,136 @@ def _prepared(run_id: uuid.UUID, *, messages=None) -> PreparedChatStream:
     )
 
 
-def _success_graph_events():
-    """LangGraph lifecycle events for a successful, citation-validated run."""
-    from langchain_core.messages import AIMessage
+class ScriptedHost:
+    """Native step host replaying the golden citation scenario.
 
-    async def generator(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {"output": {"messages": [AIMessage(content="Planning to search.")]}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"chunk": "Internal reasoning that must not leak"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"output": {"_pending_code": "print('Code')"}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {"output": {"turns": [{"stdout": "Output", "stderr": "", "returncode": 0}]}},
-        }
-        # First draft fails citation validation and is discarded.
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Unverified draft [2]"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"output": {"final_answer": "Unverified draft [2]"}},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": ["2"], "citation_retry_counter": 1}},
-        }
-        # Second draft passes citation validation.
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Final "},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "response "},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "[1]"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"output": {"final_answer": "Final response [1]"}},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": None, "final_answer": "Final response [1]"}},
+    ``drafts`` are returned by the finalizer in order (the last one repeats);
+    the first ``fail_validation_times`` citation validations fail.
+    """
+
+    def __init__(self, drafts, *, fail_validation_times=0):
+        self.document_id = uuid.uuid4()
+        self.chunk_id = uuid.uuid4()
+        self.record = EvidenceRecord(
+            evidence_id="cit-" + "a" * 24,
+            evidence_index=1,
+            document_id=self.document_id,
+            chunk_id=self.chunk_id,
+            source_digest="b" * 64,
+            page_index=0,
+            page_number=1,
+            parser_signature="phase8-test-parser",
+            preview_url=(
+                f"/api/v1/source-preview/documents/{self.document_id}/pages/0"
+                f"?source_digest={'b' * 64}"
+            ),
+        )
+        self._drafts = list(drafts)
+        self._fail_validation_times = fail_validation_times
+        self.finalizer_calls = 0
+        self.validator_calls = 0
+
+    def _hit(self) -> dict:
+        return {
+            "title": r"C:\private\document.pdf",
+            "content": "Validated source text sk-abcdefghijklmnop",
+            "score": 0.9,
+            "file_path": r"C:\private\document.pdf",
+            "metadata": {
+                "storage_path": r"C:\private\document.pdf",
+                "document_id": str(self.document_id),
+                "chunk_id": str(self.chunk_id),
+                "source_digest": "b" * 64,
+                "page_index": 0,
+                "crop": None,
+                "parser_signature": "phase8-test-parser",
+            },
         }
 
-    return generator
+    async def planner(self, state, config=None):
+        return {}
 
+    async def reasoner(self, state, config=None):
+        return {"_pending_code": "print('Code')"}
 
-def _final_state(run_id: uuid.UUID, document_id: uuid.UUID, chunk_id: uuid.UUID):
-    state = MagicMock()
-    state.values = {
-        "final_answer": "Final response [1]",
-        "total_tokens": 150,
-        "current_turn": 1,
-        "selected_evidence_run_id": str(run_id),
-        "selected_evidence_turn": 1,
-        "selected_evidence": [
-            {
-                "title": r"C:\private\document.pdf",
-                "content": "Validated source text sk-abcdefghijklmnop",
-                "score": 0.9,
-                "file_path": r"C:\private\document.pdf",
-                "metadata": {
-                    "storage_path": r"C:\private\document.pdf",
-                    "document_id": str(document_id),
-                    "chunk_id": str(chunk_id),
-                    "source_digest": "b" * 64,
-                    "page_index": 0,
-                    "crop": None,
-                    "parser_signature": "phase8-test-parser",
-                },
+    async def executor(self, state, config=None):
+        return {
+            "turns": [
+                {
+                    "turn_number": 1,
+                    "generated_code": "print('Code')",
+                    "stdout": "Output",
+                    "stderr": "",
+                    "returncode": 0,
+                    "sdk_calls": 0,
+                    "state_files": [],
+                    "action_summary": "run",
+                    "outcome_summary": "ok",
+                }
+            ],
+            "turn_summaries": [{"turn": 1, "action": "run", "outcome": "ok"}],
+            "current_turn": 1,
+            "execution_status": "completed",
+            "selected_evidence": [self._hit()],
+            "selected_evidence_run_id": str(state.get("task_id")),
+            "selected_evidence_turn": 1,
+            "retrieval_artifact_status": "loaded",
+            "state_files": [],
+        }
+
+    async def execution_validator(self, state, config=None):
+        return {}
+
+    async def observer(self, state, config=None):
+        return {"is_complete": True, "stop_reason": "completed"}
+
+    async def finalizer(self, state, config=None):
+        draft = self._drafts[min(self.finalizer_calls, len(self._drafts) - 1)]
+        self.finalizer_calls += 1
+        return {"final_answer": draft}
+
+    async def citation_validator(self, state, config=None):
+        self.validator_calls += 1
+        if self.validator_calls <= self._fail_validation_times:
+            return {
+                "unverified_claims": ["2"],
+                "citation_retry_counter": self.validator_calls,
+                "final_answer": state.get("final_answer"),
             }
-        ],
-        "evidence_reuse_approved": False,
-        "validated_evidence": [
-            EvidenceRecord(
-                evidence_id="cit-" + "a" * 24,
-                evidence_index=1,
-                document_id=document_id,
-                chunk_id=chunk_id,
-                source_digest="b" * 64,
-                page_index=0,
-                page_number=1,
-                parser_signature="phase8-test-parser",
-                preview_url=(
-                    f"/api/v1/source-preview/documents/{document_id}/pages/0"
-                    f"?source_digest={'b' * 64}"
-                ),
-            )
-        ],
-    }
-    return state
+        return {
+            "unverified_claims": None,
+            "validated_evidence": [self.record],
+            "final_answer": state.get("final_answer"),
+        }
+
+    async def memory_extractor(self, state, config=None):
+        return {}
+
+
+def _install_host(monkeypatch, host: ScriptedHost):
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
+
+    monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
+
+
+def _success_host() -> ScriptedHost:
+    return ScriptedHost(
+        ["Unverified draft [2]", "Final response [1]"],
+        fail_validation_times=1,
+    )
 
 
 @pytest.mark.anyio
 async def test_sse_contract_matches_golden_snapshot(tmp_path, monkeypatch):
     run_id = uuid.uuid4()
-    document_id = uuid.uuid4()
-    chunk_id = uuid.uuid4()
     project_id = uuid.uuid4()
 
     service = _build_service(tmp_path, monkeypatch, project_id)
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, _success_host())
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_success_graph_events(),
-    ), patch(
-        "app.graph.graphs.agent_graph.agent_graph.aget_state",
-        new=AsyncMock(return_value=_final_state(run_id, document_id, chunk_id)),
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     assert events, "the stream must emit at least one event"
 
@@ -414,21 +390,13 @@ async def test_sse_contract_matches_golden_snapshot(tmp_path, monkeypatch):
 @pytest.mark.anyio
 async def test_no_message_delta_before_citation_validation_passes(tmp_path, monkeypatch):
     run_id = uuid.uuid4()
-    document_id = uuid.uuid4()
-    chunk_id = uuid.uuid4()
     project_id = uuid.uuid4()
 
     service = _build_service(tmp_path, monkeypatch, project_id)
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, _success_host())
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_success_graph_events(),
-    ), patch(
-        "app.graph.graphs.agent_graph.agent_graph.aget_state",
-        new=AsyncMock(return_value=_final_state(run_id, document_id, chunk_id)),
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     event_types = _event_types(events)
     validated_index = max(
@@ -454,177 +422,63 @@ async def test_no_message_delta_before_citation_validation_passes(tmp_path, monk
 
 
 @pytest.mark.anyio
-async def test_citation_failure_once_emits_no_delta_and_ends_in_error(
+async def test_citation_failure_never_streams_unverified_draft(
     tmp_path, monkeypatch
 ):
-    """One citation failure retries the finalizer; the failed draft never streams."""
-    from langchain_core.messages import AIMessage
-
-    async def generator(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {"output": {"messages": [AIMessage(content="Planning.")]}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"output": {"_pending_code": "print('Code')"}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {"output": {"turns": [{"stdout": "Output", "stderr": "", "returncode": 0}]}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Draft with bad citation [9]"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"output": {"final_answer": "Draft with bad citation [9]"}},
-        }
-        # Citation validation fails and the graph stops without a validated answer.
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": ["9"], "citation_retry_counter": 1}},
-        }
-
+    """Validation always fails: the draft never streams; the run settles
+    safely exactly once (safe-refusal done or terminal error)."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _build_service(tmp_path, monkeypatch, project_id)
     prepared = _prepared(run_id)
+    _install_host(
+        monkeypatch,
+        ScriptedHost(["Draft with bad citation [9]"], fail_validation_times=99),
+    )
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=generator,
-    ), patch(
-        "app.graph.graphs.agent_graph.agent_graph.aget_state",
-        new=AsyncMock(return_value=_final_state(run_id, uuid.uuid4(), uuid.uuid4())),
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     event_types = _event_types(events)
-    assert "message.delta" not in event_types, (
-        "an unvalidated draft must never be streamed to the client"
+    serialized = json.dumps([json.loads(event["data"]) for event in events])
+    assert "Draft with bad citation" not in serialized
+    assert event_types[-1] in {"error", "message.done"}
+
+    settlements = (
+        service.outcome.mark_failed.call_count
+        + service.outcome.mark_completed.call_count
     )
-    assert event_types[-1] == "error"
-    assert "Draft with bad citation [9]" not in json.dumps(
-        [json.loads(event["data"]) for event in events]
-    )
-    service.outcome.mark_failed.assert_called_once()
+    assert settlements == 1, "the run must settle exactly once"
+
+    if event_types[-1] == "error":
+        assert "message.delta" not in event_types
+        service.outcome.mark_failed.assert_called_once()
+    else:
+        done_payload = json.loads(events[-1]["data"])
+        assert done_payload["citations"] == []
+        streamed = "".join(
+            json.loads(event["data"])["content"]
+            for event in events
+            if event["event"] == "message.delta"
+        )
+        assert streamed == done_payload["content"]
+        service.outcome.mark_completed.assert_called_once()
 
 
 @pytest.mark.anyio
 async def test_citation_failure_twice_yields_safe_refusal_or_partial_answer(
     tmp_path, monkeypatch
 ):
-    """After two citation failures the client gets a safe, non-leaking answer."""
-    from langchain_core.messages import AIMessage
-
-    async def generator(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {"output": {"messages": [AIMessage(content="Planning.")]}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"output": {"_pending_code": "print('Code')"}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {"output": {"turns": [{"stdout": "Output", "stderr": "", "returncode": 0}]}},
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {},
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Unsupported claim [7]"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"output": {"final_answer": "Unsupported claim [7]"}},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": ["7"], "citation_retry_counter": 2}},
-        }
-
+    """After repeated citation failures the client gets a safe answer."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _build_service(tmp_path, monkeypatch, project_id)
     prepared = _prepared(run_id)
+    _install_host(
+        monkeypatch,
+        ScriptedHost(["Unsupported claim [7]"], fail_validation_times=99),
+    )
 
-    state = MagicMock()
-    state.values = {
-        "final_answer": (
-            "Chưa thể đưa ra câu trả lời đã kiểm chứng vì các nhận định không gắn được "
-            "với trích dẫn phù hợp trong tài liệu."
-        ),
-        "total_tokens": 90,
-        "current_turn": 1,
-        "selected_evidence_run_id": str(run_id),
-        "selected_evidence_turn": 1,
-        "selected_evidence": [],
-        "evidence_reuse_approved": False,
-        "validated_evidence": [],
-    }
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=generator,
-    ), patch(
-        "app.graph.graphs.agent_graph.agent_graph.aget_state",
-        new=AsyncMock(return_value=state),
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     event_types = _event_types(events)
     serialized = json.dumps([json.loads(event["data"]) for event in events])

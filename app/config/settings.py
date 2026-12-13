@@ -1,7 +1,10 @@
 from functools import lru_cache
+import logging
 import os
 from pathlib import Path
 from typing import Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 from cryptography.fernet import Fernet
 from pydantic import ConfigDict, field_validator, model_validator
@@ -134,10 +137,10 @@ class Settings(BaseSettings):
     RERANKER_CACHE_SIZE: int = 2
 
     # Chat streaming
-    # Phase 3: agent engine selection. "langgraph" remains the default and
-    # the fallback if anything native goes wrong; "native" runs the
-    # AgentLoopRunner + StreamBus path in parallel behind this flag.
-    AGENT_RUNTIME_ENGINE: Literal["langgraph", "native"] = "langgraph"
+    # Phase 4: the native AgentLoopRunner + StreamBus path is the only
+    # engine. The setting is retained (default "native") so existing
+    # deployments keep validating; any other value is ignored.
+    AGENT_RUNTIME_ENGINE: str = "native"
     CHAT_MODEL_NAME: str = "gpt-4o-mini"
     CHAT_MAX_INPUT_CHARS: int = 12000
     CHAT_HISTORY_LIMIT: int = 30
@@ -250,11 +253,6 @@ class Settings(BaseSettings):
     LLM_RETRY_BASE_DELAY_SECONDS: float = 0.5
     LLM_RETRY_MAX_DELAY_SECONDS: float = 30.0
 
-    # Deprecated (Phase 1): the LiteLLM proxy is no longer used by any code
-    # path in app/. Kept only so existing environment files keep validating
-    # at startup; remove in Phase 4 together with the proxy deployment.
-    LITELLM_PROXY_URL: Optional[str] = None
-    LITELLM_PROXY_KEY: Optional[str] = None
     ENCRYPTION_KEY: Optional[str] = None
 
     @field_validator("PLATFORM_API_KEYS", mode="before")
@@ -287,6 +285,19 @@ class Settings(BaseSettings):
                 raise ValueError("PLATFORM_FALLBACK_ROUTES must be a JSON list")
             return parsed
         return value
+
+    @model_validator(mode="after")
+    def warn_on_legacy_engine_value(self):
+        # Phase 4 review: the legacy engine no longer exists, so a stale
+        # env value naming it must not silently look like a rollback.
+        if str(self.AGENT_RUNTIME_ENGINE).strip().lower() != "native":
+            logger.warning(
+                "AGENT_RUNTIME_ENGINE=%r is ignored since Phase 4; the "
+                "native agent loop is the only engine. Rollback requires "
+                "reverting the Phase 4 commit (see docs/CANARY_RUNBOOK.md).",
+                self.AGENT_RUNTIME_ENGINE,
+            )
+        return self
 
     @model_validator(mode="after")
     def require_independent_production_encryption_key(self):

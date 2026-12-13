@@ -4,7 +4,6 @@ import uuid
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 
-from langfuse.langchain import CallbackHandler
 from langfuse import Langfuse
 
 from app.config.settings import settings
@@ -22,6 +21,12 @@ logger = logging.getLogger(__name__)
 # would lose the SDK operation spans.
 _PENDING_FLUSH_TASKS: set[asyncio.Task] = set()
 
+# Process-local registry of explicit clients, keyed by (public_key, host):
+# constructing a Langfuse client per stream churns the SDK's global client
+# registry, so each distinct configuration is built exactly once. Keys are
+# never logged; the dict holds client objects only.
+_LANGFUSE_CLIENTS: dict[tuple[str, str], Any] = {}
+
 
 def get_langfuse_callback(
     user_id: Optional[uuid.UUID] = None,
@@ -29,9 +34,14 @@ def get_langfuse_callback(
     trace_id: Optional[uuid.UUID] = None,
     project_id: Optional[uuid.UUID] = None,
     assistant_message_id: Optional[uuid.UUID] = None
-) -> Optional[CallbackHandler]:
+) -> None:
     """
-    Get a configured Langfuse CallbackHandler for LangChain / LangGraph.
+    Register the explicit Langfuse client for this process (Phase 4).
+
+    The langchain callback integration was removed together with the
+    legacy graph engine; observability now flows through the explicit
+    client here plus the TelemetryRecorder step spans, so this accessor
+    intentionally returns None (callers pass no langchain callbacks).
     """
     if not settings.LANGFUSE_ENABLED:
         return None
@@ -40,59 +50,22 @@ def get_langfuse_callback(
         logger.warning("Langfuse is enabled but public_key or secret_key is missing.")
         return None
 
+    cache_key = (settings.LANGFUSE_PUBLIC_KEY, settings.LANGFUSE_HOST or "")
+    if cache_key in _LANGFUSE_CLIENTS:
+        return None
+
     try:
         # Phase 2b: explicit client only — never mutate os.environ (the
         # process environment is shared with sandbox subprocess plumbing).
-        # Current Langfuse SDKs register an explicit Langfuse client per
-        # public key; CallbackHandler then resolves it via get_client.
-        Langfuse(
+        client = Langfuse(
             public_key=settings.LANGFUSE_PUBLIC_KEY,
             secret_key=settings.LANGFUSE_SECRET_KEY,
             host=settings.LANGFUSE_HOST,
         )
-        # Langfuse trace ids must be 32 lowercase hex chars (UUID without
-        # dashes); dashed UUIDs are rejected by the SDK.
-        langfuse_trace_id = (
-            trace_id.hex
-            if hasattr(trace_id, "hex")
-            else str(trace_id).replace("-", "")
-        ) if trace_id else None
-        try:
-            handler = CallbackHandler(
-                public_key=settings.LANGFUSE_PUBLIC_KEY,
-                trace_context=(
-                    {"trace_id": langfuse_trace_id} if langfuse_trace_id else None
-                ),
-            )
-        except TypeError:
-            # Older LangchainCallbackHandler builds accept the legacy
-            # explicit kwargs instead of trace_context.
-            handler = CallbackHandler(
-                public_key=settings.LANGFUSE_PUBLIC_KEY,
-                secret_key=settings.LANGFUSE_SECRET_KEY,
-                host=settings.LANGFUSE_HOST,
-                user_id=str(user_id) if user_id else None,
-                session_id=str(session_id) if session_id else None,
-                trace_id=langfuse_trace_id,
-            )
-
-        # Add metadata attributes (older handlers expose .trace; newer
-        # builds may not — metadata is best-effort there).
-        if getattr(handler, "trace", None):
-            handler.trace.update(
-                metadata={
-                    "run_id": str(trace_id) if trace_id else None,
-                    "thread_id": str(session_id) if session_id else None,
-                    "project_id": str(project_id) if project_id else None,
-                    "assistant_message_id": str(assistant_message_id) if assistant_message_id else None,
-                }
-            )
-        else:
-            logger.warning("Langfuse handler.trace is None, metadata not set")
-        
-        return handler
+        _LANGFUSE_CLIENTS[cache_key] = client
+        return None
     except Exception as e:
-        logger.error(f"Failed to initialize Langfuse CallbackHandler: {e}", exc_info=True)
+        logger.error(f"Failed to initialize Langfuse client: {e}", exc_info=True)
         return None
 
 

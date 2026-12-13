@@ -19,32 +19,10 @@ from app.services.chat.stream_state import stream_state_manager
 
 logger = logging.getLogger(__name__)
 
-_THINK_BLOCK_PATTERN = re.compile(
-    r"<think\b[^>]*>.*?</think\s*>|<think\b[^>]*>.*\Z",
-    flags=re.IGNORECASE | re.DOTALL,
+from app.shared.text_content import (  # noqa: F401  (re-exported for compatibility)
+    extract_text_content,
+    sanitize_user_facing_content,
 )
-
-
-def extract_text_content(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(
-            part.get("text", "")
-            for part in content
-            if isinstance(part, dict)
-            and part.get("type") in {None, "text", "output_text"}
-            and isinstance(part.get("text"), str)
-        )
-    return ""
-
-
-def sanitize_user_facing_content(content: str) -> str:
-    """Remove explicitly tagged private reasoning from assistant output."""
-    without_thinking = _THINK_BLOCK_PATTERN.sub("", content)
-    return re.sub(
-        r"</think\s*>", "", without_thinking, flags=re.IGNORECASE
-    )
 
 
 class ChatStreamer:

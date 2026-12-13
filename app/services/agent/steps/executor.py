@@ -1,6 +1,6 @@
 from typing import Any
 from langchain_core.messages import HumanMessage
-from app.graph.state.agent_state import AgentState, TurnRecord, TurnSummary
+from app.services.agent.steps.agent_state import AgentState, TurnRecord, TurnSummary
 from app.guardrails.sandbox import SandboxExecutor, validate_code
 from app.core.langfuse_tracing import flush_sdk_operations_to_langfuse
 from app.models.sdk_operation import SDKOperation
@@ -13,7 +13,7 @@ import time
 import uuid
 import logging
 from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
-from app.services.chat.stage_timing import observe_chat_stage
+from app.observability.stage_timing import observe_chat_stage
 
 logger = logging.getLogger(__name__)
 

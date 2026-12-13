@@ -51,7 +51,7 @@ def init_tracing() -> None:
 
 @asynccontextmanager
 async def trace_task_span(task_id: Optional[str], name: str, attrs: Optional[Dict[str, Any]] = None):
-    """Async context manager bọc các Node trong LangGraph.
+    """Async context manager bọc các bước của agent loop.
 
     Tự động liên đới (Correlate) và duy trì cây phân cấp Span Cha-Con của OpenTelemetry.
     """

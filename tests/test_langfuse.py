@@ -28,11 +28,40 @@ def override_settings():
 
 
 @patch("app.core.langfuse_tracing.Langfuse")
-@patch("app.core.langfuse_tracing.CallbackHandler")
-def test_get_langfuse_callback(mock_callback_class, mock_langfuse_class, override_settings):
-    mock_handler = MagicMock()
-    mock_callback_class.return_value = mock_handler
+def test_get_langfuse_callback_disabled_returns_none_without_client(mock_langfuse_class, override_settings):
+    import app.core.langfuse_tracing as tracing_module
 
+    tracing_module._LANGFUSE_CLIENTS.clear()
+    settings.LANGFUSE_ENABLED = False
+    assert get_langfuse_callback(trace_id=uuid.uuid4()) is None
+    mock_langfuse_class.assert_not_called()
+
+
+@patch("app.core.langfuse_tracing.Langfuse")
+def test_get_langfuse_callback_missing_keys_returns_none_without_client(mock_langfuse_class, override_settings):
+    settings.LANGFUSE_SECRET_KEY = None
+    assert get_langfuse_callback(trace_id=uuid.uuid4()) is None
+    mock_langfuse_class.assert_not_called()
+
+
+@patch("app.core.langfuse_tracing.Langfuse")
+def test_get_langfuse_client_is_constructed_once_per_configuration(mock_langfuse_class, override_settings):
+    import app.core.langfuse_tracing as tracing_module
+
+    tracing_module._LANGFUSE_CLIENTS.clear()
+    assert get_langfuse_callback(trace_id=uuid.uuid4()) is None
+    assert get_langfuse_callback(trace_id=uuid.uuid4()) is None
+    mock_langfuse_class.assert_called_once()
+
+
+@patch("app.core.langfuse_tracing.Langfuse")
+def test_get_langfuse_callback(mock_langfuse_class, override_settings):
+    import app.core.langfuse_tracing as tracing_module
+
+    tracing_module._LANGFUSE_CLIENTS.clear()
+    # Phase 4: the langchain callback integration is gone; the accessor only
+    # registers the explicit client (no os.environ mutation) and returns
+    # None so callers pass no langchain callbacks.
     user_id = uuid.uuid4()
     session_id = uuid.uuid4()
     trace_id = uuid.uuid4()
@@ -47,26 +76,11 @@ def test_get_langfuse_callback(mock_callback_class, mock_langfuse_class, overrid
         assistant_message_id=assistant_message_id
     )
 
-    assert handler is not None
-    # Explicit client is registered first (no os.environ mutation), then the
-    # callback handler binds to it by public key + trace context.
+    assert handler is None
     mock_langfuse_class.assert_called_once_with(
         public_key="pk-lf-test",
         secret_key="sk-lf-test",
         host="http://localhost:3000"
-    )
-    mock_callback_class.assert_called_once_with(
-        public_key="pk-lf-test",
-        trace_context={"trace_id": trace_id.hex},
-    )
-    
-    mock_handler.trace.update.assert_called_once_with(
-        metadata={
-            "run_id": str(trace_id),
-            "thread_id": str(session_id),
-            "project_id": str(project_id),
-            "assistant_message_id": str(assistant_message_id),
-        }
     )
 
 

@@ -7,7 +7,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from app.core.llm_factory import get_llm_client
 from app.config.settings import settings
-from app.graph.state.agent_state import AgentState
+from app.services.agent.steps.agent_state import AgentState
 from app.services.agent.memory_service import MemoryService
 from app.shared.enums import MemoryType
 
@@ -17,7 +17,7 @@ async def memory_extractor_node(state: AgentState, config: Optional[RunnableConf
     """
     Memory Extractor Node: Analyzes the execution turns history to extract
     permanent facts and user preferences, then stores them in LTM.
-    Runs as the final stage of the LangGraph execution loop before END.
+    Runs as the final stage of the agent loop after synthesis.
     """
     user_id = state.get("user_id")
     if not user_id:

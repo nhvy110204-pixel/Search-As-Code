@@ -1,13 +1,14 @@
-"""Pure reasoning helpers extracted from the LangGraph reasoner node.
+"""Pure reasoning helpers for the reasoner step.
 
-Canonical implementations live here (Tier 5); ``app.graph.nodes.reasoner``
-re-imports them so the LangGraph path is unchanged.
+Canonical implementations live here (Tier 5); the ``reasoner_node`` step
+in this package re-imports them.
 """
 from __future__ import annotations
 
 import ast
 import json
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any, Optional
 
@@ -184,7 +185,10 @@ def _retrieval_query_parts(directive: str) -> tuple[str, list[str]]:
 
 
 def _extract_retrieve_query(code: str) -> str | None:
-    """Return the first string argument of an ``sdk.retrieve(...)`` call."""
+    """Return the first string argument of an ``sdk.retrieve(...)`` call,
+    or the base query of an ``sdk.fanout(...)`` call (positional or
+    ``base_query=`` keyword). Model-written fanout otherwise bypasses the
+    short-query normalization entirely (Phase 4 review P1)."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -192,7 +196,7 @@ def _extract_retrieve_query(code: str) -> str | None:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr != "retrieve":
+        if node.func.attr not in {"retrieve", "fanout"}:
             continue
         value = node.func.value
         while isinstance(value, ast.Attribute):
@@ -202,6 +206,9 @@ def _extract_retrieve_query(code: str) -> str | None:
         for arg in node.args:
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.strip():
                 return arg.value.strip()
+        for keyword in node.keywords:
+            if keyword.arg == "base_query" and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str) and keyword.value.value.strip():
+                return keyword.value.value.strip()
     return None
 
 
@@ -237,16 +244,38 @@ def _is_short_or_nonenglish_query(query: str) -> bool:
     return len(words) <= 8 and bool(_VIETNAMESE_DIACRITICS.search(query or ""))
 
 
+def _fold_vietnamese(query: str) -> str:
+    """Strip Vietnamese diacritics (and đ/Đ) for an ASCII-folded variant."""
+    decomposed = unicodedata.normalize("NFD", query or "")
+    folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return folded.replace("đ", "d").replace("Đ", "D")
+
+
 def _short_query_variants(query: str) -> list[str]:
-    """Generic expansion variants for a short, ambiguous retrieve query."""
+    """Generic expansion variants for a short, ambiguous retrieve query.
+
+    Includes the diacritic-folded query first: embedding/BM25 retrieval
+    over predominantly English corpora handles the folded form more
+    reliably than the accented one (Phase 4 review P1).
+    """
     variants: list[str] = []
     seen = {re.sub(r"\W+", " ", query).casefold().strip()}
-    for template in ("{} tutorial", "{} methods", "{} examples", "{} explained"):
-        candidate = template.format(query)
+    folded = _fold_vietnamese(query)
+    candidates: list[str] = []
+    if folded and folded != query:
+        candidates.append(f"{folded} tutorial")
+        candidates.append(f"{folded} examples")
+    candidates.extend(
+        template.format(query)
+        for template in ("{} tutorial", "{} methods", "{} examples", "{} explained")
+    )
+    for candidate in candidates:
         key = re.sub(r"\W+", " ", candidate).casefold().strip()
         if key and key not in seen:
             seen.add(key)
             variants.append(candidate)
+        if len(variants) >= 6:
+            break
     return variants
 
 
@@ -283,7 +312,7 @@ def _build_safe_retrieval_recovery_code(
 
 
 def _should_normalize_multifaceted_retrieval(directive: str, code: str | None) -> bool:
-    if not code or not re.search(r"sdk\.(?:retrieve|search\.web_many|search\.deep_search)\s*\(", code):
+    if not code or not re.search(r"sdk\.(?:retrieve|fanout|search\.web_many|search\.deep_search)\s*\(", code):
         return False
     if re.search(
         r"(?:viết|tạo|chạy|sinh)\s+(?:mã|code|script)|"

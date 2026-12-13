@@ -13,7 +13,8 @@ from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
 from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.providers import ChatStreamChunk
-from app.services.chat.stream import ChatStreamService, _retrieval_event_payload
+from app.services.agent.runtime.sse_payloads import retrieval_event_payload as _retrieval_event_payload
+from app.services.chat.stream import ChatStreamService
 from app.services.chat.streamer import (
     ChatStreamer,
     extract_text_content,
@@ -214,10 +215,36 @@ async def test_direct_fallback_streams_only_supported_evidence():
     supported = _evidence(1, document_id, chunk_id)
     stale = _evidence(2, stale_document_id, stale_chunk_id)
 
-    async def fail_graph(*args, **kwargs):
-        if False:
-            yield {}
-        raise RuntimeError("graph unavailable")
+    from app.core.llm.types import LLMError, LLMFailureCode
+    from app.services.agent.runtime.loop import AgentLoopRunner
+
+    class FailingHost:
+        async def planner(self, state, config=None):
+            return {}
+
+        async def reasoner(self, state, config=None):
+            raise LLMError(LLMFailureCode.RATE_LIMITED, "provider unavailable")
+
+        async def executor(self, state, config=None):
+            return {}
+
+        async def execution_validator(self, state, config=None):
+            return {}
+
+        async def observer(self, state, config=None):
+            return {}
+
+        async def finalizer(self, state, config=None):
+            return {}
+
+        async def citation_validator(self, state, config=None):
+            return {}
+
+        async def memory_extractor(self, state, config=None):
+            return {}
+
+    def fail_runner(bus, cancellation):
+        return AgentLoopRunner(host=FailingHost(), bus=bus, cancellation=cancellation)
 
     class FakeEvidenceService:
         def prepare_evidence(self, raw_hits, project_id):
@@ -289,7 +316,7 @@ async def test_direct_fallback_streams_only_supported_evidence():
     with (
         patch("app.services.chat.direct_rag_fallback.UnitOfWork") as uow_type,
         patch("app.services.chat.stream.UnitOfWork") as stream_uow_type,
-        patch("app.services.chat.stream.agent_graph.astream_events", side_effect=fail_graph),
+        patch("app.services.chat.stream._create_native_runner", side_effect=fail_runner),
         patch("app.services.chat.direct_rag_fallback.EmbeddingManager.get_provider") as get_provider,
         patch(
             "app.services.chat.direct_rag_fallback.qdrant_manager.search_vectors",

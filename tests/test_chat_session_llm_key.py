@@ -33,8 +33,10 @@ def test_update_owned_binds_key_owned_by_user():
         payload=ChatSessionUpdate(llm_key_id=key_id),
     )
 
-    repository.update.assert_called_once()
-    assert repository.update.call_args[0][1] == {"llm_key_id": key_id}
+    # Key-only changes go through the preference path that preserves updated_at.
+    repository.update_llm_key.assert_called_once()
+    assert repository.update_llm_key.call_args[0][1] == key_id
+    repository.update.assert_not_called()
 
 
 def test_update_owned_rejects_foreign_key():
@@ -65,8 +67,26 @@ def test_update_owned_allows_clearing_key():
         payload=ChatSessionUpdate(llm_key_id=None),
     )
 
+    repository.update_llm_key.assert_called_once()
+    assert repository.update_llm_key.call_args[0][1] is None
+    repository.update.assert_not_called()
+
+
+def test_update_owned_title_and_key_uses_regular_update():
+    user_id = uuid4()
+    key_id = uuid4()
+    session = SimpleNamespace(id=uuid4(), user_id=user_id, llm_key_id=None)
+    service, repository = _service(session, key_owner_id=user_id)
+
+    service.update_owned(
+        session_id=session.id,
+        user_id=user_id,
+        payload=ChatSessionUpdate(title="Đổi tên", llm_key_id=key_id),
+    )
+
     repository.update.assert_called_once()
-    assert repository.update.call_args[0][1] == {"llm_key_id": None}
+    assert repository.update.call_args[0][1] == {"title": "Đổi tên", "llm_key_id": key_id}
+    repository.update_llm_key.assert_not_called()
 
 
 def test_update_owned_rejects_session_of_another_user():

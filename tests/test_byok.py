@@ -55,23 +55,45 @@ def test_llm_factory_routing(monkeypatch):
 
 @pytest.mark.anyio
 @patch("app.services.core.redis_service.redis_cache_service.redis")
-@patch("app.graph.graphs.agent_graph.agent_graph.aget_state", new_callable=AsyncMock)
-@patch("app.graph.graphs.agent_graph.agent_graph.astream_events")
-async def test_stream_sac_events_injects_byok_keys(mock_astream_events, mock_aget_state, mock_redis):
-    # Setup mock stream generator
-    async def mock_events_generator(*args, **kwargs):
-        # Capture config parameter passed to astream_events to inspect configurable key injection
-        config_passed = kwargs.get("config", {})
-        assert "user_api_keys" in config_passed.get("configurable", {})
-        assert config_passed["configurable"]["user_api_keys"] == {"openai": "my-secret-user-key"}
-        yield {"event": "on_chain_start", "metadata": {"langgraph_node": "planner"}, "data": {}}
-        
-    mock_astream_events.side_effect = mock_events_generator
-    
-    # Mock final state
-    mock_state_obj = MagicMock()
-    mock_state_obj.values = {"final_answer": "Answer", "total_tokens": 10}
-    mock_aget_state.return_value = mock_state_obj
+async def test_stream_sac_events_injects_byok_keys(mock_redis):
+    # Native runner host captures the config it is run with, so the test can
+    # inspect the configurable key injection exactly as the steps receive it.
+    from app.services.agent.runtime.loop import AgentLoopRunner
+
+    captured = {}
+
+    class CapturingHost:
+        async def planner(self, state, config=None):
+            captured["config"] = config or {}
+            return {}
+
+        async def reasoner(self, state, config=None):
+            return {"_pending_code": "print('Code')"}
+
+        async def executor(self, state, config=None):
+            return {
+                "turns": [{"stdout": "ok", "stderr": "", "returncode": 0}],
+                "current_turn": 1,
+                "execution_status": "completed",
+            }
+
+        async def execution_validator(self, state, config=None):
+            return {}
+
+        async def observer(self, state, config=None):
+            return {"is_complete": True, "stop_reason": "completed"}
+
+        async def finalizer(self, state, config=None):
+            return {"final_answer": "Answer"}
+
+        async def citation_validator(self, state, config=None):
+            return {"unverified_claims": None, "validated_evidence": []}
+
+        async def memory_extractor(self, state, config=None):
+            return {}
+
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=CapturingHost(), bus=bus, cancellation=cancellation)
 
     # Prepare stream request
     prepared = PreparedChatStream(
@@ -100,8 +122,15 @@ async def test_stream_sac_events_injects_byok_keys(mock_astream_events, mock_age
     mock_user.id = prepared.user_id
     mock_user.encrypted_custom_api_keys = encrypted_keys
     
-    # Setup DB sequence
-    mock_db_session.query().filter().first.side_effect = [mock_chat_session, mock_user]
+    # Setup DB sequence: both the chat-session and user lookups resolve via
+    # execute().scalars().first() — first hit is the session, then the user
+    # whose encrypted legacy keys must be the ones decrypted.
+    mock_db_session.execute.return_value.scalars.return_value.first.side_effect = [
+        mock_chat_session,
+        mock_user,
+        mock_user,
+        mock_user,
+    ]
 
     service = ChatStreamService(db=mock_db, session_factory=mock_session_factory)
     service.outcome = MagicMock()
@@ -110,9 +139,16 @@ async def test_stream_sac_events_injects_byok_keys(mock_astream_events, mock_age
         return False
 
     # Collect events to trigger generator run
-    events = []
-    async for event in service.stream_events(prepared, is_disconnected):
-        events.append(event)
+    with patch(
+        "app.services.chat.stream._create_native_runner", side_effect=factory
+    ):
+        events = []
+        async for event in service.stream_events(prepared, is_disconnected):
+            events.append(event)
 
-    # Ensure generator ran successfully and checked user_api_keys injection
-    assert len(events) > 0
+    # The decrypted BYOK keys must reach the step config untouched.
+    assert len(events) > 0, [(e["event"], e["data"][:200]) for e in events]
+    assert "config" in captured, [(e["event"], e["data"][:300]) for e in events]
+    assert captured["config"]["configurable"]["user_api_keys"] == {
+        "openai": "my-secret-user-key"
+    }

@@ -1,8 +1,8 @@
-"""Citation validation support extracted from the LangGraph node.
+"""Citation validation support for the citation-validator step.
 
 Canonical implementations of the deterministic citation helpers and the
-semantic entailment checker live here (Tier 5); the LangGraph
-``citation_validator_node`` re-imports and orchestrates them.
+semantic entailment checker live here (Tier 5); the
+``citation_validator_node`` step in this package orchestrates them.
 """
 from __future__ import annotations
 
@@ -21,6 +21,19 @@ from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 from app.shared.enums import CitationValidationStatus, StopReason
 
 logger = logging.getLogger(__name__)
+
+_NUMBER_TOKEN_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def numbers_in_text(text: str) -> set[float]:
+    """All numeric literals in a text as normalized floats (30 == 30.0)."""
+    tokens: set[float] = set()
+    for raw in _NUMBER_TOKEN_PATTERN.findall(text or ""):
+        try:
+            tokens.add(round(float(raw), 6))
+        except ValueError:
+            continue
+    return tokens
 
 _CITATION_PATTERN = re.compile(r"\[(\d+|cit-[0-9a-f]{24})\]")
 _SUBPART_LABEL_PATTERN = re.compile(

@@ -65,4 +65,6 @@ class ChatSessionService(BaseService[ChatSession, ChatSessionCreate, ChatSession
             key = self.uow.user_llm_keys.get(key_id)
             if not key or key.user_id != user_id:
                 raise HTTPException(status_code=400, detail="LLM key not found")
+        if changes and set(changes) == {"llm_key_id"}:
+            return self.session_repo.update_llm_key(session, changes.get("llm_key_id"))
         return self.repo.update(session, changes)

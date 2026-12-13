@@ -1,9 +1,9 @@
 """Map native AgentEvents onto the public SSE contract (Phase 3).
 
 The adapter is a pure translator: native ``AgentEvent`` types use the exact
-SSE event names (`agent.plan`, `message.delta`, …) and payloads mirror
-``SACGraphStreamer`` key-for-key so the frontend cannot tell which engine
-produced the stream. Internal bookkeeping events (prefixed ``run.``) are
+SSE event names (`agent.plan`, `message.delta`, …) and payloads mirror the
+legacy graph-event mapping key-for-key so the frontend sees no contract
+change. Internal bookkeeping events (prefixed ``run.``) are
 not SSE and map to nothing.
 """
 from __future__ import annotations
@@ -31,12 +31,12 @@ _PASSTHROUGH_TYPES = {
 }
 
 # Types that must never receive an injected message_id: agent.retrieval
-# carries the citation payload verbatim (matching SACGraphStreamer exactly).
+# carries the citation payload verbatim (matching the legacy mapping exactly).
 _NO_MESSAGE_ID_TYPES = {"agent.retrieval"}
 
 
 def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Apply the same debug-text scrubbing the graph streamer applies."""
+    """Apply the standard debug-text scrubbing to an SSE payload."""
     cleaned = dict(payload)
     for key in ("stdout", "stderr"):
         if key in cleaned:

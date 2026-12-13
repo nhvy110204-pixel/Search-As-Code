@@ -1,7 +1,7 @@
 # Single-VPS Docker deployment
 
 This deployment template runs the API, ingestion worker, PostgreSQL, RabbitMQ,
-Valkey, Qdrant, LiteLLM, and Celery Beat on one Linux server.
+Valkey, Qdrant, and Celery Beat on one Linux server.
 
 ## Prepare the server
 
@@ -13,7 +13,7 @@ cp .env.production.example .env.production
 ```
 
 Generate independent secrets for `DB_PASSWORD`, `RABBITMQ_PASSWORD`,
-`JWT_SECRET_KEY`, `JWT_REFRESH_SECRET_KEY`, and `LITELLM_PROXY_KEY`. For values
+`JWT_SECRET_KEY`, and `JWT_REFRESH_SECRET_KEY`. For values
 embedded in the RabbitMQ URL, use hexadecimal characters so URL-reserved
 characters cannot break the connection string. Set the actual frontend/API
 domains and provider API key.
@@ -53,7 +53,7 @@ docker compose --env-file .env.production \
 ```
 
 The API is bound to `127.0.0.1` on the host. Put a TLS reverse proxy in front
-of it; the database, broker, vector store, and model proxy are not published to
+of it; the database, broker, and vector store are not published to
 host ports.
 
 ## Persistent data and backups

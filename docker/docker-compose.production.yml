@@ -13,7 +13,6 @@ x-ragflash-app-environment: &ragflash-app-environment
   REDIS_PORT: "6379"
   QDRANT_URL: http://qdrant:6333
   QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
-  LITELLM_PROXY_URL: http://litellm:4000/v1
   PARSE_CACHE_ROOT: /var/lib/ragflash/parse-cache
 
 x-ragflash-app: &ragflash-app
@@ -86,16 +85,6 @@ services:
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
 
-  litellm:
-    restart: unless-stopped
-    ports: !reset []
-    env_file: !reset []
-    environment:
-      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env.production}
-      LITELLM_MASTER_KEY: ${LITELLM_PROXY_KEY:?Set LITELLM_PROXY_KEY in .env.production}
-    volumes: !reset
-      - ./litellm-config.yaml:/app/config_dir/litellm-config.yaml:ro
-
   sandbox-runner:
     build:
       context: ..
@@ -166,8 +155,6 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_started
-      litellm:
-        condition: service_started
       sandbox-runner:
         condition: service_healthy
 
@@ -189,8 +176,6 @@ services:
       redis:
         condition: service_healthy
       qdrant:
-        condition: service_started
-      litellm:
         condition: service_started
 
   beat:

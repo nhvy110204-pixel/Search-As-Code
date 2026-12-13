@@ -215,7 +215,7 @@ async def test_fanout_concurrency_is_capped_by_the_request_bound():
 
 def test_fanout_top_k_is_not_below_the_finalizer_evidence_limit():
     """The fanout must not cut the evidence below the finalizer's own cap."""
-    from app.graph.nodes.finalizer import _MAX_FINALIZER_EVIDENCE
+    from app.services.agent.steps.finalizer import _MAX_FINALIZER_EVIDENCE
 
     assert settings.SDK_FANOUT_TOP_K >= _MAX_FINALIZER_EVIDENCE, (
         "SDK_FANOUT_TOP_K must not be lower than _MAX_FINALIZER_EVIDENCE"

@@ -6,14 +6,14 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, MagicMock
-from app.graph.graphs.agent_graph import agent_graph
 from app.shared.enums import StopReason
 from app.services.rag.citation_evidence import CitationEvidenceService
-from langgraph.graph import END, START, StateGraph
-from app.graph.state.agent_state import AgentState
-from app.graph.nodes.finalizer import finalizer_node
-from app.graph.nodes.citation_validator import citation_validator_node
-from app.graph.edges.conditions import check_citation_status
+from app.services.agent.steps.agent_state import AgentState
+from app.services.agent.steps.executor import executor_node
+from app.services.agent.steps.finalizer import finalizer_node
+from app.services.agent.steps.citation_validator import citation_validator_node
+from app.services.agent.steps.planner import planner_node
+from app.services.agent.steps.reasoner import reasoner_node
 
 
 def _async_chunks(text: str):
@@ -22,6 +22,22 @@ def _async_chunks(text: str):
             yield SimpleNamespace(content=text[start : start + 12])
 
     return iterate()
+
+
+def _merge(state, partial):
+    """Merge one step's partial state the way the native loop does."""
+    merged = {**state, **(partial or {})}
+    if partial and partial.get("messages"):
+        merged["messages"] = list(state.get("messages") or []) + list(partial["messages"])
+    return merged
+
+
+async def _run_search_turn(state, config):
+    """Planner -> reasoner -> executor for one search turn."""
+    state = _merge(state, await planner_node(state))
+    state = _merge(state, await reasoner_node(state, config))
+    state = _merge(state, await executor_node(state))
+    return state
 
 
 def _mock_astream_responses(llm, responses):
@@ -77,15 +93,15 @@ def _citation_source(monkeypatch):
 
     service = CitationEvidenceService(lambda: Uow())
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        "app.services.agent.steps.citation_validator.create_citation_evidence_service",
         lambda: service,
     )
     monkeypatch.setattr(
-        "app.graph.nodes.planner.MemoryService.recall_memories",
+        "app.services.agent.steps.planner.MemoryService.recall_memories",
         AsyncMock(return_value=[]),
     )
     evidence = {
@@ -122,41 +138,37 @@ async def _run_citation_graph(tmp_path, monkeypatch, user_id, project_id, eviden
     )
     state_dir = tmp_path / "citation-state"
     state_dir.mkdir()
-    workflow = StateGraph(AgentState)
-    workflow.add_node("finalizer", finalizer_node)
-    workflow.add_node("citation_validator", citation_validator_node)
-    workflow.add_edge(START, "finalizer")
-    workflow.add_edge("finalizer", "citation_validator")
-    workflow.add_conditional_edges(
-        "citation_validator",
-        check_citation_status,
-        {"finalizer": "finalizer", "memory_extractor": END},
-    )
-    graph = workflow.compile()
-    return await graph.ainvoke(
-        {
-            "task_id": "phase7-citation-test",
-            "directive": "Test grounded citation validation",
-            "user_id": user_id,
-            "project_id": project_id,
-            "state_dir": str(state_dir),
-            "current_turn": 1,
-            "selected_evidence": [evidence],
-            "selected_evidence_run_id": "phase7-citation-test",
-            "selected_evidence_turn": 1,
-            "evidence_reuse_approved": False,
-            "citation_retry_counter": 0,
-            "unverified_claims": None,
-            "stop_reason": None,
-            "evidence": [],
-            "evidence_issues": [],
-            "validated_evidence": [],
-            "citation_validation_results": [],
-        }
-    )
+    config = {"configurable": {"thread_id": "phase7-citation-test"}}
+    state = {
+        "task_id": "phase7-citation-test",
+        "directive": "Test grounded citation validation",
+        "user_id": user_id,
+        "project_id": project_id,
+        "state_dir": str(state_dir),
+        "current_turn": 1,
+        "selected_evidence": [evidence],
+        "selected_evidence_run_id": "phase7-citation-test",
+        "selected_evidence_turn": 1,
+        "evidence_reuse_approved": False,
+        "citation_retry_counter": 0,
+        "unverified_claims": None,
+        "stop_reason": None,
+        "evidence": [],
+        "evidence_issues": [],
+        "validated_evidence": [],
+        "citation_validation_results": [],
+    }
+    # Synthesis loop: finalizer -> citation_validator, retrying the
+    # finalizer while unverified claims remain (bounded guard).
+    for _ in range(4):
+        state = _merge(state, await finalizer_node(state, config))
+        state = _merge(state, await citation_validator_node(state, config))
+        if not state.get("unverified_claims"):
+            break
+    return state
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_agent_graph_full_loop(mock_get_llm_client):
     # Mock LLM instances
     mock_llm_instance = MagicMock()
@@ -192,9 +204,12 @@ print("File written successfully!")
         "constraints": [],
     }
     
-    # Run the graph
+    # Run one search turn, then a second reasoner/executor pass where the
+    # reasoner writes no code and the executor passes through.
     config = {"configurable": {"thread_id": "test_agent_graph_thread"}}
-    final_state = await agent_graph.ainvoke(initial_state, config=config)
+    final_state = await _run_search_turn(initial_state, config)
+    final_state = _merge(final_state, await reasoner_node(final_state, config))
+    final_state = _merge(final_state, await executor_node(final_state))
     
     # Print turns for debugging
     if final_state.get("turns"):
@@ -222,7 +237,7 @@ print("File written successfully!")
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
 async def test_agent_graph_sandbox_self_debugging(mock_get_llm_client):
     mock_llm_instance = MagicMock()
     mock_get_llm_client.return_value = mock_llm_instance
@@ -251,7 +266,7 @@ raise ValueError("Simulated sandbox crash")
     }
     
     config = {"configurable": {"thread_id": "test_sandbox_debug_thread"}}
-    final_state = await agent_graph.ainvoke(initial_state, config=config)
+    final_state = await _run_search_turn(initial_state, config)
     
     # Assertions
     assert final_state["current_turn"] == 1  # 1 executing turn (failed), turn 2 only thinks and ends
@@ -265,7 +280,7 @@ raise ValueError("Simulated sandbox crash")
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.finalizer.get_llm_client")
+@patch("app.services.agent.steps.finalizer.get_llm_client")
 async def test_agent_graph_citation_self_correction(mock_finalizer_client, monkeypatch, tmp_path):
     user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()
@@ -300,7 +315,7 @@ async def test_agent_graph_citation_self_correction(mock_finalizer_client, monke
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.finalizer.get_llm_client")
+@patch("app.services.agent.steps.finalizer.get_llm_client")
 async def test_agent_graph_citation_fallback_refusal(mock_finalizer_client, monkeypatch, tmp_path):
     user_id, project_id, evidence = _citation_source(monkeypatch)
     mock_finalizer_llm = MagicMock()

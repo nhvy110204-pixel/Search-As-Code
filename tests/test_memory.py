@@ -10,8 +10,10 @@ from app.models.user import User
 from app.models.user_memory import UserMemory
 from app.shared.enums import MemoryType
 from app.services.agent.memory_service import MemoryService
-from app.graph.nodes.memory_extractor import memory_extractor_node
-from app.graph.graphs.agent_graph import agent_graph
+from app.services.agent.steps.executor import executor_node
+from app.services.agent.steps.memory_extractor import memory_extractor_node
+from app.services.agent.steps.planner import planner_node
+from app.services.agent.steps.reasoner import reasoner_node
 
 
 def _async_chunks(text: str):
@@ -20,6 +22,15 @@ def _async_chunks(text: str):
             yield SimpleNamespace(content=text[start : start + 12])
 
     return iterate()
+
+
+def _merge(state, partial):
+    """Merge one step's partial state the way the native loop does."""
+    merged = {**state, **(partial or {})}
+    if partial and partial.get("messages"):
+        merged["messages"] = list(state.get("messages") or []) + list(partial["messages"])
+    return merged
+
 
 @pytest.fixture
 def db_session():
@@ -93,7 +104,7 @@ async def test_save_and_recall_memory(mock_upsert, mock_embed, db_session, test_
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.memory_extractor.get_llm_client")
+@patch("app.services.agent.steps.memory_extractor.get_llm_client")
 @patch("app.services.agent.memory_service.embed")
 async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db_session, test_user):
     # Mock SDK embedding
@@ -137,8 +148,8 @@ async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db
 
 
 @pytest.mark.anyio
-@patch("app.graph.nodes.reasoner.get_llm_client")
-@patch("app.graph.nodes.memory_extractor.get_llm_client")
+@patch("app.services.agent.steps.reasoner.get_llm_client")
+@patch("app.services.agent.steps.memory_extractor.get_llm_client")
 @patch("app.services.agent.memory_service.embed")
 async def test_agent_graph_full_memory_loop(mock_embed, mock_extractor_llm, mock_reasoner_client, db_session, test_user):
     # Mock embeddings
@@ -186,9 +197,16 @@ print("Port written!")
         "constraints": []
     }
     
-    # Run graph with a specific session thread config (should use checkpointer)
+    # Drive the steps directly: planner -> reasoner -> executor (turn 1),
+    # a no-code second pass, then memory extraction.
     config = {"configurable": {"thread_id": "test_e2e_memory_thread"}}
-    final_state = await agent_graph.ainvoke(initial_state, config=config)
+    state = _merge(initial_state, await planner_node(initial_state))
+    state = _merge(state, await reasoner_node(state, config))
+    state = _merge(state, await executor_node(state))
+    state = _merge(state, await reasoner_node(state, config))
+    state = _merge(state, await executor_node(state))
+    state = _merge(state, await memory_extractor_node(state, config))
+    final_state = state
     
     # Assertions
     assert final_state["current_turn"] == 1

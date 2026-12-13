@@ -1,7 +1,5 @@
-"""Phase 3 contract tests: AGENT_RUNTIME_ENGINE flag defaults to langgraph."""
+"""Phase 4 contract tests: AGENT_RUNTIME_ENGINE defaults to native."""
 from __future__ import annotations
-
-from typing import get_args
 
 from app.config.settings import Settings
 
@@ -28,16 +26,14 @@ def _required_settings(**overrides):
     return Settings(_env_file=None, **values)
 
 
-def test_default_engine_is_langgraph():
-    assert _required_settings().AGENT_RUNTIME_ENGINE == "langgraph"
+def test_default_engine_is_native():
+    assert _required_settings().AGENT_RUNTIME_ENGINE == "native"
+    assert Settings.model_fields["AGENT_RUNTIME_ENGINE"].default == "native"
 
 
-def test_engine_accepts_native_explicitly():
+def test_legacy_engine_value_is_accepted_but_ignored():
+    # Existing deployments may still carry the old value in their env; the
+    # setting stays a plain string so startup keeps validating, and the
+    # stream always runs the native loop (Phase 4 removed the old engine).
+    assert _required_settings(AGENT_RUNTIME_ENGINE="langgraph").AGENT_RUNTIME_ENGINE == "langgraph"
     assert _required_settings(AGENT_RUNTIME_ENGINE="native").AGENT_RUNTIME_ENGINE == "native"
-
-
-def test_engine_literal_only_allows_the_two_engines():
-    annotation = Settings.model_fields["AGENT_RUNTIME_ENGINE"].annotation
-    assert set(get_args(annotation)) == {"langgraph", "native"}
-    # The declared default itself must stay on langgraph.
-    assert Settings.model_fields["AGENT_RUNTIME_ENGINE"].default == "langgraph"

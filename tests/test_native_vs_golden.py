@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.config.settings import settings
+from app.config.settings import Settings, settings
 from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.runtime.loop import AgentLoopRunner
@@ -230,15 +230,7 @@ async def test_native_engine_runs_end_to_end(monkeypatch, tmp_path):
     host = GoldenFakeHost(run_id)
     _install_native_host(monkeypatch, service, host)
 
-    async def exploding_graph(*args, **kwargs):
-        raise AssertionError("langgraph must not run under the native flag")
-        yield  # pragma: no cover
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=exploding_graph,
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     types = [event["event"] for event in events]
     assert types[0] == "message.created"
@@ -374,15 +366,7 @@ async def test_native_llm_error_turn1_maps_to_recoverable_fallback(
 
     service.direct_rag_fallback.stream_events = fake_stream_events
 
-    async def exploding_graph(*args, **kwargs):
-        raise AssertionError("langgraph must not run")
-        yield  # pragma: no cover
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=exploding_graph,
-    ):
-        events = await _collect(service, prepared)
+    events = await _collect(service, prepared)
 
     # Recoverable mapping engaged the direct-RAG fallback instead of a
     # terminal agent_failure settlement.
@@ -392,27 +376,19 @@ async def test_native_llm_error_turn1_maps_to_recoverable_fallback(
 
 
 @pytest.mark.anyio
-async def test_langgraph_flag_remains_default_and_uses_graph(monkeypatch, tmp_path):
-    assert settings.AGENT_RUNTIME_ENGINE in {"langgraph", "native"}
-    monkeypatch.setattr(settings, "AGENT_RUNTIME_ENGINE", "langgraph")
+async def test_native_is_the_default_engine(monkeypatch, tmp_path):
+    """Phase 4: the declared default is native and the native runner runs
+    even if a stale env value still names the removed legacy engine."""
+    assert Settings.model_fields["AGENT_RUNTIME_ENGINE"].default == "native"
     run_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, uuid.uuid4())
     prepared = _prepared(run_id)
+    host = GoldenFakeHost(run_id)
+    _install_native_host(monkeypatch, service, host)
+    # A stale env value naming the removed engine must not switch engines.
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ENGINE", "langgraph")
 
-    async def exploding_graph(*args, **kwargs):
-        raise asyncio.CancelledError()
-        yield  # pragma: no cover
+    events = await _collect(service, prepared)
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=exploding_graph,
-    ), patch(
-        "app.services.chat.stream._create_native_runner",
-        side_effect=AssertionError("native runner must not be built"),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            async for _event in service.stream_events(
-                prepared, AsyncMock(return_value=False)
-            ):
-                pass
-    service.outcome.mark_disconnected.assert_called_once()
+    assert events[-1]["event"] == "message.done"
+    service.outcome.mark_completed.assert_called_once()

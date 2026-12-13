@@ -9,6 +9,12 @@ across processes (that would need durable storage, Phase 4).
 The bus is bound to the event loop of its subscribers: ``publish`` and
 ``subscribe`` must be called from that loop's tasks (the native runner and
 the SSE consumer live on the same loop).
+
+Backpressure: subscriber queues are bounded. The loop emits a finite,
+small number of events per run (bounded by max_turns × steps plus the
+synthesis attempts), so a full queue means the consumer is wedged; the
+bus fails fast with ``RuntimeError`` instead of growing memory without
+limit while a slow consumer stalls.
 """
 from __future__ import annotations
 
@@ -35,9 +41,16 @@ class StreamBus:
     """No ``@service_boundary`` by design: high-frequency in-process plumbing
     whose owning boundary is ``AgentLoopRunner.run``/``stream_events``."""
 
-    def __init__(self, run_id: str, *, max_history: int = 1000) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        *,
+        max_history: int = 1000,
+        max_subscriber_queue: int = 4096,
+    ) -> None:
         self.run_id = str(run_id)
         self._history: deque[AgentEvent] = deque(maxlen=max(1, int(max_history)))
+        self._max_subscriber_queue = max(1, int(max_subscriber_queue))
         self._seq = 0
         self._subscribers: set[asyncio.Queue] = set()
         self._closed = False
@@ -63,7 +76,13 @@ class StreamBus:
         )
         self._history.append(event)
         for queue in list(self._subscribers):
-            queue.put_nowait(event)
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                raise RuntimeError(
+                    "StreamBus consumer too slow: subscriber queue full "
+                    f"at seq={self._seq}"
+                ) from None
         return event
 
     async def subscribe(
@@ -73,7 +92,7 @@ class StreamBus:
 
         Ends when the bus is closed and the queue is drained.
         """
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self._max_subscriber_queue)
         # Register before snapshotting history so no live event can slip
         # between the replay and the live stream (single-loop, no awaits
         # between these two steps).
@@ -103,7 +122,20 @@ class StreamBus:
             return
         self._closed = True
         for queue in list(self._subscribers):
-            queue.put_nowait(_CLOSED)
+            try:
+                queue.put_nowait(_CLOSED)
+            except asyncio.QueueFull:
+                # Wedged consumer: drop the oldest queued event so the
+                # close sentinel still lands and the subscriber can drain
+                # and terminate instead of hanging forever.
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    queue.put_nowait(_CLOSED)
+                except asyncio.QueueFull:
+                    pass
 
 
 __all__ = ["AgentEvent", "StreamBus"]

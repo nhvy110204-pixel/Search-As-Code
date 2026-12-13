@@ -8,9 +8,9 @@ from uuid import uuid4
 
 import pytest
 
-from app.graph.nodes.citation_validator import citation_validator_node
-from app.graph.nodes.finalizer import finalizer_node
-from app.graph.evidence_io import load_turn_evidence
+from app.services.agent.steps.citation_validator import citation_validator_node
+from app.services.agent.steps.finalizer import finalizer_node
+from app.services.agent.steps.evidence_io import load_turn_evidence
 from app.schemas.dto.source import EvidenceRecord, SourceRefResponse
 from app.services.rag.citation_evidence import CitationEvidenceService
 from app.services.rag.citation_manager import CitationManager
@@ -123,7 +123,7 @@ def _async_chunks(text: str):
 def _mock_finalizer(monkeypatch, response_text="Answer [1]"):
     llm = MagicMock()
     llm.astream = MagicMock(return_value=_async_chunks(response_text))
-    monkeypatch.setattr("app.graph.nodes.finalizer.get_llm_client", lambda *args, **kwargs: llm)
+    monkeypatch.setattr("app.services.agent.steps.finalizer.get_llm_client", lambda *args, **kwargs: llm)
     monkeypatch.setattr(
         "app.services.core.redis_service.redis_cache_service",
         SimpleNamespace(redis=SimpleNamespace(get=lambda _key: b"[]", setex=lambda *_args: None)),
@@ -218,7 +218,7 @@ async def test_finalizer_ignores_non_dict_items_and_keeps_original_evidence_inde
     service, _, user_id, project_id, _, _, valid_hit = _setup()
     valid_hit["content"] = "VALID EVIDENCE AT ORIGINAL INDEX FIVE"
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -262,7 +262,7 @@ async def test_finalizer_excludes_wrong_project_evidence_from_llm_prompt(
     wrong_project_hit["metadata"]["project_id"] = str(uuid4())
     wrong_project_hit["content"] = "FOREIGN PROJECT SECRET EVIDENCE"
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -291,7 +291,7 @@ async def test_finalizer_excludes_evidence_missing_identity_or_locator(
     else:
         invalid_hit["metadata"]["page_index"] = None
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -313,7 +313,7 @@ async def test_finalizer_excludes_duplicate_ambiguous_sources_from_prompt(
     first_hit["content"] = "AMBIGUOUS SOURCE FIRST COPY"
     duplicate_hit["content"] = "AMBIGUOUS SOURCE SECOND COPY"
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -335,7 +335,7 @@ async def test_finalizer_refuses_when_no_valid_evidence_remains(tmp_path, monkey
     validate = MagicMock(side_effect=AssertionError("empty evidence must not query sources"))
     service.validate_evidence_with_content = validate
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -360,7 +360,7 @@ async def test_finalizer_keeps_original_numeric_index_for_valid_evidence(
     del invalid_hit["metadata"]["chunk_id"]
     valid_hit["content"] = "VALID SECOND ITEM"
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -467,7 +467,7 @@ async def test_finalizer_ignores_legacy_files_without_graph_selected_evidence(
 ):
     service, _, user_id, project_id, _, _, valid_hit = _setup()
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -495,11 +495,11 @@ async def test_finalizer_can_rewrite_prior_answer_with_revalidated_citations(
 ):
     service, _, user_id, project_id, _, _, prior_hit = _setup()
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        "app.services.agent.steps.citation_validator.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch, response_text="Ba nguyên tắc thiết kế [1].")
@@ -549,7 +549,7 @@ async def test_finalizer_does_not_send_unauthorized_or_stale_chunk_content_to_ll
 ):
     service, repos, user_id, project_id, _, chunk, hit = _setup()
     monkeypatch.setattr(
-        "app.graph.nodes.finalizer.create_citation_evidence_service",
+        "app.services.agent.steps.finalizer.create_citation_evidence_service",
         lambda: service,
     )
     llm = _mock_finalizer(monkeypatch)
@@ -667,7 +667,7 @@ async def test_validator_rejects_unknown_index_and_preserves_no_citation_behavio
 async def test_validator_rejects_valid_but_unrelated_source_excerpt(monkeypatch):
     service, _, user_id, project_id, _, _, raw_hit = _setup()
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        "app.services.agent.steps.citation_validator.create_citation_evidence_service",
         lambda: service,
     )
     verifier = MagicMock()
@@ -776,7 +776,7 @@ async def test_mixed_valid_and_stale_citations_are_partially_supported(monkeypat
     records, issues = service.prepare_evidence([raw_hit], project_id=str(project_id))
     assert not issues
     monkeypatch.setattr(
-        "app.graph.nodes.citation_validator.create_citation_evidence_service",
+        "app.services.agent.steps.citation_validator.create_citation_evidence_service",
         lambda: service,
     )
     result = await citation_validator_node(

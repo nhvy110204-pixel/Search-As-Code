@@ -1,15 +1,16 @@
-"""Phase 0.5 contract tests: the budget is accounted per LLM step.
+"""Phase 0.5/4 contract tests: the budget is accounted per LLM step.
 
-Before Phase 0.5 every ``on_chat_model_end`` event wrote the budget, so a
-LangChain call that fired both ``on_llm_end`` and ``on_chat_model_end`` was
-billed twice and the event loop was blocked by a database round trip.
+The native loop samples the cumulative ``total_tokens`` after every bus
+event and bills only the delta, so the contract from Phase 0.5 survives
+the engine swap:
 
-These tests lock the new contract:
-
-* one LLM call is billed exactly once, even when both end events fire,
-* every LLM step is billed separately,
+* one LLM step is billed exactly once (repeated samples of the same
+  cumulative total never re-bill),
+* every LLM step is billed separately (delta writes per step),
 * the usage of a failed or cancelled stream is still written (via the
-  residual flush in the ``finally`` block) and is never written twice.
+  residual flush in the ``finally`` block) and is never written twice,
+* budget exhaustion stops the stream mid-flight with ``budget_exceeded``
+  before any validated delta is emitted.
 """
 from __future__ import annotations
 
@@ -20,7 +21,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.schemas.dto.chat import PreparedChatStream
-from app.services.chat.stream import ChatStreamService
+from app.services.agent.runtime.loop import AgentLoopRunner
+from app.services.chat.stream import ChatStreamService, _StepUsageAccumulator
 
 
 class MockRedis:
@@ -84,79 +86,101 @@ def _prepared(run_id: uuid.UUID) -> PreparedChatStream:
     )
 
 
-def _llm_end(run_id: str, input_tokens: int, output_tokens: int) -> dict:
-    return {
-        "event": "on_llm_end",
-        "run_id": run_id,
-        "metadata": {"langgraph_node": "finalizer"},
-        "data": {
-            "output": {
-                "usage_metadata": {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                }
-            }
-        },
-    }
+class BudgetHost:
+    """Scripted native host reporting cumulative total_tokens per step."""
+
+    def __init__(self, executor_totals=(150,), *, hang_finalizer=False, turns=1):
+        self._executor_totals = list(executor_totals)
+        self._hang_finalizer = hang_finalizer
+        self._turns = turns
+        self.observer_calls = 0
+
+    async def planner(self, state, config=None):
+        return {}
+
+    async def reasoner(self, state, config=None):
+        return {"_pending_code": "print('Code')"}
+
+    async def executor(self, state, config=None):
+        total = self._executor_totals.pop(0) if self._executor_totals else 0
+        return {
+            "total_tokens": total,
+            "turns": [
+                *(state.get("turns") or []),
+                {"stdout": "Output", "stderr": "", "returncode": 0},
+            ],
+            "current_turn": int(state.get("current_turn", 0) or 0) + 1,
+            "execution_status": "completed",
+        }
+
+    async def execution_validator(self, state, config=None):
+        return {}
+
+    async def observer(self, state, config=None):
+        self.observer_calls += 1
+        if self.observer_calls < self._turns:
+            return {"is_complete": False, "stop_reason": None}
+        return {"is_complete": True, "stop_reason": "completed"}
+
+    async def finalizer(self, state, config=None):
+        if self._hang_finalizer:
+            await asyncio.sleep(30)
+        return {"final_answer": "Final [1]"}
+
+    async def citation_validator(self, state, config=None):
+        return {"unverified_claims": None, "validated_evidence": []}
+
+    async def memory_extractor(self, state, config=None):
+        return {}
 
 
-def _chat_model_end(run_id: str, input_tokens: int, output_tokens: int) -> dict:
-    event = _llm_end(run_id, input_tokens, output_tokens)
-    event["event"] = "on_chat_model_end"
-    return event
+def _install_host(monkeypatch, host: BudgetHost):
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
+
+    monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
 
 
-def _graph_events(events: list[dict]):
-    """LangGraph event generator that replays the given events."""
-
-    async def generator(*args, **kwargs):
-        for event in events:
-            yield event
-
-    return generator
-
-
-async def _collect(service: ChatStreamService, prepared: PreparedChatStream):
-    async def is_disconnected():
+async def _collect(service: ChatStreamService, prepared: PreparedChatStream, is_disconnected=None):
+    async def never():
         return False
 
-    return [event async for event in service.stream_events(prepared, is_disconnected)]
+    return [
+        event
+        async for event in service.stream_events(prepared, is_disconnected or never)
+    ]
+
+
+def _patch_budget(record_task_usage, record_daily_usage=None):
+    return (
+        patch(
+            "app.services.chat.stream.record_task_usage_async", record_task_usage
+        ),
+        patch(
+            "app.services.chat.stream.record_platform_daily_usage_async",
+            record_daily_usage or AsyncMock(return_value=False),
+        ),
+    )
 
 
 @pytest.mark.anyio
-async def test_on_llm_end_and_on_chat_model_end_are_billed_once(
-    tmp_path, monkeypatch
-):
-    """The same LLM call must never be billed twice."""
+async def test_same_cumulative_total_is_billed_once(tmp_path, monkeypatch):
+    """Repeated samples of one step's cumulative total bill exactly once."""
     run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, BudgetHost(executor_totals=(150,)))
 
     record_task_usage = AsyncMock(return_value=False)
     record_daily_usage = AsyncMock(return_value=False)
-
-    events = [
-        _llm_end("run-a", 100, 50),
-        _chat_model_end("run-a", 100, 50),
-    ]
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_graph_events(events),
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", record_task_usage
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        record_daily_usage,
-    ):
+    task_patch, daily_patch = _patch_budget(record_task_usage, record_daily_usage)
+    with task_patch, daily_patch:
         await _collect(service, prepared)
 
     assert record_task_usage.await_count == 1, (
-        "one LLM call must produce exactly one budget write"
+        "one LLM step must produce exactly one budget write"
     )
-    tokens = record_task_usage.await_args.args[1]
-    assert tokens == 150
+    assert record_task_usage.await_args.args[1] == 150
     assert record_task_usage.await_args.kwargs["count_step"] is True
     assert record_daily_usage.await_count == 1
     assert record_daily_usage.await_args.args[1] == 150
@@ -164,34 +188,29 @@ async def test_on_llm_end_and_on_chat_model_end_are_billed_once(
 
 @pytest.mark.anyio
 async def test_every_llm_step_is_billed_separately(tmp_path, monkeypatch):
-    """Two LLM calls produce two budget writes - one per step."""
+    """Two turns bill their full cumulative usage with no double-billing.
+
+    The native runner publishes bus events while the stream consumer
+    samples them concurrently, so consecutive step deltas may coalesce
+    into fewer writes; the invariant that matters is that the billed
+    total equals the final cumulative total exactly (never more, never
+    less), with every write counting a step.
+    """
     run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
     prepared = _prepared(run_id)
+    _install_host(
+        monkeypatch, BudgetHost(executor_totals=(150, 180), turns=2)
+    )
 
     record_task_usage = AsyncMock(return_value=False)
-
-    events = [
-        _llm_end("run-a", 100, 50),
-        _chat_model_end("run-a", 100, 50),
-        _llm_end("run-b", 20, 10),
-        _chat_model_end("run-b", 20, 10),
-    ]
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_graph_events(events),
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", record_task_usage
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        AsyncMock(return_value=False),
-    ):
+    task_patch, daily_patch = _patch_budget(record_task_usage)
+    with task_patch, daily_patch:
         await _collect(service, prepared)
 
-    assert record_task_usage.await_count == 2
-    assert [call.args[1] for call in record_task_usage.await_args_list] == [150, 30]
+    billed = [call.args[1] for call in record_task_usage.await_args_list]
+    assert billed, "usage must be written"
+    assert sum(billed) == 180
     assert all(
         call.kwargs["count_step"] is True
         for call in record_task_usage.await_args_list
@@ -204,9 +223,9 @@ async def test_pending_usage_is_flushed_when_the_step_write_fails(
 ):
     """A failed budget write must not lose the usage of the step."""
     run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, BudgetHost(executor_totals=(150,)))
 
     written: list[int] = []
     calls: list[int] = []
@@ -218,17 +237,8 @@ async def test_pending_usage_is_flushed_when_the_step_write_fails(
         written.append(tokens)
         return False
 
-    events = [_llm_end("run-a", 100, 50)]
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_graph_events(events),
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", flaky_record
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        AsyncMock(return_value=False),
-    ):
+    task_patch, daily_patch = _patch_budget(flaky_record)
+    with task_patch, daily_patch:
         await _collect(service, prepared)
 
     assert calls, "the step write must have been attempted"
@@ -242,99 +252,127 @@ async def test_usage_is_billed_once_when_the_stream_is_cancelled(
 ):
     """A cancelled stream keeps the accounting and never bills twice."""
     run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
     prepared = _prepared(run_id)
+    _install_host(
+        monkeypatch, BudgetHost(executor_totals=(150,), hang_finalizer=True)
+    )
 
     record_task_usage = AsyncMock(return_value=False)
 
-    async def cancelling_graph(*args, **kwargs):
-        yield _llm_end("run-a", 100, 50)
-        raise asyncio.CancelledError()
+    async def is_disconnected():
+        return True
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=cancelling_graph,
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", record_task_usage
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        AsyncMock(return_value=False),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            await _collect(service, prepared)
+    task_patch, daily_patch = _patch_budget(record_task_usage)
+    with task_patch, daily_patch:
+        await _collect(service, prepared, is_disconnected=is_disconnected)
 
+    service.outcome.mark_disconnected.assert_called_once()
     assert record_task_usage.await_count == 1
     assert record_task_usage.await_args.args[1] == 150
 
 
-@pytest.mark.anyio
-async def test_events_without_a_run_id_are_billed_separately(tmp_path, monkeypatch):
-    """An event without a run id must not be dropped from the accounting.
+def test_events_without_a_run_id_are_billed_separately():
+    """Anonymous accumulator keys must not collapse into one bucket.
 
-    Collapsing every anonymous event into a single bucket would bill only the
-    first LLM call and silently weaken the quota control.
+    Collapsing every anonymous event into a single bucket would bill only
+    the first LLM call and silently weaken the quota control.
     """
-    run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
-    prepared = _prepared(run_id)
-
-    record_task_usage = AsyncMock(return_value=False)
-
-    first = _llm_end("run-a", 100, 50)
-    second = _llm_end("run-a", 20, 10)
-    # Both events lost their run id - they must not share a bucket.
-    first.pop("run_id")
-    second.pop("run_id")
-
-    events = [first, second]
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_graph_events(events),
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", record_task_usage
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        AsyncMock(return_value=False),
-    ):
-        await _collect(service, prepared)
-
-    assert [call.args[1] for call in record_task_usage.await_args_list] == [150, 30], (
-        "every LLM call without a run id must be billed on its own"
-    )
+    accumulator = _StepUsageAccumulator()
+    assert accumulator.record("", 100, 50) == (100, 50)
+    assert accumulator.record("", 20, 10) == (20, 10)
+    # Same key + same cumulative total: nothing new to bill.
+    assert accumulator.record("run-a", 100, 50) == (100, 50)
+    assert accumulator.record("run-a", 100, 50) == (0, 0)
+    assert accumulator.input_tokens == 220
 
 
 @pytest.mark.anyio
 async def test_budget_exceeded_stops_the_stream(tmp_path, monkeypatch):
-    """The budget guard still raises at the same point in the stream."""
+    """The budget guard stops the native stream before any validated delta."""
     run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _build_service(tmp_path, monkeypatch, project_id)
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, BudgetHost(executor_totals=(150,)))
 
     record_task_usage = AsyncMock(return_value=True)
+    task_patch, daily_patch = _patch_budget(record_task_usage)
+    with task_patch, daily_patch:
+        streamed = await _collect(service, prepared)
+
+    error_events = [event for event in streamed if event["event"] == "error"]
+    assert error_events, "an exceeded budget must end the stream with an error"
+    assert '"budget_exceeded"' in error_events[-1]["data"]
+    assert "message.delta" not in [event["event"] for event in streamed]
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "budget_exceeded"
+    service.outcome.mark_completed.assert_not_called()
+    ids = [int(event["id"]) for event in streamed]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+
+@pytest.mark.anyio
+async def test_daily_budget_exceeded_marks_task_and_stops_stream(
+    tmp_path, monkeypatch
+):
+    """Daily platform budget: task flag is set and the reason is propagated."""
+    run_id = uuid.uuid4()
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
+    prepared = _prepared(run_id)
+    _install_host(monkeypatch, BudgetHost(executor_totals=(150,)))
+
+    record_task_usage = AsyncMock(return_value=False)
+    record_daily_usage = AsyncMock(return_value=True)
     mark_exceeded = AsyncMock()
-
-    events = [_llm_end("run-a", 100, 50)]
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=_graph_events(events),
-    ), patch(
-        "app.services.chat.stream.record_task_usage_async", record_task_usage
-    ), patch(
-        "app.services.chat.stream.record_platform_daily_usage_async",
-        AsyncMock(return_value=False),
-    ), patch(
+    task_patch, daily_patch = _patch_budget(record_task_usage, record_daily_usage)
+    with task_patch, daily_patch, patch(
         "app.services.chat.stream.mark_task_budget_exceeded_async", mark_exceeded
     ):
         streamed = await _collect(service, prepared)
 
-    error_events = [
-        event for event in streamed if event["event"] == "error"
-    ]
-    assert error_events, "an exceeded budget must end the stream with an error"
-    assert '"budget_exceeded"' in error_events[-1]["data"]
+    mark_exceeded.assert_called_once()
+    error_events = [event for event in streamed if event["event"] == "error"]
+    assert error_events
+    payload = error_events[-1]["data"]
+    assert '"budget_exceeded"' in payload
+    assert '"daily_platform_budget"' in payload
+    assert "message.delta" not in [event["event"] for event in streamed]
     service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "budget_exceeded"
+    ids = [int(event["id"]) for event in streamed]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+
+@pytest.mark.anyio
+async def test_finally_flush_retries_once_after_residual_failure(
+    tmp_path, monkeypatch
+):
+    """The residual finally-flush retries once when its first write fails.
+
+    Sequence: the mid-loop step write fails (call 1, stream settles as
+    agent_failure), the finally residual flush fails too (call 2), and the
+    single residual retry persists the usage (call 3) — written exactly once.
+    """
+    run_id = uuid.uuid4()
+    service = _build_service(tmp_path, monkeypatch, uuid.uuid4())
+    prepared = _prepared(run_id)
+    _install_host(monkeypatch, BudgetHost(executor_totals=(150,)))
+
+    written: list[int] = []
+    calls: list[int] = []
+
+    async def flaky_record(task_id, tokens, cost_usd, *, count_step=True):
+        calls.append(tokens)
+        if len(calls) <= 2:
+            raise RuntimeError("database is down")
+        written.append(tokens)
+        return False
+
+    task_patch, daily_patch = _patch_budget(flaky_record)
+    with task_patch, daily_patch:
+        await _collect(service, prepared)
+
+    assert calls == [150, 150, 150]
+    assert written == [150], "the retry must persist the usage exactly once"
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "agent_failure"

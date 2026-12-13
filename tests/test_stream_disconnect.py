@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.core.llm.types import LLMError, LLMFailureCode
 from app.schemas.dto.chat import PreparedChatStream
+from app.services.agent.runtime.loop import AgentLoopRunner
 from app.services.chat.stream import ChatStreamService
 
 
@@ -69,6 +71,80 @@ def _prepared(run_id: uuid.UUID) -> PreparedChatStream:
     )
 
 
+class MinimalHost:
+    """Protocol-complete host; override single steps per scenario."""
+
+    async def planner(self, state, config=None):
+        return {}
+
+    async def reasoner(self, state, config=None):
+        return {"_pending_code": "print('Code')"}
+
+    async def executor(self, state, config=None):
+        return {"execution_status": "completed", "current_turn": 1}
+
+    async def execution_validator(self, state, config=None):
+        return {}
+
+    async def observer(self, state, config=None):
+        return {"is_complete": True, "stop_reason": "completed"}
+
+    async def finalizer(self, state, config=None):
+        return {"final_answer": "Final [1]"}
+
+    async def citation_validator(self, state, config=None):
+        return {"unverified_claims": None, "validated_evidence": []}
+
+    async def memory_extractor(self, state, config=None):
+        return {}
+
+
+class HangingReasonerHost(MinimalHost):
+    async def reasoner(self, state, config=None):
+        await asyncio.sleep(30)
+        return {}
+
+
+class SlowPlannerHost(MinimalHost):
+    async def planner(self, state, config=None):
+        await asyncio.sleep(0.15)
+        return {}
+
+
+class ExplodingReasonerHost(MinimalHost):
+    async def reasoner(self, state, config=None):
+        raise asyncio.CancelledError()
+
+
+class FailingReasonerHost(MinimalHost):
+    async def reasoner(self, state, config=None):
+        raise LLMError(LLMFailureCode.RATE_LIMITED, "provider unavailable")
+
+
+class HangingFinalizerHost(MinimalHost):
+    async def finalizer(self, state, config=None):
+        await asyncio.sleep(30)
+        return {}
+
+
+class HangingMemoryHost(MinimalHost):
+    async def memory_extractor(self, state, config=None):
+        await asyncio.sleep(30)
+        return {}
+
+
+class EmptyFinalizerHost(MinimalHost):
+    async def finalizer(self, state, config=None):
+        return {"final_answer": ""}
+
+
+def _install_host(monkeypatch, host):
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
+
+    monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
+
+
 @pytest.mark.anyio
 async def test_cancelled_error_settles_run_as_disconnected(monkeypatch, tmp_path):
     """A cancelled SSE generator must persist a terminal state before re-raising."""
@@ -76,18 +152,11 @@ async def test_cancelled_error_settles_run_as_disconnected(monkeypatch, tmp_path
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
+    _install_host(monkeypatch, ExplodingReasonerHost())
 
-    async def exploding_graph(*args, **kwargs):
-        raise asyncio.CancelledError()
-        yield  # pragma: no cover - generator marker
-
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=exploding_graph,
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            async for _event in service.stream_events(prepared, AsyncMock(return_value=False)):
-                pass
+    with pytest.raises(asyncio.CancelledError):
+        async for _event in service.stream_events(prepared, AsyncMock(return_value=False)):
+            pass
 
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_cancelled.assert_not_called()
@@ -99,29 +168,34 @@ async def test_cancelled_error_settles_run_as_disconnected(monkeypatch, tmp_path
 async def test_cancelled_error_marks_cancelled_when_user_cancelled(
     monkeypatch, tmp_path
 ):
-    """A user-cancelled run must be marked cancelled, not disconnected."""
+    """A user-cancelled run must be marked cancelled, not disconnected.
+
+    The user flag is an internal cancellation source (the SSE client is
+    still connected, e.g. the stop button), so the stream settles with a
+    ``cancelled`` error event and ends normally — unlike an ASGI-level
+    generator cancellation, which still propagates after settling.
+    """
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
 
-    async def exploding_graph(*args, **kwargs):
-        raise asyncio.CancelledError()
-        yield  # pragma: no cover - generator marker
+    _install_host(monkeypatch, ExplodingReasonerHost())
 
     with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=exploding_graph,
-    ), patch(
         "app.services.chat.stream.stream_state_manager.is_cancelled",
         return_value=True,
     ):
-        with pytest.raises(asyncio.CancelledError):
-            async for _event in service.stream_events(prepared, AsyncMock(return_value=False)):
-                pass
+        events = [
+            event
+            async for event in service.stream_events(
+                prepared, AsyncMock(return_value=False)
+            )
+        ]
 
     service.outcome.mark_cancelled.assert_called_once()
     service.outcome.mark_disconnected.assert_not_called()
+    assert '"cancelled"' in "".join(event["data"] for event in events)
 
 
 @pytest.mark.anyio
@@ -134,20 +208,9 @@ async def test_client_disconnect_settles_disconnected_exactly_once(
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
 
-    async def graph(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        await asyncio.sleep(0.05)
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        # If the loop fails to stop, this raise would settle a second time.
-        raise asyncio.CancelledError()
+    # The reasoner hangs after the planner completed; the disconnect must
+    # settle the run exactly once instead of letting it run to a timeout.
+    _install_host(monkeypatch, HangingReasonerHost())
 
     polls = {"n": 0}
 
@@ -155,14 +218,10 @@ async def test_client_disconnect_settles_disconnected_exactly_once(
         polls["n"] += 1
         return polls["n"] > 1
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=graph,
-    ):
-        events = [
-            event
-            async for event in service.stream_events(prepared, is_disconnected)
-        ]
+    events = [
+        event
+        async for event in service.stream_events(prepared, is_disconnected)
+    ]
 
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_cancelled.assert_not_called()
@@ -191,27 +250,16 @@ async def test_total_timeout_interrupts_hung_graph_without_events(
     prepared = _prepared(run_id)
     monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
 
-    async def graph(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        await asyncio.sleep(30)  # hung node emits nothing further
-        yield {"event": "on_chain_end", "metadata": {}, "data": {}}
+    _install_host(monkeypatch, HangingReasonerHost())
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=graph,
-    ):
-        started = _time.perf_counter()
-        events = [
-            event
-            async for event in service.stream_events(
-                prepared, AsyncMock(return_value=False)
-            )
-        ]
-        elapsed = _time.perf_counter() - started
+    started = _time.perf_counter()
+    events = [
+        event
+        async for event in service.stream_events(
+            prepared, AsyncMock(return_value=False)
+        )
+    ]
+    elapsed = _time.perf_counter() - started
 
     assert elapsed < 2.0
     service.outcome.mark_failed.assert_called_once()
@@ -231,13 +279,7 @@ async def test_fallback_branch_cancel_settles_with_monotonic_ids(
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
 
-    async def graph(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        raise RuntimeError("graph unavailable")
+    # Turn-1 provider failure is recoverable -> direct-RAG fallback branch.
 
     async def fake_fallback_events(**kwargs):
         yield {"id": "10", "event": "agent.plan", "data": "{}"}
@@ -255,14 +297,11 @@ async def test_fallback_branch_cancel_settles_with_monotonic_ids(
         polls["n"] += 1
         return polls["n"] > 2
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=graph,
-    ):
-        events = [
-            event
-            async for event in service.stream_events(prepared, is_disconnected)
-        ]
+    _install_host(monkeypatch, FailingReasonerHost())
+    events = [
+        event
+        async for event in service.stream_events(prepared, is_disconnected)
+    ]
 
     service.outcome.mark_disconnected.assert_called_once()
     ids = [int(event["id"]) for event in events]
@@ -281,29 +320,14 @@ async def test_total_timeout_settles_stream_timeout_once(monkeypatch, tmp_path):
     prepared = _prepared(run_id)
     monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
 
-    async def graph(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        await asyncio.sleep(0.15)
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
+    _install_host(monkeypatch, SlowPlannerHost())
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=graph,
-    ):
-        events = [
-            event
-            async for event in service.stream_events(
-                prepared, AsyncMock(return_value=False)
-            )
-        ]
+    events = [
+        event
+        async for event in service.stream_events(
+            prepared, AsyncMock(return_value=False)
+        )
+    ]
 
     service.outcome.mark_failed.assert_called_once()
     args, _kwargs = service.outcome.mark_failed.call_args
@@ -329,32 +353,104 @@ async def test_total_timeout_interrupts_a_silent_hung_graph(monkeypatch, tmp_pat
     prepared = _prepared(run_id)
     monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
 
-    async def graph(*args, **kwargs):
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {},
-        }
-        await asyncio.sleep(30)  # hung node: no events at all
-        yield {"event": "on_chain_end", "metadata": {}, "data": {}}
+    _install_host(monkeypatch, HangingReasonerHost())
 
-    with patch(
-        "app.graph.graphs.agent_graph.agent_graph.astream_events",
-        side_effect=graph,
-    ):
-        started = _time.perf_counter()
-        events = [
-            event
-            async for event in service.stream_events(
-                prepared, AsyncMock(return_value=False)
-            )
-        ]
-        elapsed = _time.perf_counter() - started
+    started = _time.perf_counter()
+    events = [
+        event
+        async for event in service.stream_events(
+            prepared, AsyncMock(return_value=False)
+        )
+    ]
+    elapsed = _time.perf_counter() - started
 
     assert elapsed < 2.0
     service.outcome.mark_failed.assert_called_once()
     assert service.outcome.mark_failed.call_args.args[2] == "stream_timeout"
     assert '"stream_timeout"' in "".join(e["data"] for e in events)
+
+
+@pytest.mark.anyio
+async def test_total_timeout_during_synthesis_settles_timeout(monkeypatch, tmp_path):
+    """Deadline fires while the finalizer hangs (synthesis, not search)."""
+    import time as _time
+
+    from app.config.settings import settings
+
+    run_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, uuid.uuid4())
+    prepared = _prepared(run_id)
+    monkeypatch.setattr(settings, "CHAT_STREAM_TOTAL_TIMEOUT_SECONDS", 0.05)
+    _install_host(monkeypatch, HangingFinalizerHost())
+
+    started = _time.perf_counter()
+    events = [
+        event
+        async for event in service.stream_events(
+            prepared, AsyncMock(return_value=False)
+        )
+    ]
+    assert _time.perf_counter() - started < 2.0
+
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "stream_timeout"
+    assert "message.delta" not in [event["event"] for event in events]
+    ids = [int(event["id"]) for event in events]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+
+@pytest.mark.anyio
+async def test_disconnect_during_memory_extraction_settles_disconnected(
+    monkeypatch, tmp_path
+):
+    """Cancel while post-answer memory extraction hangs: the buffered
+    delta must never reach the client and the run settles disconnected."""
+    import time as _time
+
+    run_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, uuid.uuid4())
+    prepared = _prepared(run_id)
+    _install_host(monkeypatch, HangingMemoryHost())
+
+    async def is_disconnected():
+        return True
+
+    started = _time.perf_counter()
+    events = [
+        event
+        async for event in service.stream_events(prepared, is_disconnected)
+    ]
+    assert _time.perf_counter() - started < 3.0
+
+    service.outcome.mark_disconnected.assert_called_once()
+    service.outcome.mark_completed.assert_not_called()
+    assert "message.delta" not in [event["event"] for event in events]
+    ids = [int(event["id"]) for event in events]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)
+
+
+@pytest.mark.anyio
+async def test_empty_final_answer_settles_as_agent_failure(monkeypatch, tmp_path):
+    """Stream-level mapping of an empty synthesized answer: terminal
+    agent_failure settlement, no delta, no completed outcome."""
+    run_id = uuid.uuid4()
+    service = _service(monkeypatch, tmp_path, uuid.uuid4())
+    prepared = _prepared(run_id)
+    _install_host(monkeypatch, EmptyFinalizerHost())
+
+    events = [
+        event
+        async for event in service.stream_events(
+            prepared, AsyncMock(return_value=False)
+        )
+    ]
+
+    assert events[-1]["event"] == "error"
+    assert '"agent_failure"' in events[-1]["data"]
+    assert "message.delta" not in [event["event"] for event in events]
+    service.outcome.mark_failed.assert_called_once()
+    assert service.outcome.mark_failed.call_args.args[2] == "agent_failure"
+    service.outcome.mark_completed.assert_not_called()
 
 
 @pytest.mark.anyio

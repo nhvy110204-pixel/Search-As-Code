@@ -1,181 +1,164 @@
-import pytest
-import uuid
+"""API-level SSE stream test through ChatStreamService on the native loop.
+
+Phase 4: the legacy graph engine was removed; this test drives the same
+scripted scenario (first draft fails citation validation, retry passes)
+through a native step host and asserts the public SSE contract the
+frontend consumes.
+"""
 import json
-import asyncio
-from unittest.mock import AsyncMock, patch, MagicMock
+import uuid
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
 from app.schemas.dto.chat import PreparedChatStream
+from app.schemas.dto.source import EvidenceRecord
+from app.services.agent.runtime.loop import AgentLoopRunner
 from app.services.chat.stream import ChatStreamService
-from app.models.chat_session import ChatSession
-from app.services.chat.stream_state import stream_state_manager
+
 
 class MockRedis:
     def __init__(self):
         self.store = {}
+
     def get(self, key):
         return self.store.get(key)
+
     def exists(self, key):
         return 1 if key in self.store else 0
+
+    def setex(self, key, ttl, value):
+        self.store[key] = value
+        return 1
+
     def delete(self, key):
         if key in self.store:
             del self.store[key]
             return 1
         return 0
 
-@pytest.mark.anyio
-@patch("app.services.core.redis_service.redis_cache_service.redis", new_callable=MockRedis)
-@patch("app.graph.graphs.agent_graph.agent_graph.aget_state", new_callable=AsyncMock)
-@patch("app.graph.graphs.agent_graph.agent_graph.astream_events")
-async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, mock_redis, tmp_path, monkeypatch):
-    # Setup mock events
-    async def mock_events_generator(*args, **kwargs):
-        # 1. Planner starts and ends
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {}
+    def zrem(self, *_args):
+        return 1
+
+
+class ScriptedHost:
+    def __init__(self):
+        self.document_id = uuid.uuid4()
+        self.chunk_id = uuid.uuid4()
+        self.record = EvidenceRecord(
+            evidence_id="cit-" + "a" * 24,
+            evidence_index=1,
+            document_id=self.document_id,
+            chunk_id=self.chunk_id,
+            source_digest="b" * 64,
+            page_index=0,
+            page_number=1,
+            parser_signature="phase8-test-parser",
+            preview_url=(
+                f"/api/v1/source-preview/documents/{self.document_id}/pages/0"
+                f"?source_digest={'b' * 64}"
+            ),
+        )
+        self.finalizer_calls = 0
+        self.validator_calls = 0
+        self.planner_state = None
+
+    def _hit(self):
+        return {
+            "title": r"C:\private\document.pdf",
+            "content": "Validated source text sk-abcdefghijklmnop",
+            "score": 0.9,
+            "file_path": r"C:\private\document.pdf",
+            "metadata": {
+                "storage_path": r"C:\private\document.pdf",
+                "document_id": str(self.document_id),
+                "chunk_id": str(self.chunk_id),
+                "source_digest": "b" * 64,
+                "page_index": 0,
+                "crop": None,
+                "parser_signature": "phase8-test-parser",
+            },
         }
-        from langchain_core.messages import AIMessage
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "planner"},
-            "data": {"output": {"messages": [AIMessage(content="Planning to search.")]}}
+
+    async def planner(self, state, config=None):
+        self.planner_state = dict(state)
+        return {}
+
+    async def reasoner(self, state, config=None):
+        return {"_pending_code": "print('Code')"}
+
+    async def executor(self, state, config=None):
+        return {
+            "turns": [
+                {
+                    "turn_number": 1,
+                    "generated_code": "print('Code')",
+                    "stdout": "Output",
+                    "stderr": "",
+                    "returncode": 0,
+                    "sdk_calls": 0,
+                    "state_files": [],
+                    "action_summary": "run",
+                    "outcome_summary": "ok",
+                }
+            ],
+            "turn_summaries": [{"turn": 1, "action": "run", "outcome": "ok"}],
+            "current_turn": 1,
+            "execution_status": "completed",
+            "selected_evidence": [self._hit()],
+            "selected_evidence_run_id": str(state.get("task_id")),
+            "selected_evidence_turn": 1,
+            "retrieval_artifact_status": "loaded",
+            "state_files": [],
         }
-        # 2. Reasoner starts and ends with code
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {}
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"chunk": "Internal reasoning before the script"},
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "reasoner"},
-            "data": {"output": {"_pending_code": "print('Code')"}}
-        }
-        # 3. Executor starts and ends
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {}
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "executor"},
-            "data": {"output": {"turns": [{"stdout": "Output", "stderr": "", "returncode": 0}]}}
-        }
-        # 4. Unverified drafts stay buffered and are discarded on validation failure.
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {}
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Invalid draft [2]"}
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"output": {"final_answer": "Invalid draft [2]"}}
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": ["2"], "citation_retry_counter": 1}}
-        }
-        yield {
-            "event": "on_chain_start",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {}
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "Final "}
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "response "}
-        }
-        yield {
-            "event": "on_llm_stream",
-            "metadata": {"langgraph_node": "finalizer"},
-            "data": {"chunk": "[1]"}
-        }
-        yield {
-            "event": "on_chain_end",
-            "metadata": {"langgraph_node": "citation_validator"},
-            "data": {"output": {"unverified_claims": None, "final_answer": "Final response [1]"}}
-        }
-    
-    mock_astream_events.side_effect = mock_events_generator
-    
-    # Setup mock final state
-    run_id = uuid.uuid4()
-    document_id = uuid.uuid4()
-    chunk_id = uuid.uuid4()
-    state_dir = tmp_path / "sac_states" / str(run_id)
-    state_dir.mkdir(parents=True)
-    (state_dir / "final_results.json").write_text(
-        json.dumps(
-            {
-                "evidence": [
-                    {
-                        "title": r"C:\private\document.pdf",
-                        "content": "Validated source text sk-abcdefghijklmnop",
-                        "score": 0.9,
-                        "file_path": r"C:\private\document.pdf",
-                        "metadata": {
-                            "storage_path": r"C:\private\document.pdf",
-                            "document_id": str(document_id),
-                            "chunk_id": str(chunk_id),
-                            "source_digest": "b" * 64,
-                            "page_index": 0,
-                            "crop": None,
-                            "parser_signature": "phase8-test-parser",
-                        },
-                    }
-                ]
+
+    async def execution_validator(self, state, config=None):
+        return {}
+
+    async def observer(self, state, config=None):
+        return {"is_complete": True, "stop_reason": "completed"}
+
+    async def finalizer(self, state, config=None):
+        self.finalizer_calls += 1
+        draft = (
+            "Invalid draft [2]"
+            if self.finalizer_calls == 1
+            else "Final response [1]"
+        )
+        return {"final_answer": draft}
+
+    async def citation_validator(self, state, config=None):
+        self.validator_calls += 1
+        if self.validator_calls == 1:
+            return {
+                "unverified_claims": ["2"],
+                "citation_retry_counter": 1,
+                "final_answer": state.get("final_answer"),
             }
-        ),
-        encoding="utf-8",
+        return {
+            "unverified_claims": None,
+            "validated_evidence": [self.record],
+            "final_answer": state.get("final_answer"),
+        }
+
+    async def memory_extractor(self, state, config=None):
+        return {}
+
+
+@pytest.mark.anyio
+async def test_stream_sac_events_success(monkeypatch, tmp_path):
+    run_id = uuid.uuid4()
+    host = ScriptedHost()
+
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
+
+    monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
+    monkeypatch.setattr(
+        "app.services.core.redis_service.redis_cache_service.redis",
+        MockRedis(),
     )
-    from app.schemas.dto.source import EvidenceRecord
 
-    mock_state_obj = MagicMock()
-    mock_state_obj.values = {
-        "final_answer": "Final response [1]",
-        "total_tokens": 150,
-        "current_turn": 1,
-        "selected_evidence_run_id": str(run_id),
-        "selected_evidence_turn": 1,
-        "selected_evidence": json.loads(
-            (state_dir / "final_results.json").read_text(encoding="utf-8")
-        )["evidence"],
-        "evidence_reuse_approved": False,
-        "validated_evidence": [
-            EvidenceRecord(
-                evidence_id="cit-" + "a" * 24,
-                evidence_index=1,
-                document_id=document_id,
-                chunk_id=chunk_id,
-                source_digest="b" * 64,
-                page_index=0,
-                page_number=1,
-                parser_signature="phase8-test-parser",
-                preview_url=f"/api/v1/source-preview/documents/{document_id}/pages/0?source_digest={'b' * 64}",
-            )
-        ],
-    }
-    mock_aget_state.return_value = mock_state_obj
-
-    # Prepare input
     prepared = PreparedChatStream(
         run_id=run_id,
         user_id=uuid.uuid4(),
@@ -194,52 +177,45 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
         ],
     )
 
-    # Mock DB Session & ChatSession project lookup
     mock_db = MagicMock()
     mock_session_factory = MagicMock()
     mock_db_session = MagicMock()
     mock_session_factory.return_value = mock_db_session
-    
+
     mock_chat_session = MagicMock()
     mock_chat_session.project_id = uuid.uuid4()
-    # ChatSessionRepository.get() resolves through db.execute(...).scalars().first()
-    mock_db_session.execute.return_value.scalars.return_value.first.return_value = mock_chat_session
+    mock_db_session.execute.return_value.scalars.return_value.first.return_value = (
+        mock_chat_session
+    )
     mock_db_session.query().filter().first.return_value = mock_chat_session
 
-    # Initialize service
     service = ChatStreamService(db=mock_db, session_factory=mock_session_factory)
-    monkeypatch.setattr("app.services.chat.stream.tempfile.gettempdir", lambda: str(tmp_path))
-    
-    # Mock outcome tracker methods so it does not write to real database
+    monkeypatch.setattr(
+        "app.services.chat.stream.tempfile.gettempdir", lambda: str(tmp_path)
+    )
     service.outcome = MagicMock()
 
     async def is_disconnected():
         return False
 
-    # Collect SSE events
     events = []
     async for event in service.stream_events(prepared, is_disconnected):
         events.append(event)
 
-    # Assert event names
     event_names = [e["event"] for e in events]
     assert "message.created" in event_names
     assert "agent.plan" in event_names
     assert "agent.code" in event_names
     assert "agent.code.delta" not in event_names
-    assert all(
-        "Internal reasoning before the script" not in event["data"]
-        and "Invalid draft [2]" not in event["data"]
-        for event in events
-    )
+    assert all("Invalid draft [2]" not in event["data"] for event in events)
     assert "agent.sandbox_output" in event_names
     assert "message.delta" in event_names
     assert "message.done" in event_names
-    graph_initial_state = mock_astream_events.call_args.args[0]
-    assert graph_initial_state["directive"] == "Query"
-    assert graph_initial_state["conversation_history"] == prepared.conversation_history
 
-    # Check contents
+    # The loop's initial state carries the prepared directive/history.
+    assert host.planner_state["directive"] == "Query"
+    assert host.planner_state["conversation_history"] == prepared.conversation_history
+
     plan_event = [e for e in events if e["event"] == "agent.plan" and "completed" in e["data"]][0]
     plan_data = json.loads(plan_event["data"])
     assert "plan" not in plan_data
@@ -258,8 +234,11 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
     done_data = json.loads(done_event["data"])
     assert done_data["content"] == "Final response [1]"
     assert "sac_final_state_load" in done_data["stage_timings_ms"]
+    assert "sac_answer_repair" in done_data["stage_timings_ms"]
+    assert "sac_citation_validation" in done_data["stage_timings_ms"]
     assert "sac_response_persistence" in done_data["stage_timings_ms"]
     assert "message.reset" not in event_names
+
     validated_idx = max(
         i
         for i, event in enumerate(events)
@@ -271,16 +250,16 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
         for event in events[validated_idx + 1:]
         if event["event"] == "message.delta"
     ]
-    assert answer_deltas == ["Final ", "response ", "[1]"]
     assert "".join(answer_deltas) == "Final response [1]"
+
     retrieval_events = [e for e in events if e["event"] == "agent.retrieval"]
     assert len(retrieval_events) == 1
     retrieval_event = json.loads(retrieval_events[0]["data"])
     assert retrieval_event["page_number"] == 1
     assert retrieval_event["evidence_index"] == 1
     assert retrieval_event["preview_url"].startswith("/api/v1/source-preview/")
-    assert retrieval_event["document_id"] == str(document_id)
-    assert retrieval_event["chunk_id"] == str(chunk_id)
+    assert retrieval_event["document_id"] == str(host.document_id)
+    assert retrieval_event["chunk_id"] == str(host.chunk_id)
     assert retrieval_event["source_digest"] == "b" * 64
     assert retrieval_event["title"] == "document.pdf"
     assert "[redacted]" in retrieval_event["snippet"]
@@ -293,4 +272,99 @@ async def test_stream_sac_events_success(mock_astream_events, mock_aget_state, m
         "cache_path",
     } & retrieval_event.keys()
     assert done_data["citations"] == [retrieval_event]
-    assert [int(event["id"]) for event in events] == sorted(int(event["id"]) for event in events)
+    assert [int(event["id"]) for event in events] == sorted(
+        int(event["id"]) for event in events
+    )
+
+
+async def _run_cache_scenario(monkeypatch, tmp_path, *, query_hash="cache-hash-1"):
+    host = ScriptedHost()
+
+    def factory(bus, cancellation):
+        return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
+
+    monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
+    monkeypatch.setattr(
+        "app.services.core.redis_service.redis_cache_service.redis",
+        MockRedis(),
+    )
+
+    prepared = PreparedChatStream(
+        run_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        user_message_id=uuid.uuid4(),
+        assistant_message_id=uuid.uuid4(),
+        messages=[
+            {"role": "system", "content": "provider instructions"},
+            {"role": "user", "content": "Query"},
+        ],
+        conversation_history=[],
+        query_hash=query_hash,
+    )
+
+    mock_db = MagicMock()
+    mock_session_factory = MagicMock()
+    mock_db_session = MagicMock()
+    mock_session_factory.return_value = mock_db_session
+    mock_chat_session = MagicMock()
+    mock_chat_session.project_id = uuid.uuid4()
+    mock_db_session.execute.return_value.scalars.return_value.first.return_value = (
+        mock_chat_session
+    )
+    mock_db_session.query().filter().first.return_value = mock_chat_session
+
+    service = ChatStreamService(db=mock_db, session_factory=mock_session_factory)
+    monkeypatch.setattr(
+        "app.services.chat.stream.tempfile.gettempdir", lambda: str(tmp_path)
+    )
+    service.outcome = MagicMock()
+
+    async def is_disconnected():
+        return False
+
+    events = [
+        event async for event in service.stream_events(prepared, is_disconnected)
+    ]
+    return events, service
+
+
+@pytest.mark.anyio
+async def test_native_enqueues_semantic_cache_and_keeps_lock(monkeypatch, tmp_path):
+    """A validated native answer enqueues the cache write (off-loop) and
+    the finally block must not release the semantic-cache lock."""
+    release_lock = AsyncMock()
+    with patch(
+        "app.services.chat.stream.save_semantic_cache.delay"
+    ) as delay, patch(
+        "app.services.chat.stream.semantic_cache.release_lock_async", release_lock
+    ):
+        events, service = await _run_cache_scenario(monkeypatch, tmp_path)
+
+    assert events[-1]["event"] == "message.done"
+    service.outcome.mark_completed.assert_called_once()
+    delay.assert_called_once()
+    args = delay.call_args.args
+    assert args[0] == "Query"
+    assert args[1] == "Final response [1]"
+    assert args[4] == "cache-hash-1"
+    assert args[7] and args[7][0]["evidence_index"] == 1
+    release_lock.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_native_semantic_cache_enqueue_failure_does_not_fail_stream(
+    monkeypatch, tmp_path
+):
+    """Broker down on enqueue: the answered stream still completes."""
+    with patch(
+        "app.services.chat.stream.save_semantic_cache.delay",
+        side_effect=RuntimeError("broker unavailable"),
+    ):
+        events, service = await _run_cache_scenario(monkeypatch, tmp_path)
+
+    assert events[-1]["event"] == "message.done"
+    done = json.loads(events[-1]["data"])
+    assert done["content"] == "Final response [1]"
+    service.outcome.mark_completed.assert_called_once()
+    service.outcome.mark_failed.assert_not_called()

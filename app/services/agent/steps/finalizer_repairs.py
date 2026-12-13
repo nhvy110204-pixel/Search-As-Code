@@ -1,8 +1,9 @@
-"""Pure grounded-repair helpers extracted from the LangGraph finalizer.
+"""Pure grounded-repair helpers for the finalizer step.
 
-Canonical implementations live here (Tier 5); ``app.graph.nodes.finalizer``
-re-imports them. The service-assigned ``evidence_index`` values are never
-renumbered here — markers always reference the original indexes.
+Canonical implementations live here (Tier 5); the ``finalizer_node`` step
+in this package re-imports them. The service-assigned ``evidence_index``
+values are never renumbered here — markers always reference the original
+indexes.
 """
 from __future__ import annotations
 

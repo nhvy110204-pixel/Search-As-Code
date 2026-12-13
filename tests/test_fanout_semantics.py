@@ -202,7 +202,7 @@ async def test_fanout_writes_single_aggregate_artifact_with_partial_status(
     assert [hit["id"] for hit in artifact["hits"]] == ["a1"]
 
     # The aggregate artifact must still load as usable evidence for the turn.
-    from app.graph.evidence_io import load_turn_evidence
+    from app.services.agent.steps.evidence_io import load_turn_evidence
 
     loaded = load_turn_evidence(tmp_path, "run-123", 1)
     assert loaded.status == "partial"

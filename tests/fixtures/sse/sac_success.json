@@ -151,8 +151,7 @@
         "status"
       ],
       "values": {
-        "message_id": "<uuid>",
-        "status": "completed"
+        "message_id": "<uuid>"
       }
     },
     "message.created": {
@@ -169,6 +168,7 @@
         "message_id"
       ],
       "values": {
+        "content": "Final response [1]",
         "message_id": "<uuid>"
       }
     },
