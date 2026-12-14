@@ -3,8 +3,9 @@
 Publishers (the native loop) push ``AgentEvent``s with monotonically
 increasing ``seq``; consumers subscribe from a sequence number and receive a
 replay of the bounded in-memory history followed by live events. Replay is
-**in-process only** — it deliberately does not promise resume-after-reconnect
-across processes (that would need durable storage, Phase 4).
+**in-process only** — same-process SSE reconnect resumes from this history
+via the chat stream registry, but it does not promise resume across
+processes (that would need durable storage, Phase 4).
 
 The bus is bound to the event loop of its subscribers: ``publish`` and
 ``subscribe`` must be called from that loop's tasks (the native runner and

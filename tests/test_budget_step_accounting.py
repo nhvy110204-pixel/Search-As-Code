@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.config.settings import settings
 from app.schemas.dto.chat import PreparedChatStream
 from app.services.agent.runtime.loop import AgentLoopRunner
 from app.services.chat.stream import ChatStreamService, _StepUsageAccumulator
@@ -266,12 +267,33 @@ async def test_usage_is_billed_once_when_the_stream_is_cancelled(
 
     record_task_usage = AsyncMock(return_value=False)
 
-    async def is_disconnected():
-        return True
+    async def never_disconnected():
+        return False
 
+    # Disconnect now detaches the run; the grace watchdog settles it once
+    # the window expires without a reconnect. Simulate the ASGI client
+    # drop by cancelling the consuming task after the step was billed.
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
     task_patch, daily_patch = _patch_budget(record_task_usage)
     with task_patch, daily_patch:
-        await _collect(service, prepared, is_disconnected=is_disconnected)
+        async def drive():
+            async for _event in service.stream_events(prepared, never_disconnected):
+                pass
+
+        drive_task = asyncio.create_task(drive())
+        for _ in range(50):
+            if record_task_usage.await_count >= 1:
+                break
+            await asyncio.sleep(0.1)
+        drive_task.cancel()
+        try:
+            await drive_task
+        except asyncio.CancelledError:
+            pass
+        for _ in range(30):
+            if service.outcome.mark_disconnected.called:
+                break
+            await asyncio.sleep(0.1)
 
     service.outcome.mark_disconnected.assert_called_once()
     assert record_task_usage.await_count == 1

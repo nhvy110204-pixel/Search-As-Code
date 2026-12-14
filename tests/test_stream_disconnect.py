@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.config.settings import settings
 from app.core.llm.types import LLMError, LLMFailureCode
 from app.schemas.dto.chat import PreparedChatStream
 from app.services.agent.runtime.loop import AgentLoopRunner
@@ -145,18 +146,52 @@ def _install_host(monkeypatch, host):
     monkeypatch.setattr("app.services.chat.stream._create_native_runner", factory)
 
 
+async def _drive_until_cancelled(service, prepared, delay: float = 0.5) -> list:
+    """Drive the public stream, then simulate the ASGI client drop by
+    cancelling the consuming task (the pump detaches the producer; the
+    grace watchdog settles it). Returns the events seen before the drop."""
+    async def never_disconnected():
+        return False
+
+    events: list = []
+
+    async def drive():
+        async for event in service.stream_events(prepared, never_disconnected):
+            events.append(event)
+
+    drive_task = asyncio.create_task(drive())
+    await asyncio.sleep(delay)
+    drive_task.cancel()
+    try:
+        await drive_task
+    except asyncio.CancelledError:
+        pass
+    return events
+
+
+async def _wait_until(predicate, attempts: int = 30) -> bool:
+    for _ in range(attempts):
+        if predicate():
+            return True
+        await asyncio.sleep(0.1)
+    return predicate()
+
+
 @pytest.mark.anyio
 async def test_cancelled_error_settles_run_as_disconnected(monkeypatch, tmp_path):
-    """A cancelled SSE generator must persist a terminal state before re-raising."""
+    """A runner CancelledError must persist a terminal disconnected state.
+
+    With the pump architecture the producer's CancelledError is contained:
+    the inner stream settles the run, the pump finishes, and the public
+    consumer simply ends (there is no live client to re-raise into)."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
     _install_host(monkeypatch, ExplodingReasonerHost())
 
-    with pytest.raises(asyncio.CancelledError):
-        async for _event in service.stream_events(prepared, AsyncMock(return_value=False)):
-            pass
+    async for _event in service.stream_events(prepared, AsyncMock(return_value=False)):
+        pass
 
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_cancelled.assert_not_called()
@@ -202,35 +237,26 @@ async def test_cancelled_error_marks_cancelled_when_user_cancelled(
 async def test_client_disconnect_settles_disconnected_exactly_once(
     monkeypatch, tmp_path
 ):
-    """Phase 2: is_disconnected flip settles DISCONNECTED once, no double write."""
+    """Client drop (ASGI cancels the consumer) detaches the producer; the
+    grace watchdog settles DISCONNECTED exactly once, no double write."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
     prepared = _prepared(run_id)
 
-    # The reasoner hangs after the planner completed; the disconnect must
-    # settle the run exactly once instead of letting it run to a timeout.
+    # The reasoner hangs after the planner completed; the drop must settle
+    # the run exactly once instead of letting it run to a timeout.
     _install_host(monkeypatch, HangingReasonerHost())
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
-    polls = {"n": 0}
+    events = await _drive_until_cancelled(service, prepared)
 
-    async def is_disconnected():
-        polls["n"] += 1
-        return polls["n"] > 1
-
-    events = [
-        event
-        async for event in service.stream_events(prepared, is_disconnected)
-    ]
-
+    assert await _wait_until(lambda: service.outcome.mark_disconnected.called)
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_cancelled.assert_not_called()
     service.outcome.mark_failed.assert_not_called()
     service.outcome.mark_completed.assert_not_called()
-    serialized = "".join(event["data"] for event in events)
-    assert '"disconnected"' in serialized
-    # Phase 3 review fix: settle event ids must stay strictly increasing
-    # even on the simple_rag path (whose events are numbered downstream).
+    # Event ids stay strictly increasing for everything the client saw.
     ids = [int(event["id"]) for event in events]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
 
@@ -273,7 +299,8 @@ async def test_total_timeout_interrupts_hung_graph_without_events(
 async def test_fallback_branch_cancel_settles_with_monotonic_ids(
     monkeypatch, tmp_path
 ):
-    """Cancel during direct-RAG fallback: settle id follows fallback ids."""
+    """Cancel during direct-RAG fallback: the detached producer settles
+    disconnected exactly once; ids seen by the client stay monotonic."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
@@ -284,29 +311,22 @@ async def test_fallback_branch_cancel_settles_with_monotonic_ids(
     async def fake_fallback_events(**kwargs):
         yield {"id": "10", "event": "agent.plan", "data": "{}"}
         yield {"id": "11", "event": "message.delta", "data": "{}"}
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(30)
         yield {"id": "12", "event": "message.done", "data": "{}"}
 
     async def fake_stream_events(**kwargs):
         return fake_fallback_events()
 
     service.direct_rag_fallback.stream_events = fake_stream_events
-    polls = {"n": 0}
-
-    async def is_disconnected():
-        polls["n"] += 1
-        return polls["n"] > 2
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
     _install_host(monkeypatch, FailingReasonerHost())
-    events = [
-        event
-        async for event in service.stream_events(prepared, is_disconnected)
-    ]
+    events = await _drive_until_cancelled(service, prepared)
 
+    assert await _wait_until(lambda: service.outcome.mark_disconnected.called)
     service.outcome.mark_disconnected.assert_called_once()
     ids = [int(event["id"]) for event in events]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
-    assert '"disconnected"' in "".join(e["data"] for e in events)
 
 
 @pytest.mark.anyio
@@ -411,15 +431,11 @@ async def test_disconnect_during_memory_extraction_settles_disconnected(
     service = _service(monkeypatch, tmp_path, uuid.uuid4())
     prepared = _prepared(run_id)
     _install_host(monkeypatch, HangingMemoryHost())
-
-    async def is_disconnected():
-        return True
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
     started = _time.perf_counter()
-    events = [
-        event
-        async for event in service.stream_events(prepared, is_disconnected)
-    ]
+    events = await _drive_until_cancelled(service, prepared)
+    assert await _wait_until(lambda: service.outcome.mark_disconnected.called)
     assert _time.perf_counter() - started < 3.0
 
     service.outcome.mark_disconnected.assert_called_once()
@@ -455,7 +471,8 @@ async def test_empty_final_answer_settles_as_agent_failure(monkeypatch, tmp_path
 
 @pytest.mark.anyio
 async def test_simple_rag_branch_honours_cancellation(monkeypatch, tmp_path):
-    """Phase 2 review fix: the simple_rag branch polls the controller too."""
+    """Phase 2 review fix: a client drop mid-simple_rag detaches the
+    producer and the grace watchdog settles it disconnected once."""
     run_id = uuid.uuid4()
     project_id = uuid.uuid4()
     service = _service(monkeypatch, tmp_path, project_id)
@@ -463,30 +480,23 @@ async def test_simple_rag_branch_honours_cancellation(monkeypatch, tmp_path):
 
     async def fake_fallback_events(**kwargs):
         yield {"id": "1", "event": "agent.plan", "data": "{}"}
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(30)
         yield {"id": "2", "event": "message.delta", "data": "{}"}
 
     async def fake_stream_events(**kwargs):
         return fake_fallback_events()
 
     service.direct_rag_fallback.stream_events = fake_stream_events
-    polls = {"n": 0}
-
-    async def is_disconnected():
-        polls["n"] += 1
-        return polls["n"] > 1
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
     with patch(
         "app.services.chat.stream.should_use_simple_rag", return_value=True
     ):
-        events = [
-            event
-            async for event in service.stream_events(prepared, is_disconnected)
-        ]
+        await _drive_until_cancelled(service, prepared)
 
+    assert await _wait_until(lambda: service.outcome.mark_disconnected.called)
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_failed.assert_not_called()
-    assert '"disconnected"' in "".join(e["data"] for e in events)
 
 
 @pytest.mark.anyio

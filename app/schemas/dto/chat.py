@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +22,28 @@ class ChatStreamRequest(BaseModel):
         max_length=16,
         description="Mức độ suy luận cho lượt này; backend chỉ chuyển tiếp khi model đang dùng chấp nhận mức đó (xem catalog), còn lại bỏ qua",
     )
+    resume_after_event_id: Optional[int] = Field(
+        None,
+        ge=0,
+        description="Cursor của client khi nối lại stream bị ngắt: bỏ qua các sự kiện SSE có id nhỏ hơn hoặc bằng giá trị này",
+    )
+
+
+class ResumableStreamAttachment(Protocol):
+    """Structural view of an in-process resumable stream attachment.
+
+    Declared at the DTO layer so ``PreparedChatStream`` can reference an
+    attachment without importing the Tier-5 runtime implementation
+    (``app.services.chat.stream_registry.StreamAttachment`` satisfies this
+    protocol structurally). Only the attributes the consumer reads are
+    part of the contract.
+    """
+
+    events: list[dict[str, str]]
+    finished: asyncio.Event
+    updated: asyncio.Event
+    consumers: int
+    last_active_at: float
 
 
 @dataclass(frozen=True)
@@ -44,3 +67,7 @@ class PreparedChatStream:
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     llm_key_id: uuid.UUID | None = None
     reasoning_effort: str | None = None
+    # Set only on the idempotent-resume path: the in-process attachment of
+    # the still-running native stream this connection reattaches to.
+    resume_attachment: ResumableStreamAttachment | None = None
+    resume_after_event_id: int = 0

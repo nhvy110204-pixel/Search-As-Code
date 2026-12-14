@@ -308,19 +308,35 @@ async def test_native_cancel_settles_with_monotonic_ids(monkeypatch, tmp_path):
     prepared = _prepared(run_id)
     host = HangingGoldenHost(run_id)
     _install_native_host(monkeypatch, service, host)
+    # Disconnect detaches the run (no settle event is yielded to the gone
+    # client); the grace watchdog settles it after the window expires.
+    # Simulate the ASGI drop by cancelling the consuming task.
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
-    async def is_disconnected():
-        return True
+    async def never_disconnected():
+        return False
 
-    events = [
-        event
-        async for event in service.stream_events(prepared, is_disconnected)
-    ]
+    events: list = []
+
+    async def drive():
+        async for event in service.stream_events(prepared, never_disconnected):
+            events.append(event)
+
+    drive_task = asyncio.create_task(drive())
+    await asyncio.sleep(0.5)
+    drive_task.cancel()
+    try:
+        await drive_task
+    except asyncio.CancelledError:
+        pass
     ids = [int(event["id"]) for event in events]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
+    for _ in range(30):
+        if service.outcome.mark_disconnected.called:
+            break
+        await asyncio.sleep(0.1)
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_completed.assert_not_called()
-    assert '"disconnected"' in "".join(e["data"] for e in events)
     # No unverified delta may leak on the cancel path.
     assert "message.delta" not in [e["event"] for e in events]
 

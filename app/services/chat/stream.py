@@ -47,6 +47,11 @@ from app.observability.stage_timing import (
     observe_async_stage,
     observe_chat_stage,
 )
+from app.services.chat.stream_registry import (
+    StreamAttachment,
+    get_stream_registry,
+    never_disconnected,
+)
 from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
 from app.services.chat.direct_rag_fallback import DirectRAGFallbackService
@@ -329,6 +334,29 @@ class ChatStreamService:
                 payload.parent_id,
                 content,
             )
+            # Still-running run in this process: reattach to its StreamBus
+            # and replay whatever the reconnecting client missed (hybrid
+            # resume: registry lifetime is per-process, like StreamBus).
+            if idempotent_run.status in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
+                attachment = get_stream_registry().get(str(idempotent_run.id))
+                if attachment is not None:
+                    return self._attach_prepare_timings(
+                        PreparedChatStream(
+                            run_id=idempotent_run.id,
+                            user_id=user.id,
+                            session_id=payload.session_id,
+                            user_message_id=idempotent_run.user_message_id,
+                            assistant_message_id=idempotent_run.assistant_message_id,
+                            messages=[],
+                            sac_task_id=idempotent_run.id,
+                            client_request_id=payload.client_request_id,
+                            response_language=detect_response_language(content),
+                            resume_attachment=attachment,
+                            resume_after_event_id=payload.resume_after_event_id or 0,
+                        ),
+                        prepare_started_at,
+                        prepare_stage_timings_ms,
+                    )
             replay_data = self.idempotency.prepare_idempotent_response(idempotent_run)
             return self._attach_prepare_timings(
                 self._create_prepared_stream_for_replay(idempotent_run, replay_data),
@@ -666,6 +694,133 @@ class ChatStreamService:
         prepared: PreparedChatStream,
         is_disconnected: Callable[[], Awaitable[bool]],
     ) -> AsyncIterator[dict[str, str]]:
+        # Public entry: pump the inner generator into a resumable buffer.
+        # The HTTP consumer reads from the buffer; if it drops, the producer
+        # keeps running detached until it settles or the grace watchdog
+        # cancels it, and a reconnect (same client_request_id, see
+        # prepare_stream) reattaches by event cursor. ``is_disconnected``
+        # is intentionally unused here: detachment replaces cancellation.
+        if prepared.resume_attachment is not None:
+            async for resume_event in self._consume_attachment(
+                prepared.resume_attachment, prepared.resume_after_event_id
+            ):
+                yield resume_event
+            return
+
+        attachment = StreamAttachment(
+            run_id=str(prepared.run_id),
+            assistant_message_id=str(prepared.assistant_message_id),
+            user_id=str(prepared.user_id),
+            client_request_id=prepared.client_request_id,
+        )
+        get_stream_registry().register(attachment)
+        attachment.producer_task = asyncio.create_task(
+            self._pump_events(attachment, prepared)
+        )
+        attachment.watchdog_task = asyncio.create_task(
+            self._watch_attachment_grace(attachment)
+        )
+        async for event in self._consume_attachment(attachment, 0):
+            yield event
+
+    async def _pump_events(
+        self, attachment: StreamAttachment, prepared: PreparedChatStream
+    ) -> None:
+        try:
+            async for event in self._stream_events_inner(prepared, never_disconnected):
+                if attachment.base_id is None:
+                    try:
+                        attachment.base_id = int(event.get("id") or 1)
+                    except (TypeError, ValueError):
+                        attachment.base_id = 1
+                attachment.events.append(event)
+                if len(attachment.events) > 5000:
+                    trim = len(attachment.events) - 4000
+                    del attachment.events[:trim]
+                    if attachment.base_id is not None:
+                        attachment.base_id += trim
+                attachment.updated.set()
+        except BaseException as pump_error:
+            if not isinstance(pump_error, asyncio.CancelledError):
+                logger.exception(
+                    "Chat stream producer failed run_id=%s", attachment.run_id
+                )
+        finally:
+            attachment.finished.set()
+            attachment.updated.set()
+            if attachment.watchdog_task is not None and not attachment.watchdog_task.done():
+                attachment.watchdog_task.cancel()
+            get_stream_registry().remove(attachment.run_id, attachment)
+
+    async def _watch_attachment_grace(self, attachment: StreamAttachment) -> None:
+        """Cancel a detached producer nobody resumed within the grace window."""
+        grace = float(settings.CHAT_STREAM_DISCONNECT_GRACE_SECONDS)
+        if grace <= 0:
+            grace = 120.0
+        try:
+            while not attachment.finished.is_set():
+                await asyncio.sleep(1.0)
+                if attachment.consumers > 0:
+                    continue
+                if time.monotonic() - attachment.last_active_at > grace:
+                    logger.info(
+                        "Detached chat stream grace expired; cancelling producer run_id=%s",
+                        attachment.run_id,
+                    )
+                    if attachment.producer_task is not None and not attachment.producer_task.done():
+                        attachment.producer_task.cancel()
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _consume_attachment(
+        self, attachment: StreamAttachment, after_event_id: int
+    ) -> AsyncIterator[dict[str, str]]:
+        """Yield buffered events with id > cursor, then live events by cursor."""
+        attachment.consumers += 1
+        attachment.last_active_at = time.monotonic()
+        cursor = after_event_id or 0
+        try:
+            while True:
+                yielded_any = False
+                for event in list(attachment.events):
+                    try:
+                        event_id = int(event.get("id") or 0)
+                    except (TypeError, ValueError):
+                        event_id = 0
+                    if event_id <= cursor:
+                        continue
+                    cursor = event_id
+                    yielded_any = True
+                    attachment.last_active_at = time.monotonic()
+                    yield event
+                if attachment.finished.is_set() and not yielded_any:
+                    return
+                if attachment.finished.is_set():
+                    continue
+                attachment.updated.clear()
+                if attachment.events:
+                    try:
+                        last_id = int(attachment.events[-1].get("id") or 0)
+                    except (TypeError, ValueError):
+                        last_id = cursor
+                    if last_id > cursor:
+                        continue
+                if attachment.finished.is_set():
+                    continue
+                try:
+                    await asyncio.wait_for(attachment.updated.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            attachment.consumers -= 1
+            attachment.last_active_at = time.monotonic()
+
+    async def _stream_events_inner(
+        self,
+        prepared: PreparedChatStream,
+        is_disconnected: Callable[[], Awaitable[bool]],
+    ) -> AsyncIterator[dict[str, str]]:
         if prepared.replay_content is not None:
             yield self.streamer._create_event(
                 1,
@@ -677,6 +832,7 @@ class ChatStreamService:
                     "prompt_tokens": prepared.replay_prompt_tokens,
                     "completion_tokens": prepared.replay_completion_tokens,
                     "stage_timings_ms": prepared.stage_timings_ms,
+                    "is_replay": True,
                 },
             )
             return
@@ -755,7 +911,8 @@ class ChatStreamService:
 
         # Phase 2: one CancellationController owns every cancellation source
         # (ASGI disconnect, Redis user-cancel flag, total deadline, budget).
-        # The watcher tasks are stopped in the finally block below.
+        # The pump passes a never-disconnected probe, so a dropped SSE client
+        # detaches the consumer instead of cancelling the run here.
         cancellation = CancellationController(
             run_id=prepared.run_id,
             is_disconnected=is_disconnected,
@@ -1301,8 +1458,9 @@ class ChatStreamService:
 
         except asyncio.CancelledError:
             # ASGI cancels the generator when the SSE client disconnects. Settle
-            # the run/task before re-raising so quota and active-run counters are
-            # released instead of leaving the run stuck in STREAMING.
+            # the run/task before re-raising so quota and
+            # active-run counters are released instead of leaving the run
+            # stuck in STREAMING.
             # Phase 0.5: the settle runs in a worker thread so the event loop
             # is not blocked; a second cancellation must not skip the write.
             # Phase 2: exactly one terminal settlement — skip when the
@@ -1372,35 +1530,63 @@ class ChatStreamService:
             # The adapter counter is authoritative for the next id (the
             # local event_id lags it after adapted yields).
             fallback_start_id = _next_sse_id()
-            fallback_events = await self.direct_rag_fallback.stream_events(
-                prepared=prepared,
-                project_id=project_uuid,
-                directive_text=directive_text,
-                decrypted_keys=decrypted_keys,
-                personal_llm_config=personal_llm_config,
-                started_at=started_at,
-                content_parts=content_parts,
-                event_id=fallback_start_id,
-                fallback_reason=type(exc).__name__,
-                execution_mode="direct_rag_fallback",
-                is_fallback=True,
-                timings=timings,
-            )
-            next_settle_id = fallback_start_id
-            async for fallback_event in fallback_events:
-                if await cancellation.poll_once():
-                    settle_event = await settle_for_cancellation(
-                        cancellation.reason,
-                        event_id_override=next_settle_id,
-                    )
-                    if settle_event is not None:
-                        yield settle_event
-                    return
-                yield fallback_event
-                try:
-                    next_settle_id = int(fallback_event.get("id", next_settle_id)) + 1
-                except (TypeError, ValueError, AttributeError):
-                    pass
+            try:
+                fallback_events = await self.direct_rag_fallback.stream_events(
+                    prepared=prepared,
+                    project_id=project_uuid,
+                    directive_text=directive_text,
+                    decrypted_keys=decrypted_keys,
+                    personal_llm_config=personal_llm_config,
+                    started_at=started_at,
+                    content_parts=content_parts,
+                    event_id=fallback_start_id,
+                    fallback_reason=type(exc).__name__,
+                    execution_mode="direct_rag_fallback",
+                    is_fallback=True,
+                    timings=timings,
+                )
+                next_settle_id = fallback_start_id
+                async for fallback_event in fallback_events:
+                    if await cancellation.poll_once():
+                        settle_event = await settle_for_cancellation(
+                            cancellation.reason,
+                            event_id_override=next_settle_id,
+                        )
+                        if settle_event is not None:
+                            yield settle_event
+                        return
+                    yield fallback_event
+                    try:
+                        next_settle_id = int(fallback_event.get("id", next_settle_id)) + 1
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+            except asyncio.CancelledError:
+                # This fallback runs inside the generic ``except`` handler,
+                # so the main try's CancelledError settlement above never
+                # sees a cancellation landing here. Settle exactly once
+                # (same shielded pattern) instead of stranding the run in
+                # STREAMING when the detached producer is cancelled.
+                if not settled:
+                    settled = True
+                    try:
+                        try:
+                            await asyncio.shield(cancellation.poll_once())
+                        except asyncio.CancelledError:
+                            pass
+                        await asyncio.to_thread(
+                            self._settle_cancelled_stream,
+                            prepared,
+                            "".join(content_parts),
+                            started_at,
+                            first_content_at,
+                            cancellation.reason,
+                        )
+                    except asyncio.CancelledError:
+                        logger.warning(
+                            "Cancelled while settling fallback chat stream run_id=%s",
+                            prepared.run_id,
+                        )
+                raise
             return
 
         finally:

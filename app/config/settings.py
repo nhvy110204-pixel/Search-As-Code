@@ -152,6 +152,10 @@ class Settings(BaseSettings):
     # 600s (was 120s, previously only a Redis active-set expiry): a legitimate
     # multi-turn SaC run (LLM + sandbox per turn) routinely exceeds 120s.
     CHAT_STREAM_TOTAL_TIMEOUT_SECONDS: int = 600
+    # Grace window after an SSE client detaches mid-run: the native runner
+    # keeps going and may be resumed on reconnect within this window;
+    # afterwards the detached finisher cancels and settles the run.
+    CHAT_STREAM_DISCONNECT_GRACE_SECONDS: float = 120.0
     CHAT_STREAM_RATE_LIMIT_PER_MINUTE: int = 20
     CHAT_STREAM_CONCURRENT_LIMIT: int = 3
     CHAT_STREAM_DAILY_LIMIT: int = 500

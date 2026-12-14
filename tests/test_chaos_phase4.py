@@ -331,14 +331,31 @@ async def test_disconnect_during_hanging_executor_settles_fast(
 
     service = _service(monkeypatch, tmp_path)
     _install_host(monkeypatch, HangingExecutorHost())
+    # Disconnect detaches the run; with a short grace window the finisher
+    # cancels the hanging executor and settles the run promptly.
+    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
-    async def is_disconnected():
-        return True
+    async def never_disconnected():
+        return False
 
     started = time.perf_counter()
-    events = await _collect(
-        service, _prepared(uuid.uuid4()), is_disconnected=is_disconnected
-    )
+    events: list = []
+
+    async def drive():
+        async for event in service.stream_events(
+            _prepared(uuid.uuid4()), never_disconnected
+        ):
+            events.append(event)
+
+    drive_task = asyncio.create_task(drive())
+    await asyncio.sleep(0.5)
+    drive_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive_task
+    for _ in range(30):
+        if service.outcome.mark_disconnected.called:
+            break
+        await asyncio.sleep(0.1)
     assert time.perf_counter() - started < 3.0
     service.outcome.mark_disconnected.assert_called_once()
     service.outcome.mark_completed.assert_not_called()
