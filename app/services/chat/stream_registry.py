@@ -7,9 +7,10 @@ reads from the buffer; if it disconnects, the producer keeps running
 reattaches. A reconnect with the same ``client_request_id`` looks the
 attachment up by run id and replays from its event cursor.
 
-Scope limit: in-process only (same limitation as StreamBus replay). A
-resume landing on another worker process finds no attachment and falls
-back to the completed-run replay / 409 behavior of the idempotency path.
+Scope limit: this registry is the same-process fast path only. Every
+pumped event is also journaled durably (``chat_stream_events``), so a
+resume landing on another worker — or after a restart — falls back to
+journal replay/polling in ``ChatStreamService`` instead of failing.
 """
 from __future__ import annotations
 

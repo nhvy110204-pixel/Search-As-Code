@@ -11,6 +11,7 @@ from app.repositories.ingestion_task import IngestionTaskRepository
 from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_message import ChatMessageRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
+from app.repositories.chat_stream_event import ChatStreamEventRepository
 from app.repositories.audit_log import AuditLogRepository
 from app.repositories.api_key import APIKeyRepository
 from app.repositories.user_preference import UserPreferenceRepository
@@ -38,6 +39,7 @@ class UnitOfWork(AbstractContextManager):
         self.chat_sessions = ChatSessionRepository(self.db)
         self.chat_messages = ChatMessageRepository(self.db)
         self.chat_stream_runs = ChatStreamRunRepository(self.db)
+        self.chat_stream_events = ChatStreamEventRepository(self.db)
         self.audit_logs = AuditLogRepository(self.db)
         self.api_keys = APIKeyRepository(self.db)
         self.user_preferences = UserPreferenceRepository(self.db)

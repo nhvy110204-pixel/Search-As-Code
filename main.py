@@ -13,9 +13,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app_environment import AppEnvironment
 from app.api.routes import routers
 from app.config.settings import settings
+from app.core.database import SessionLocal
 from app.core.llm.client_pool import close_default_client_pool
 from app.observability.metrics import init_metrics
 from app.observability.tracing import init_tracing
+from app.services.chat.stream import ChatStreamService
 from app.services.rag.reranker import warmup_reranker
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,20 @@ async def _close_llm_clients_on_shutdown():
         await close_default_client_pool()
     except Exception:
         logger.exception("Failed to close pooled LLM clients on shutdown")
+
+
+@app.on_event("startup")
+async def _reap_stale_chat_streams_on_startup():
+    # Settle runs left STREAMING by a lost worker/previous process so
+    # they terminate deterministically instead of blocking resume with
+    # 409 forever. Lazy reclaim on resume covers anything this misses.
+    try:
+        service = ChatStreamService(db=SessionLocal(), session_factory=SessionLocal)
+        reaped = await asyncio.to_thread(service.reap_stale_streaming_runs)
+        if reaped:
+            logger.info("Reaped %s stale chat stream run(s) on startup", reaped)
+    except Exception:
+        logger.exception("Failed to reap stale chat streams on startup")
 
 
 @app.on_event("startup")

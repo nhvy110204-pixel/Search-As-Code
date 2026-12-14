@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from app.observability.metrics import record_chat_stream_started
 from app.repositories.chat_message import ChatMessageRepository
 from app.repositories.chat_session import ChatSessionRepository
 from app.repositories.chat_stream_run import ChatStreamRunRepository
+from app.repositories.chat_stream_event import ChatStreamEventRepository
 from app.repositories.project import ProjectRepository
 from app.repositories.user_llm_key import UserLLMKeyRepository
 from app.schemas.dto.chat import ChatStreamRequest, PreparedChatStream
@@ -306,6 +307,7 @@ class ChatStreamService:
             self.provider = provider
 
         self.stream_run_repo = ChatStreamRunRepository(db)
+        self.stream_event_repo = ChatStreamEventRepository(db)
         self.message_repo = ChatMessageRepository(db)
         self.session_repo = ChatSessionRepository(db)
         self.project_repo = ProjectRepository(db)
@@ -334,12 +336,14 @@ class ChatStreamService:
                 payload.parent_id,
                 content,
             )
-            # Still-running run in this process: reattach to its StreamBus
-            # and replay whatever the reconnecting client missed (hybrid
-            # resume: registry lifetime is per-process, like StreamBus).
+            # Still-running run in this process: reattach to its attachment
+            # and replay whatever the reconnecting client missed (fast
+            # path; the attachment buffer is bounded, so a cursor behind
+            # the trim point falls through to the durable journal).
+            cursor = payload.resume_after_event_id or 0
             if idempotent_run.status in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
                 attachment = get_stream_registry().get(str(idempotent_run.id))
-                if attachment is not None:
+                if attachment is not None and cursor >= (attachment.base_id or 1) - 1:
                     return self._attach_prepare_timings(
                         PreparedChatStream(
                             run_id=idempotent_run.id,
@@ -352,11 +356,72 @@ class ChatStreamService:
                             client_request_id=payload.client_request_id,
                             response_language=detect_response_language(content),
                             resume_attachment=attachment,
-                            resume_after_event_id=payload.resume_after_event_id or 0,
+                            resume_after_event_id=cursor,
                         ),
                         prepare_started_at,
                         prepare_stage_timings_ms,
                     )
+                if attachment is not None or not self._is_stale_run(idempotent_run):
+                    # Live on another worker (or ahead of this process's
+                    # trimmed buffer): poll the durable journal for the
+                    # live tail instead of failing with 409.
+                    logger.info(
+                        "Resuming chat stream from durable journal run_id=%s cursor=%s",
+                        idempotent_run.id,
+                        cursor,
+                    )
+                    return self._attach_prepare_timings(
+                        PreparedChatStream(
+                            run_id=idempotent_run.id,
+                            user_id=user.id,
+                            session_id=payload.session_id,
+                            user_message_id=idempotent_run.user_message_id,
+                            assistant_message_id=idempotent_run.assistant_message_id,
+                            messages=[],
+                            sac_task_id=idempotent_run.id,
+                            client_request_id=payload.client_request_id,
+                            response_language=detect_response_language(content),
+                            db_resume_run_id=str(idempotent_run.id),
+                            resume_after_event_id=cursor,
+                        ),
+                        prepare_started_at,
+                        prepare_stage_timings_ms,
+                    )
+                # No live attachment and the row is stale: the owning
+                # worker is gone. Reclaim it (terminal journal event +
+                # FAILED outcome) so the replay below can serve it.
+                await asyncio.to_thread(self._reclaim_stale_run, idempotent_run)
+            # Terminal run (or just reclaimed): replay the durable journal
+            # verbatim when present — this preserves steps and the exact
+            # terminal error across restarts and workers. Pre-journal
+            # runs fall back to the legacy completed-content replay / 409.
+            journal_events, _journal_status, _journal_updated = await asyncio.to_thread(
+                self._load_journal_events, idempotent_run.id, cursor
+            )
+            if journal_events:
+                logger.info(
+                    "Replaying chat stream from durable journal run_id=%s cursor=%s journaled=%s",
+                    idempotent_run.id,
+                    cursor,
+                    len(journal_events),
+                )
+                return self._attach_prepare_timings(
+                    PreparedChatStream(
+                        run_id=idempotent_run.id,
+                        user_id=user.id,
+                        session_id=payload.session_id,
+                        user_message_id=idempotent_run.user_message_id,
+                        assistant_message_id=idempotent_run.assistant_message_id,
+                        messages=[],
+                        sac_task_id=idempotent_run.id,
+                        client_request_id=payload.client_request_id,
+                        response_language=detect_response_language(content),
+                        replay_events=journal_events,
+                        resume_after_event_id=cursor,
+                    ),
+                    prepare_started_at,
+                    prepare_stage_timings_ms,
+                )
             replay_data = self.idempotency.prepare_idempotent_response(idempotent_run)
             return self._attach_prepare_timings(
                 self._create_prepared_stream_for_replay(idempotent_run, replay_data),
@@ -707,6 +772,18 @@ class ChatStreamService:
                 yield resume_event
             return
 
+        if prepared.db_resume_run_id is not None:
+            async for db_event in self._consume_db_events(
+                prepared.db_resume_run_id, prepared.resume_after_event_id
+            ):
+                yield db_event
+            return
+
+        if prepared.replay_events is not None:
+            for replay_event in prepared.replay_events:
+                yield replay_event
+            return
+
         attachment = StreamAttachment(
             run_id=str(prepared.run_id),
             assistant_message_id=str(prepared.assistant_message_id),
@@ -726,6 +803,28 @@ class ChatStreamService:
     async def _pump_events(
         self, attachment: StreamAttachment, prepared: PreparedChatStream
     ) -> None:
+        # Every pumped event is also journaled durably (batched: 20 events
+        # or 250ms) so a reconnect can replay from the DB after a restart
+        # or from another worker — the in-memory buffer above is only the
+        # same-process fast path and may trim old events.
+        pending: list[dict[str, str]] = []
+        last_flush = time.monotonic()
+
+        async def flush_pending() -> None:
+            nonlocal pending, last_flush
+            if not pending:
+                return
+            batch, pending = pending, []
+            last_flush = time.monotonic()
+            await asyncio.shield(
+                asyncio.to_thread(
+                    self._persist_stream_events, attachment.run_id, batch
+                )
+            )
+
+        heartbeat_task = asyncio.create_task(
+            self._heartbeat_run(attachment.run_id)
+        )
         try:
             async for event in self._stream_events_inner(prepared, never_disconnected):
                 if attachment.base_id is None:
@@ -740,12 +839,22 @@ class ChatStreamService:
                     if attachment.base_id is not None:
                         attachment.base_id += trim
                 attachment.updated.set()
+                pending.append(event)
+                if len(pending) >= 20 or time.monotonic() - last_flush >= 0.25:
+                    await flush_pending()
         except BaseException as pump_error:
             if not isinstance(pump_error, asyncio.CancelledError):
                 logger.exception(
                     "Chat stream producer failed run_id=%s", attachment.run_id
                 )
         finally:
+            heartbeat_task.cancel()
+            try:
+                await flush_pending()
+            except asyncio.CancelledError:
+                # Shielded thread may still land the batch; cleanup below
+                # must not be skipped because this producer was cancelled.
+                pass
             attachment.finished.set()
             attachment.updated.set()
             if attachment.watchdog_task is not None and not attachment.watchdog_task.done():
@@ -816,6 +925,259 @@ class ChatStreamService:
             attachment.consumers -= 1
             attachment.last_active_at = time.monotonic()
 
+    # -- Durable journal (restart / cross-worker resume) --------------------
+
+    def _persist_stream_events(
+        self, run_id: str, events: list[dict[str, str]]
+    ) -> None:
+        """Journal pumped events durably. Best-effort by design: a journal
+        write failure must never kill the live stream (the in-memory
+        buffer still serves same-process reconnects), but it is logged
+        loudly so the degraded resume path is visible in operations."""
+        if not events:
+            return
+        session = self.session_factory()
+        try:
+            with UnitOfWork(session) as uow:
+                uow.chat_stream_events.append_events(uuid.UUID(run_id), events)
+        except Exception:
+            logger.exception(
+                "Failed to persist chat stream journal run_id=%s count=%s",
+                run_id,
+                len(events),
+            )
+        finally:
+            session.close()
+
+    def _load_journal_events(
+        self, run_id: uuid.UUID, after_seq: int = 0
+    ) -> tuple[list[dict[str, str]], str | None, Any]:
+        """Return (journaled events after ``after_seq``, run status,
+        run ``updated_at`` heartbeat timestamp)."""
+        session = self.session_factory()
+        try:
+            with UnitOfWork(session, read_only=True) as uow:
+                rows = uow.chat_stream_events.list_events_after(
+                    run_id, after_seq, limit=1000
+                )
+                run = uow.chat_stream_runs.get(run_id)
+                status = None
+                updated_at = None
+                if run is not None:
+                    status = (
+                        run.status.value
+                        if hasattr(run.status, "value")
+                        else str(run.status)
+                    )
+                    updated_at = getattr(run, "updated_at", None)
+                events = [
+                    {"id": str(row.seq), "event": row.event, "data": row.data}
+                    for row in rows
+                ]
+                return events, status, updated_at
+        except Exception:
+            logger.exception(
+                "Failed to load chat stream journal run_id=%s", run_id
+            )
+            return [], None, None
+        finally:
+            session.close()
+
+    async def _consume_db_events(
+        self, run_id: str, after_seq: int
+    ) -> AsyncIterator[dict[str, str]]:
+        """Poll the durable journal until the run reaches a terminal
+        status (live tail owned by another worker / previous process)."""
+        cursor = after_seq or 0
+        total_timeout = float(settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS or 600)
+        started = time.monotonic()
+        yielded_total = 0
+        while True:
+            events, status, updated_at = await asyncio.to_thread(
+                self._load_journal_events, uuid.UUID(run_id), cursor
+            )
+            for event in events:
+                try:
+                    cursor = max(cursor, int(event.get("id") or 0))
+                except (TypeError, ValueError):
+                    pass
+                yielded_total += 1
+                yield event
+            if status in {"started", "streaming"} and self._is_stale_timestamp(updated_at):
+                # Producer is gone (restart / lost worker) but nobody
+                # reclaimed the row yet: settle it here so this consumer
+                # receives the terminal journal event instead of polling
+                # until the total timeout.
+                await asyncio.to_thread(self._reclaim_stale_run_by_id, run_id)
+                continue
+            if status is not None and status not in {"started", "streaming"}:
+                if events:
+                    continue  # drain anything committed around the settle
+                return
+            if status is None and yielded_total == 0 and time.monotonic() - started > 5:
+                return  # run does not exist (or journal unreadable)
+            if time.monotonic() - started > total_timeout:
+                logger.warning(
+                    "Durable journal resume timed out run_id=%s cursor=%s",
+                    run_id,
+                    cursor,
+                )
+                return
+            await asyncio.sleep(0.25)
+
+    def _is_stale_timestamp(self, updated: Any) -> bool:
+        if updated is None:
+            return False
+        if getattr(updated, "tzinfo", None) is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        stale_after = int(settings.CHAT_STREAM_STALE_RUN_SECONDS or 30)
+        return (datetime.now(timezone.utc) - updated).total_seconds() > stale_after
+
+    def _is_stale_run(self, run: Any) -> bool:
+        updated = getattr(run, "updated_at", None) or getattr(
+            run, "created_at", None
+        )
+        return self._is_stale_timestamp(updated)
+
+    def _touch_run(self, run_id: str) -> None:
+        """Advance the run heartbeat (producer lease) timestamp."""
+        session = self.session_factory()
+        try:
+            with UnitOfWork(session) as uow:
+                uow.chat_stream_runs.touch(uuid.UUID(run_id))
+        except Exception as touch_error:
+            logger.warning(
+                "Chat stream heartbeat touch failed run_id=%s error_type=%s",
+                run_id,
+                type(touch_error).__name__,
+            )
+        finally:
+            session.close()
+
+    async def _heartbeat_run(self, run_id: str) -> None:
+        interval = float(settings.CHAT_STREAM_RUN_HEARTBEAT_SECONDS or 5.0)
+        if interval <= 0:
+            interval = 5.0
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await asyncio.to_thread(self._touch_run, run_id)
+        except asyncio.CancelledError:
+            return
+
+    def _reclaim_stale_run_by_id(self, run_id: str) -> None:
+        if get_stream_registry().get(run_id) is not None:
+            return  # live in this process
+        session = self.session_factory()
+        try:
+            with UnitOfWork(session, read_only=True) as uow:
+                run = uow.chat_stream_runs.get(uuid.UUID(run_id))
+                if run is not None and run.session is not None:
+                    _ = run.session.project_id  # eager-load before detach
+                session.expunge_all()
+        finally:
+            session.close()
+        if run is None or not self._is_stale_run(run):
+            return
+        self._reclaim_stale_run(run)
+
+    def _reclaim_stale_run(self, run: Any) -> None:
+        """Settle a STARTED/STREAMING run whose owner is gone as FAILED
+        (``worker_lost``), journaling a terminal error event first so a
+        reconnecting client receives it deterministically (DeepTutor
+        recovery pattern)."""
+        if get_stream_registry().get(str(run.id)) is not None:
+            return  # live in this process; never reap a running producer
+        try:
+            created = getattr(run, "created_at", None)
+            if created is not None and getattr(created, "tzinfo", None) is None:
+                created = created.replace(tzinfo=timezone.utc)
+            age_seconds = (
+                max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
+                if created is not None
+                else 0.0
+            )
+            prepared = PreparedChatStream(
+                run_id=run.id,
+                user_id=run.user_id,
+                session_id=run.session_id,
+                user_message_id=run.user_message_id,
+                assistant_message_id=run.assistant_message_id,
+                messages=[],
+                sac_task_id=getattr(run, "sac_task_id", None) or run.id,
+                client_request_id=getattr(run, "client_request_id", None),
+                project_id=(
+                    run.session.project_id
+                    if getattr(run, "session", None) is not None
+                    else None
+                ),
+            )
+            content = ""
+            if run.assistant_message_id is not None:
+                message = self.message_repo.get(run.assistant_message_id)
+                content = (message.content or "") if message is not None else ""
+            session = self.session_factory()
+            try:
+                with UnitOfWork(session, read_only=True) as uow:
+                    next_seq = uow.chat_stream_events.max_seq(run.id) + 1
+            finally:
+                session.close()
+            terminal_event = self.streamer._create_event(
+                next_seq,
+                "error",
+                {
+                    "message_id": str(run.assistant_message_id),
+                    "code": "worker_lost",
+                    "message": (
+                        "The worker executing this stream was lost; "
+                        "please resend your message."
+                    ),
+                },
+            )
+            self._persist_stream_events(str(run.id), [terminal_event])
+            self.outcome.mark_failed(
+                prepared,
+                content,
+                "worker_lost",
+                "Worker lost before stream completed",
+                time.perf_counter() - age_seconds,
+                None,
+            )
+            logger.info("Reclaimed stale chat stream run_id=%s", run.id)
+        except Exception:
+            logger.exception(
+                "Failed to reclaim stale chat stream run_id=%s",
+                getattr(run, "id", None),
+            )
+
+    @service_boundary("Reap Stale Chat Streams")
+    def reap_stale_streaming_runs(self) -> int:
+        """Startup/lazy sweep: settle STARTED/STREAMING runs whose owner
+        is gone (updated_at older than the stale threshold and no live
+        attachment in this process)."""
+        stale_after = int(settings.CHAT_STREAM_STALE_RUN_SECONDS or 30)
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after)
+        session = self.session_factory()
+        try:
+            with UnitOfWork(session, read_only=True) as uow:
+                runs = uow.chat_stream_runs.list_stale_streaming_runs(cutoff)
+                for run in runs:
+                    session_obj = getattr(run, "session", None)
+                    if session_obj is not None:
+                        _ = session_obj.project_id  # eager-load before detach
+                session.expunge_all()
+        finally:
+            session.close()
+        reaped = 0
+        for run in runs:
+            if get_stream_registry().get(str(run.id)) is not None:
+                continue  # legitimately live in this process
+            self._reclaim_stale_run(run)
+            reaped += 1
+        if reaped:
+            logger.info("Reaped %s stale chat stream run(s)", reaped)
+        return reaped
+
     async def _stream_events_inner(
         self,
         prepared: PreparedChatStream,
@@ -835,6 +1197,11 @@ class ChatStreamService:
                     "is_replay": True,
                 },
             )
+            return
+
+        if prepared.replay_events is not None:
+            for replay_event in prepared.replay_events:
+                yield replay_event
             return
 
         stream_started_at = time.perf_counter()

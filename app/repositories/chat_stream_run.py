@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.chat_stream_run import ChatStreamRun
@@ -49,6 +49,35 @@ class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
             ChatStreamRun.is_deleted == False,
         )
         return self.db.execute(stmt).scalars().first()
+
+    def touch(self, run_id: UUID) -> None:
+        """Advance ``updated_at`` as the producer heartbeat/lease."""
+        stmt = (
+            update(ChatStreamRun)
+            .where(ChatStreamRun.id == run_id, ChatStreamRun.is_deleted == False)
+            .values(updated_at=datetime.now(timezone.utc))
+        )
+        self.db.execute(stmt)
+        self.db.flush()
+
+    def list_stale_streaming_runs(
+        self, before: datetime, limit: int = 100
+    ) -> list[ChatStreamRun]:
+        """STARTED/STREAMING runs not updated since ``before`` (orphans
+        left behind by a lost worker or a process restart)."""
+        stmt = (
+            select(ChatStreamRun)
+            .where(
+                ChatStreamRun.status.in_(
+                    [ChatStreamStatus.STARTED.value, ChatStreamStatus.STREAMING.value]
+                ),
+                ChatStreamRun.updated_at < before,
+                ChatStreamRun.is_deleted == False,
+            )
+            .order_by(ChatStreamRun.updated_at.asc())
+            .limit(limit)
+        )
+        return list(self.db.execute(stmt).scalars().all())
 
     def get_for_owner(self, run_id: UUID, user_id: UUID) -> Optional[ChatStreamRun]:
         stmt = select(ChatStreamRun).where(

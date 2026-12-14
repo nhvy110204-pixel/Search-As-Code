@@ -71,3 +71,7 @@ class PreparedChatStream:
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None
     resume_after_event_id: int = 0
+    # Durable-journal paths (restart / other-worker resume): replay these
+    # persisted SSE events verbatim, or poll the journal live by run id.
+    replay_events: list[dict[str, str]] | None = None
+    db_resume_run_id: str | None = None

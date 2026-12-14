@@ -13,6 +13,7 @@ from .document_chunk_link import DocumentChunkLink
 from .chat_session import ChatSession
 from .chat_message import ChatMessage, MessageRole, MessageStatus
 from .chat_stream_run import ChatStreamRun, ChatStreamStatus
+from .chat_stream_event import ChatStreamEvent
 from .message_feedback import MessageFeedback
 from .sac_task import SACTask, TaskStatus
 from .sdk_operation import SDKOperation
@@ -43,6 +44,7 @@ __all__ = [
     "MessageStatus",
     "ChatStreamRun",
     "ChatStreamStatus",
+    "ChatStreamEvent",
     "MessageFeedback",
     "SACTask",
     "TaskStatus",

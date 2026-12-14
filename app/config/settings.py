@@ -156,6 +156,15 @@ class Settings(BaseSettings):
     # keeps going and may be resumed on reconnect within this window;
     # afterwards the detached finisher cancels and settles the run.
     CHAT_STREAM_DISCONNECT_GRACE_SECONDS: float = 120.0
+    # Producer heartbeat: the pump touches the run row's updated_at at
+    # this interval (lease), independent of event flow.
+    CHAT_STREAM_RUN_HEARTBEAT_SECONDS: float = 5.0
+    # A STARTED/STREAMING run whose heartbeat is older than this is an
+    # orphan (worker lost / process restart): resume reclaims it as
+    # FAILED (worker_lost) instead of answering 409, and the startup
+    # sweep settles any leftovers. Must stay well above the heartbeat
+    # interval so a live (even if temporarily silent) run is never reaped.
+    CHAT_STREAM_STALE_RUN_SECONDS: int = 30
     CHAT_STREAM_RATE_LIMIT_PER_MINUTE: int = 20
     CHAT_STREAM_CONCURRENT_LIMIT: int = 3
     CHAT_STREAM_DAILY_LIMIT: int = 500
