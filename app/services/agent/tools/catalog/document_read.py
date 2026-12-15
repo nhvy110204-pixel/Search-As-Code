@@ -308,13 +308,23 @@ async def document_read_handler(ctx: ToolContext, args: DocumentReadArgs) -> Too
         )
 
     chunks: list[dict[str, Any]] = loaded["chunks"]
+    # Sources carry the full source-identity fields (digest/page_index/
+    # parser_signature from `_chunk_to_plain`) so downstream evidence
+    # preparation (prepare_evidence) accepts read hits directly — e.g. the
+    # facet pipeline's exhaustive-evidence loading — instead of rejecting
+    # every chunk as an invalid reference. Content stays in the text blocks.
     sources = [
         {
             "chunk_id": c["chunk_id"],
             "document_id": c["document_id"],
             "page_number": c["page_number"],
+            "page_index": c["page_index"],
+            "crop": c["crop"],
             "asset_type": c["asset_type"],
             "image_refs": c["image_refs"],
+            "source_digest": c["source_digest"],
+            "parser_signature": c["parser_signature"],
+            "source_schema_version": c["source_schema_version"],
         }
         for c in chunks
     ]

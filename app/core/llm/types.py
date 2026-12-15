@@ -211,6 +211,12 @@ class PreparedLLMCall:
     # (see ``catalog.supported_reasoning_efforts``); None = provider default.
     reasoning_effort: str | None = None
     response_format: dict[str, Any] | None = None
+    # Native tool definitions in the single neutral wire form used across
+    # the codebase: OpenAI function schemas
+    # (``{"type": "function", "function": {name, description, parameters}}``,
+    # as produced by ``ToolDefinition.openai_schema()``). Adapters translate
+    # per provider at the outermost layer; empty = no tools negotiated.
+    tools: tuple[dict[str, Any], ...] = ()
     stream: bool = False
     # Idle per-chunk timeout (watchdog). None -> settings default.
     idle_timeout_s: float | None = None

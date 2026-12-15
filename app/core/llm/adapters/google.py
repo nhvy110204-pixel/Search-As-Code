@@ -35,10 +35,15 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-from app.core.llm.adapters.openai_compat import _content_to_text, normalize_messages
+from app.core.llm.adapters.openai_compat import (
+    _content_to_text,
+    _finalize_arguments,
+    normalize_messages,
+)
 from app.core.llm.catalog import supported_reasoning_efforts
 from app.core.llm.types import (
     LLMError,
@@ -81,19 +86,138 @@ def _thinking_config(route: LLMRouteConfig, effort: str | None) -> dict[str, Any
     return {"thinking_budget": budget, "include_thoughts": True}
 
 
+def _function_call_args(raw_arguments: Any) -> dict[str, Any]:
+    finalized = _finalize_arguments(raw_arguments)
+    if isinstance(finalized, str):
+        try:
+            parsed = json.loads(finalized)
+        except ValueError:
+            return {"_raw": finalized}
+        return dict(parsed) if isinstance(parsed, dict) else {"_raw": finalized}
+    return dict(finalized)
+
+
+def _assistant_parts(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """Gemini parts for an assistant message carrying tool calls.
+
+    Each normalized call becomes ``{"function_call": {"name": ..., "args": {...}}}``
+    (the id->name pairing is recorded by the caller for any following
+    ``function_response``). Returns ``None`` for plain assistant turns so
+    they keep the legacy ``[{"text": ...}]`` shape.
+    """
+    parts: list[dict[str, Any]] = []
+    text = _content_to_text(message.get("content"))
+    calls: list[dict[str, Any]] = []
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, Mapping):
+            continue
+        fn = call.get("function")
+        if isinstance(fn, Mapping):
+            name, raw_args = fn.get("name"), fn.get("arguments")
+        else:
+            name = call.get("name")
+            raw_args = call.get("arguments", call.get("args", call.get("input")))
+        if not name:
+            continue
+        calls.append(
+            {
+                "part": {"function_call": {"name": name, "args": _function_call_args(raw_args)}},
+                "id": call.get("id") or call.get("tool_call_id"),
+                "name": name,
+            }
+        )
+    # Pre-shaped Gemini parts in a content list (function_call parts) pass through.
+    shaped: list[dict[str, Any]] = []
+    content = message.get("content")
+    if isinstance(content, (list, tuple)):
+        for part in content:
+            if isinstance(part, Mapping) and isinstance(part.get("function_call"), Mapping):
+                fc = part["function_call"]
+                if fc.get("name"):
+                    args = fc.get("args")
+                    shaped.append(
+                        {
+                            "part": {"function_call": {"name": fc["name"], "args": dict(args) if isinstance(args, Mapping) else _function_call_args(args)}},
+                            "id": fc.get("id"),
+                            "name": fc["name"],
+                        }
+                    )
+    all_calls = shaped or calls
+    if not all_calls:
+        return None
+    if text:
+        parts.append({"text": text})
+    parts.extend(entry["part"] for entry in all_calls)
+    return parts
+
+
 def _split_contents(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
-    """Split system messages into ``system_instruction``; map roles to Gemini."""
+    """Split system messages into ``system_instruction``; map roles to Gemini.
+
+    Tool shaping: ``tool`` messages become ``function_response`` parts
+    (``{"name": <tool>, "response": {"result": <text>}}``) in a user
+    content; consecutive tool messages group into ONE user content.
+    The name comes from the tool message itself when present, else from
+    the preceding assistant ``tool_calls`` entry with the matching id.
+    Assistant ``tool_calls`` become ``function_call`` parts in a model
+    content. Messages with no tool channel convert exactly as before.
+    """
     system_parts: list[str] = []
     contents: list[dict[str, Any]] = []
+    pending_responses: list[dict[str, Any]] = []
+    id_to_name: dict[str, str] = {}
+
+    def _flush_responses() -> None:
+        if pending_responses:
+            contents.append({"role": "user", "parts": list(pending_responses)})
+            pending_responses.clear()
+
     for message in normalize_messages(messages):
         role = str(message.get("role") or "user")
         text = _content_to_text(message.get("content"))
         if role == "system":
+            _flush_responses()
             if text:
                 system_parts.append(text)
             continue
-        gemini_role = "model" if role == "assistant" else "user"
-        contents.append({"role": gemini_role, "parts": [{"text": text}]})
+        if role == "tool":
+            tool_call_id = message.get("tool_call_id")
+            name = message.get("name") or (id_to_name.get(str(tool_call_id)) if tool_call_id else None) or ""
+            pending_responses.append(
+                {
+                    "function_response": {
+                        "name": name,
+                        "response": {"result": text},
+                    }
+                }
+            )
+            continue
+        _flush_responses()
+        if role == "assistant":
+            # Record id -> name before emitting so a following tool
+            # message can resolve its function_response name.
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, Mapping):
+                    fn = call.get("function")
+                    call_name = (fn.get("name") if isinstance(fn, Mapping) else None) or call.get("name")
+                    call_id = call.get("id") or call.get("tool_call_id")
+                    if call_id and call_name:
+                        id_to_name[str(call_id)] = str(call_name)
+            content = message.get("content")
+            if isinstance(content, (list, tuple)):
+                for part in content:
+                    if isinstance(part, Mapping) and isinstance(part.get("function_call"), Mapping):
+                        fc = part["function_call"]
+                        if fc.get("id") and fc.get("name"):
+                            id_to_name[str(fc["id"])] = str(fc["name"])
+            parts = _assistant_parts(message)
+            if parts is not None:
+                contents.append({"role": "model", "parts": parts})
+            else:
+                contents.append({"role": "model", "parts": [{"text": text}]})
+            continue
+        contents.append({"role": "user", "parts": [{"text": text}]})
+    _flush_responses()
     return ("\n\n".join(system_parts) if system_parts else None), contents
 
 
@@ -124,13 +248,43 @@ def _is_json_response_format(response_format: dict[str, Any] | None) -> bool:
 
 def _tool_call(index: int, function_call: Any) -> dict[str, Any]:
     """Same dict shape as ``openai_compat._normalize_tool_calls``."""
-    args = _get(function_call, "args")
     return {
         "index": index,
         "id": _get(function_call, "id"),
         "name": _get(function_call, "name"),
-        "arguments": json.dumps(args) if isinstance(args, Mapping) else (args or ""),
+        "arguments": _finalize_arguments(_get(function_call, "args")),
     }
+
+
+def _google_tools(tools: Any) -> list[dict[str, Any]]:
+    """Translate neutral schemas to a Gemini ``tools`` config value.
+
+    Produces ``[{"function_declarations": [{name, description,
+    parameters}]}]``. ``parameters`` is kept nearly verbatim; only the
+    top-level ``$schema`` keyword (which Gemini rejects) is dropped.
+    Accepts both the OpenAI function form and the bare neutral form.
+    """
+    declarations: list[dict[str, Any]] = []
+    for tool in tools or []:
+        if not isinstance(tool, Mapping):
+            continue
+        fn = tool.get("function")
+        source = fn if isinstance(fn, Mapping) else tool
+        name = source.get("name")
+        if not name:
+            continue
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", str(name))
+        parameters = source.get("parameters")
+        schema = dict(parameters) if isinstance(parameters, Mapping) else {}
+        schema.pop("$schema", None)
+        declarations.append(
+            {
+                "name": name,
+                "description": source.get("description") or "",
+                "parameters": schema,
+            }
+        )
+    return [{"function_declarations": declarations}] if declarations else []
 
 
 def _parts_of(response: Any) -> list[Any]:
@@ -205,6 +359,7 @@ class GoogleAdapter:
         max_tokens: int | None,
         response_format: dict[str, Any] | None,
         reasoning_effort: str | None,
+        tools: Any = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         system, contents = _split_contents(messages)
         config: dict[str, Any] = {}
@@ -219,6 +374,9 @@ class GoogleAdapter:
         thinking = _thinking_config(route, reasoning_effort)
         if thinking is not None:
             config["thinking_config"] = thinking
+        declarations = _google_tools(tools)
+        if declarations:
+            config["tools"] = declarations
         return contents, config
 
     async def complete(
@@ -230,6 +388,7 @@ class GoogleAdapter:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
+        tools: Any = None,
     ) -> LLMResult:
         client = await self._client(route)
         contents, config = self._build_call(
@@ -239,6 +398,7 @@ class GoogleAdapter:
             max_tokens=max_tokens,
             response_format=response_format,
             reasoning_effort=reasoning_effort,
+            tools=tools,
         )
         models = self._models(client)
         response = models.generate_content(model=route.model, contents=contents, config=config)
@@ -294,6 +454,7 @@ class GoogleAdapter:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
+        tools: Any = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         client = await self._client(route)
         contents, config = self._build_call(
@@ -303,20 +464,26 @@ class GoogleAdapter:
             max_tokens=max_tokens,
             response_format=response_format,
             reasoning_effort=reasoning_effort,
+            tools=tools,
         )
         models = self._models(client)
         stream = models.generate_content_stream(model=route.model, contents=contents, config=config)
         if _contains_awaitable(stream):
             stream = await stream
 
+        # Each functionCall part is already complete, but all calls are
+        # buffered and emitted together on the finishing chunk so every
+        # adapter surfaces tool_calls in exactly one place (see openai).
+        pending_tool_calls: list[dict[str, Any]] = []
+        tool_calls_emitted = False
+        last_model = route.model
         async for chunk_response in stream:
             delta_text_parts: list[str] = []
             delta_reasoning_parts: list[str] = []
-            tool_calls: list[dict[str, Any]] = []
             for index, part in enumerate(_parts_of(chunk_response)):
                 function_call = _get(part, "function_call")
                 if function_call is not None:
-                    tool_calls.append(_tool_call(index, function_call))
+                    pending_tool_calls.append(_tool_call(index, function_call))
                     continue
                 text = _get(part, "text")
                 if text is None:
@@ -325,13 +492,25 @@ class GoogleAdapter:
                     delta_reasoning_parts.append(str(text))
                 else:
                     delta_text_parts.append(str(text))
+            finish_reason = _finish_reason(chunk_response)
+            last_model = _get(chunk_response, "model_version") or last_model
+            chunk_tool_calls: tuple[dict[str, Any], ...] = ()
+            if pending_tool_calls and finish_reason and not tool_calls_emitted:
+                chunk_tool_calls = tuple(pending_tool_calls)
+                tool_calls_emitted = True
             yield LLMStreamChunk(
                 delta_text="".join(delta_text_parts),
                 delta_reasoning="".join(delta_reasoning_parts),
-                tool_calls=tuple(tool_calls),
+                tool_calls=chunk_tool_calls,
                 usage=_usage(_get(chunk_response, "usage_metadata")),
-                finish_reason=_finish_reason(chunk_response),
-                model=_get(chunk_response, "model_version") or route.model,
+                finish_reason=finish_reason,
+                model=last_model,
+                provider=route.provider,
+            )
+        if pending_tool_calls and not tool_calls_emitted:
+            yield LLMStreamChunk(
+                tool_calls=tuple(pending_tool_calls),
+                model=last_model,
                 provider=route.provider,
             )
 

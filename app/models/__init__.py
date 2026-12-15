@@ -23,6 +23,7 @@ from .ingestion_task import IngestionTask
 from .trace import Trace
 from .span import Span
 from .agent_tool_call import AgentToolCall
+from .llm_usage_call import LlmUsageCall
 
 __all__ = [
     "Base",
@@ -57,4 +58,5 @@ __all__ = [
     "Trace",
     "Span",
     "AgentToolCall",
+    "LlmUsageCall",
 ]

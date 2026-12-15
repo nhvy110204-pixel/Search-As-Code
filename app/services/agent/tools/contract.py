@@ -9,6 +9,7 @@ model, so a model cannot declare its own user/project/run.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -66,12 +67,18 @@ class ToolDefinition:
                 return False
         return bool(self.concurrency_safe)
 
+    @property
+    def wire_name(self) -> str:
+        """Provider-safe function name (dots in canonical names are rejected
+        by OpenAI/Anthropic/Google tool-name patterns)."""
+        return re.sub(r"[^A-Za-z0-9_-]", "_", self.name)
+
     def openai_schema(self) -> dict[str, Any]:
         """OpenAI function-calling schema derived from the args model."""
         return {
             "type": "function",
             "function": {
-                "name": self.name,
+                "name": self.wire_name,
                 "description": self.description,
                 "parameters": self.args_model.model_json_schema(),
             },
@@ -177,6 +184,13 @@ class ToolResult:
     sources: list[Any] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     success: bool = True
+    #: LLM token usage spent by this handler (0 when the handler did not
+    #: call an LLM or the gateway reported no usage). Forwarded by the
+    #: registry to the tool-call audit row; defaults keep every existing
+    #: handler that never ran an LLM compatible.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +198,9 @@ class ToolResult:
             "sources": self.sources,
             "metadata": self.metadata,
             "success": self.success,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
         }
 
 

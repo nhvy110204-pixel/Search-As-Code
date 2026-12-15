@@ -13,12 +13,50 @@ from pydantic import BaseModel, Field
 from app.config.settings import settings
 from app.services.agent.steps.citation_support import _uncited_factual_sentences
 from app.services.agent.tools.catalog.compose import EvidenceEntry
-from app.services.agent.tools.catalog.llm_helpers import complete_text, resolve_gateway
+from app.services.agent.tools.catalog.llm_helpers import resolve_gateway
+from app.services.agent.prompts import load_prompt
 from app.services.agent.tools.contract import ToolContext, ToolDefinition, ToolMode, ToolResult
 
 logger = logging.getLogger(__name__)
 
 _MARKER = re.compile(r"\[(\d+)\]")
+
+
+def _usage_tokens(source: Any) -> tuple[int, int, int]:
+    """``(input, output, cached)`` tokens from a gateway result.
+
+    Reads the normalized ``usage`` dict when present (``LLMResult``),
+    falling back to token attributes on the result object itself.
+    Fake gateways without usage keep ``(0, 0, 0)``.
+    """
+    if source is None:
+        return 0, 0, 0
+    usage = source if isinstance(source, dict) else getattr(source, "usage", None)
+
+    def _to_int(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    if isinstance(usage, dict) and usage:
+        cached = _to_int(usage.get("cached_tokens"))
+        if not cached:
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict):
+                cached = _to_int(details.get("cached_tokens"))
+        return (
+            _to_int(usage.get("input_tokens", usage.get("prompt_tokens"))),
+            _to_int(usage.get("output_tokens", usage.get("completion_tokens"))),
+            cached,
+        )
+    if isinstance(source, dict):
+        return 0, 0, 0
+    return (
+        _to_int(getattr(source, "input_tokens", 0)),
+        _to_int(getattr(source, "output_tokens", 0)),
+        _to_int(getattr(source, "cached_tokens", 0)),
+    )
 
 
 class VerifyFacetArgs(BaseModel):
@@ -56,25 +94,21 @@ async def verify_facet_handler(ctx: ToolContext, args: VerifyFacetArgs) -> ToolR
         )
     # LLM verifier, narrowed to this facet + its cited excerpts. Fail-open
     # on infrastructure errors, exactly like the current citation validator.
+    input_tokens = output_tokens = cached_tokens = 0
     try:
         cited = [e for e in args.evidence if e.evidence_index in set(markers)]
         excerpt = "\n\n".join(
             f"[{e.evidence_index}] {e.content[:1500]}" for e in cited
         )
         gateway, prepared = resolve_gateway(ctx, caller="agent.citation.verify_facet")
-        text = await complete_text(gateway, prepared, [
+        result = await gateway.complete(prepared, [
             SystemMessage(content=(
-                'You verify one answer segment against excerpts. Reply ONLY JSON '
-                '{"supported": true|false, "reason": "..."}. Supported means every factual '
-                "claim is established by the excerpt bearing its marker. A claim that restates "
-                "a cited value, compares cited values, or performs simple arithmetic/dates "
-                "counting directly on numbers explicitly in the excerpt IS supported when "
-                "every input comes from the excerpt; judge derived conclusions by their inputs, "
-                "not verbatim wording. A claim explicitly framed as hypothetical (if/suppose) "
-                "is supported when its premise numbers/conditions are in the excerpt."
+                load_prompt("verify_facet_system.txt")
             )),
             HumanMessage(content=f"Facet: {args.facet}\nSegment: {args.draft}\nExcerpts:\n{excerpt}"),
         ])
+        text = str(getattr(result, "content", "") or "")
+        input_tokens, output_tokens, cached_tokens = _usage_tokens(result)
         match = re.search(r"\{.*\}", text or "", re.DOTALL)
         payload = json.loads(match.group(0)) if match else {}
         if payload.get("supported") is False:
@@ -82,12 +116,16 @@ async def verify_facet_handler(ctx: ToolContext, args: VerifyFacetArgs) -> ToolR
             return ToolResult(
                 content=args.draft,
                 metadata={"facet": args.facet, "verdict": "unsupported", "reasons": reasons},
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
             )
     except Exception as exc:
         logger.warning("citation.verify_facet LLM verifier unavailable (fail-open): %s", type(exc).__name__)
     return ToolResult(
         content=args.draft,
         metadata={"facet": args.facet, "verdict": "supported", "reasons": reasons},
+        input_tokens=input_tokens, output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
     )
 
 

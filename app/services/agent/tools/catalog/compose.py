@@ -9,7 +9,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.config.settings import settings
-from app.services.agent.tools.catalog.llm_helpers import resolve_gateway, stream_text
+from app.services.agent.tools.catalog.llm_helpers import resolve_gateway
+from app.services.agent.prompts import load_prompt
 from app.services.agent.tools.contract import ToolContext, ToolDefinition, ToolMode, ToolResult
 from app.shared.language import response_language_instruction
 
@@ -32,17 +33,45 @@ class ComposeFacetArgs(BaseModel):
 
 
 _EVIDENCE_DISCIPLINE = (
-    "Derived and hypothetical conclusions: when a conclusion is derived from cited premises "
-    "or is an explicit hypothetical ('nếu...', 'giả sử...', 'suppose/if ...'), state the "
-    "premises with their citations in the same sentence and open with an explicit hypothetical "
-    "frame; never present a hypothetical conclusion as a fact stated by the document. "
-    "When restating or rephrasing a prior assistant answer, keep the citations that supported "
-    "the original claim. A citation marker such as [2] identifies the evidence entry, never "
-    "the PDF page number; copy markers exactly. Write article/page numbers as plain text, "
-    "never in brackets. Match each claim to the entry whose excerpt shows the same article "
-    "and topic, not merely the same page. One factual claim per sentence, citation at the "
-    "sentence end; cite BOTH markers when a conclusion combines two excerpts."
+    load_prompt("compose_discipline.txt")
 )
+
+
+def _usage_tokens(source: Any) -> tuple[int, int, int]:
+    """``(input, output, cached)`` tokens from a gateway stream chunk.
+
+    Providers report usage cumulative-style on the final chunk, so the
+    caller keeps the last non-empty reading. Fake gateways without
+    usage keep ``(0, 0, 0)``.
+    """
+    if source is None:
+        return 0, 0, 0
+    usage = source if isinstance(source, dict) else getattr(source, "usage", None)
+
+    def _to_int(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    if isinstance(usage, dict) and usage:
+        cached = _to_int(usage.get("cached_tokens"))
+        if not cached:
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict):
+                cached = _to_int(details.get("cached_tokens"))
+        return (
+            _to_int(usage.get("input_tokens", usage.get("prompt_tokens"))),
+            _to_int(usage.get("output_tokens", usage.get("completion_tokens"))),
+            cached,
+        )
+    if isinstance(source, dict):
+        return 0, 0, 0
+    return (
+        _to_int(getattr(source, "input_tokens", 0)),
+        _to_int(getattr(source, "output_tokens", 0)),
+        _to_int(getattr(source, "cached_tokens", 0)),
+    )
 
 
 async def compose_facet_handler(ctx: ToolContext, args: ComposeFacetArgs) -> ToolResult:
@@ -52,10 +81,7 @@ async def compose_facet_handler(ctx: ToolContext, args: ComposeFacetArgs) -> Too
     )
     gateway, prepared = resolve_gateway(ctx, caller="agent.answer.compose_facet")
     system_prompt = (
-        "You are a helpful assistant. Answer ONLY the single facet below, using ONLY the "
-        "evidence entries provided. Every factual claim must end with its citation marker "
-        "copied exactly from the evidence list (e.g. [1]). Do not invent markers. "
-        "If the evidence does not specify the facet, say so in one sentence without a citation. "
+        load_prompt("compose_system.txt")
         + _EVIDENCE_DISCIPLINE
         + response_language_instruction(args.response_language or "vi")
     )
@@ -70,10 +96,20 @@ async def compose_facet_handler(ctx: ToolContext, args: ComposeFacetArgs) -> Too
             )
         ),
     ]
-    text = await stream_text(gateway, prepared, messages)
+    parts: list[str] = []
+    input_tokens = output_tokens = cached_tokens = 0
+    async for chunk in gateway.stream(prepared, messages):
+        delta = getattr(chunk, "delta_text", "")
+        if delta:
+            parts.append(delta)
+        chunk_tokens = _usage_tokens(chunk)
+        if chunk_tokens != (0, 0, 0):
+            input_tokens, output_tokens, cached_tokens = chunk_tokens
     return ToolResult(
-        content=text.strip(),
+        content="".join(parts).strip(),
         metadata={"facet": args.facet, "evidence_indexes": [e.evidence_index for e in args.evidence]},
+        input_tokens=input_tokens, output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
     )
 
 

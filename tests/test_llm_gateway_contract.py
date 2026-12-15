@@ -431,6 +431,47 @@ async def test_prepare_call_resolves_platform_route(monkeypatch):
     assert prepared.route.api_key == "platform-1"
     assert prepared.is_platform is True
     assert prepared.caller == "test.prepare"
+    assert prepared.tools == ()
+
+
+@pytest.mark.anyio
+async def test_prepare_call_carries_tools_and_with_route_preserves(monkeypatch):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", ["platform-1"])
+    monkeypatch.setattr(settings, "PLATFORM_FALLBACK_ROUTES", [])
+    monkeypatch.setattr(settings, "CHAT_MODEL_NAME", "gpt-4o-mini")
+    gateway = _gateway(FakeClient())
+    schema = {
+        "type": "function",
+        "function": {"name": "lookup", "description": "d", "parameters": {"type": "object"}},
+    }
+    prepared = gateway.prepare_call(caller="test.tools", tools=[schema])
+    assert prepared.tools == (schema,)
+    rotated = prepared.with_route(prepared.route.with_api_key("platform-2"))
+    assert rotated.tools == (schema,)
+
+
+@pytest.mark.anyio
+async def test_prepare_call_drops_tools_for_reasoning_only_model(monkeypatch):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "PLATFORM_API_KEYS", ["platform-1"])
+    monkeypatch.setattr(settings, "PLATFORM_FALLBACK_ROUTES", [])
+    gateway = _gateway(FakeClient())
+    schema = {
+        "type": "function",
+        "function": {"name": "lookup", "description": "d", "parameters": {"type": "object"}},
+    }
+    prepared = gateway.prepare_call(
+        user_llm_config={
+            "provider": "deepseek",
+            "model": "deepseek-reasoner",
+            "api_key": "ds-key",
+        },
+        tools=[schema],
+    )
+    assert prepared.tools == ()
 
 
 # keep referenced mocks importable for clarity

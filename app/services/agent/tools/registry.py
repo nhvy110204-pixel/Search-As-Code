@@ -23,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.config.settings import settings
 from app.core.llm.types import LLMError
+from app.core.llm.usage_tracking import get_token_usage_collector, token_node
 from app.core.utils import count_tokens
 from app.services.agent.tool_call_audit import ToolCallAuditService
 from app.services.agent.tools.contract import ToolContext, ToolDefinition, ToolResult
@@ -73,14 +74,21 @@ def _normalize_key(name: str, raw_args: dict[str, Any]) -> str:
 class AgentToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolDefinition] = {}
+        self._wire_aliases: dict[str, str] = {}
 
     # -- registration --------------------------------------------------------
     def register(self, definition: ToolDefinition) -> ToolDefinition:
         self._tools[definition.name] = definition
+        if definition.wire_name != definition.name:
+            self._wire_aliases[definition.wire_name] = definition.name
         return definition
 
     def get(self, name: str) -> ToolDefinition | None:
-        return self._tools.get(name)
+        direct = self._tools.get(name)
+        if direct is not None:
+            return direct
+        canonical = self._wire_aliases.get(name)
+        return self._tools.get(canonical) if canonical else None
 
     def list_tools(self) -> list[ToolDefinition]:
         return list(self._tools.values())
@@ -190,6 +198,9 @@ class AgentToolRegistry:
             error_type=error_type,
             error_message=error_message,
             result_summary=summary,
+            input_tokens=result.input_tokens if result is not None else None,
+            output_tokens=result.output_tokens if result is not None else None,
+            cached_tokens=result.cached_tokens if result is not None else None,
         )
 
     async def _audit_skipped(
@@ -203,9 +214,10 @@ class AgentToolRegistry:
         reason: str,
     ) -> None:
         started = time.perf_counter()
-        definition = self._tools.get(name)
+        definition = self.get(name)
         call_id = await self._audit_start(
-            ctx, name, definition, raw_args, batch_id=batch_id, call_index=call_index
+            ctx, definition.name if definition is not None else name, definition,
+            raw_args, batch_id=batch_id, call_index=call_index,
         )
         await self._audit_settle(
             call_id,
@@ -228,9 +240,10 @@ class AgentToolRegistry:
     ) -> ToolResult:
         started = time.perf_counter()
         raw_args = _strip_private_keys(args)
-        definition = self._tools.get(name)
+        definition = self.get(name)
+        canonical_name = definition.name if definition is not None else name
         call_id = await self._audit_start(
-            ctx, name, definition, raw_args, batch_id=batch_id, call_index=call_index
+            ctx, canonical_name, definition, raw_args, batch_id=batch_id, call_index=call_index
         )
 
         async def _fail(
@@ -250,7 +263,7 @@ class AgentToolRegistry:
                 f"Unknown tool {name!r}. Available tools: {sorted(self._tools)}",
                 status="blocked", error_type="UnknownTool",
             )
-        if ctx.mounted_tools is not None and name not in ctx.mounted_tools:
+        if ctx.mounted_tools is not None and canonical_name not in ctx.mounted_tools:
             return await _fail(
                 f"Tool {name!r} is not mounted for this turn.",
                 status="blocked", error_type="NotMounted",
@@ -269,21 +282,26 @@ class AgentToolRegistry:
                 status="failed", error_type="ValidationError",
             )
         ctx.budget_used += definition.budget_cost
+        _usage_before = None
+        _collector = get_token_usage_collector()
+        if _collector is not None and batch_id is None:
+            _usage_before = _collector.snapshot()
         try:
-            if inspect.iscoroutinefunction(definition.handler):
-                result = await asyncio.wait_for(
-                    definition.handler(ctx, validated), timeout=definition.timeout_s
-                )
-            else:
-                # Sync handlers (blocking DB/file work) run off the event loop.
-                def _run_sync() -> Any:
-                    return definition.handler(ctx, validated)
+            with token_node(f"tool:{canonical_name}"):
+                if inspect.iscoroutinefunction(definition.handler):
+                    result = await asyncio.wait_for(
+                        definition.handler(ctx, validated), timeout=definition.timeout_s
+                    )
+                else:
+                    # Sync handlers (blocking DB/file work) run off the event loop.
+                    def _run_sync() -> Any:
+                        return definition.handler(ctx, validated)
 
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(_run_sync), timeout=definition.timeout_s
-                )
-                if inspect.isawaitable(result):
-                    result = await result
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(_run_sync), timeout=definition.timeout_s
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
         except asyncio.TimeoutError:
             return await _fail(
                 f"Tool {name} timed out after {definition.timeout_s}s.",
@@ -303,6 +321,19 @@ class AgentToolRegistry:
             )
         if not isinstance(result, ToolResult):
             result = ToolResult(content=result)
+        # Attribute gateway usage recorded during the handler (embeddings,
+        # internal LLM calls) to this tool's audit row when the handler did
+        # not report its own usage. Single (non-batch) calls only: parallel
+        # batch members share the collector and deltas would cross-attribute.
+        if (
+            _usage_before is not None
+            and _collector is not None
+            and not (result.input_tokens or result.output_tokens or result.cached_tokens)
+        ):
+            _after = _collector.snapshot()
+            result.input_tokens = max(0, _after[0] - _usage_before[0])
+            result.output_tokens = max(0, _after[1] - _usage_before[1])
+            result.cached_tokens = max(0, _after[2] - _usage_before[2])
         if not _defer_evidence_registration:
             result = self._register_evidence(ctx, result)
         result = await self._post_process(ctx, definition, result)
@@ -326,6 +357,9 @@ class AgentToolRegistry:
             sources=registered,
             metadata=dict(result.metadata),
             success=result.success,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cached_tokens=result.cached_tokens,
         )
         result.metadata.setdefault("evidence_indexes", [r.get("evidence_index") for r in registered])
         return result
@@ -365,6 +399,9 @@ class AgentToolRegistry:
                     result = ToolResult(
                         content=content, sources=result.sources,
                         metadata=result.metadata, success=result.success,
+                        input_tokens=result.input_tokens,
+                        output_tokens=result.output_tokens,
+                        cached_tokens=result.cached_tokens,
                     )
         return result
 
@@ -463,6 +500,9 @@ class AgentToolRegistry:
                     content=result.content, sources=result.sources,
                     metadata={k: v for k, v in result.metadata.items() if k != "_defer_evidence"},
                     success=result.success,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                    cached_tokens=result.cached_tokens,
                 )
                 results[pos] = self._register_evidence(ctx, cleaned)
         return [r if r is not None else ToolResult(content="Call skipped.", success=False) for r in results]
@@ -522,6 +562,9 @@ class AgentToolRegistry:
                         content=outcome.content, sources=outcome.sources,
                         metadata={**outcome.metadata, "_defer_evidence": True},
                         success=outcome.success,
+                        input_tokens=outcome.input_tokens,
+                        output_tokens=outcome.output_tokens,
+                        cached_tokens=outcome.cached_tokens,
                     )
                     results[pos] = tagged
 

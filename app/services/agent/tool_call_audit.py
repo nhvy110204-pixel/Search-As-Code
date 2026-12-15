@@ -121,6 +121,7 @@ class ToolCallAuditService:
         result_summary: dict[str, Any] | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        cached_tokens: int | None = None,
         attempt: int | None = None,
     ) -> bool:
         """Settle a previously recorded call; False when unwritten/missing."""
@@ -139,6 +140,7 @@ class ToolCallAuditService:
                 ),
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
                 attempt=attempt,
                 operation="tool_call.settle",
             )

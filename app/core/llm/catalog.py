@@ -84,6 +84,54 @@ def supported_reasoning_efforts(provider_id: str, model: str) -> tuple[str, ...]
     return ()
 
 
+def supports_tool_calling(provider_id: str, model: str) -> bool:
+    """Whether native function/tool calling may be negotiated for a route.
+
+    Mirrors ``supported_reasoning_efforts``'s per-model function shape.
+    Capability is a per-(provider, model) property:
+
+    Known NOT to accept tools (``False``), checked before the provider:
+
+    * ``deepseek-reasoner`` — reasoning-only family (binary thinking
+      switch, no function calling; see ``supported_reasoning_efforts``).
+    * Embedding endpoints — model name contains ``embedding``
+      (``text-embedding-*``, ``granite-embedding-*``) or is a ``bge-*``
+      embedding model (this deployment's ingestion default is
+      ``bge-small-en-v1.5``; ``/bge-`` covers namespaced ids such as
+      ``BAAI/bge-m3``). Embedding/completion endpoints never take chat
+      ``tools``. No completion-only model family appears in
+      ``PROVIDER_CATALOG`` below, so none is listed here — families are
+      only added with evidence in this codebase/catalog.
+
+    Default ``True``:
+
+    * ``anthropic`` / ``google`` chat models (native adapters).
+    * Every ``OPENAI_COMPAT_PROVIDERS`` route (``openai``, ``azure``,
+      ``openrouter``, non-reasoner ``deepseek``, ``vllm``, ``ollama``,
+      ``custom``) — including *unknown* model ids served from custom
+      base URLs. This fail-open default is deliberate and preserved:
+      a custom endpoint's model zoo cannot be enumerated statically,
+      so unknown compat models are assumed chat/tool-capable and the
+      gateway's runtime route probing (see ``LLMGateway``) protects
+      them — a route that 400s on ``tools`` is remembered and retried
+      plain instead of failing the call.
+
+    Unknown providers fail closed (``False``). ``normalize_provider``
+    maps compat aliases and defaults an empty provider to OpenAI.
+    """
+    provider = normalize_provider(provider_id)
+    name = (model or "").strip().lower()
+    if "deepseek-reasoner" in name:
+        return False  # binary-thinking reasoner; no function calling
+    if "embedding" in name:
+        return False  # embedding endpoints never take chat tools
+    if name.startswith("bge-") or "/bge-" in name:
+        return False  # BGE embedding family (e.g. bge-small-en-v1.5)
+    if provider in {"anthropic", "google"}:
+        return True
+    return provider in OPENAI_COMPAT_PROVIDERS
+
+
 PROVIDER_CATALOG: tuple[ProviderCatalogEntry, ...] = (
     ProviderCatalogEntry(
         id="openai",
