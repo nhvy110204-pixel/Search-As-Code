@@ -7,7 +7,8 @@ import uuid
 import pytest
 
 from app.core.llm.types import LLMError, LLMFailureCode
-from app.schemas.dto.source import EvidenceRecord
+from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
+from app.shared.enums import CitationValidationStatus
 from app.services.agent.runtime.loop import (
     AgentLoopRunner,
     RecoverableAgentError,
@@ -326,6 +327,70 @@ async def test_citation_retry_twice_then_partial_answer_is_accepted():
     assert len(deltas) == 1
     assert deltas[0].payload["content"] == "Partial [1]"
     assert result.synthesis.validated_final_answer == "Partial [1]"
+
+
+def _supported_results(count: int) -> list[CitationValidationResult]:
+    return [
+        CitationValidationResult(
+            citation_marker=str(i + 1),
+            status=CitationValidationStatus.SUPPORTED,
+            reason="validated",
+        )
+        for i in range(count)
+    ]
+
+
+@pytest.mark.anyio
+async def test_best_draft_restored_when_repair_gets_worse():
+    host = ScriptedHost(
+        final_answers=["First draft [1] [5]", "Worse merged draft [1]"],
+    )
+    host.validator_results = [
+        {
+            "unverified_claims": ["missing facet"],
+            "citation_validation_results": _supported_results(3),
+            "citation_overall_status": CitationValidationStatus.PARTIALLY_SUPPORTED.value,
+            "validated_evidence": list(host.records),
+        },
+        {
+            "unverified_claims": ["still bad"],
+            "citation_validation_results": _supported_results(1),
+            "citation_overall_status": CitationValidationStatus.UNSUPPORTED.value,
+            "validated_evidence": list(host.records)[:1],
+        },
+    ]
+    result, events = await _run(host, _run_state())
+
+    assert host.calls["finalizer"] == 2
+    assert host.calls["citation_validator"] == 2
+    # The better first validated draft is emitted, not the degraded repair.
+    assert result.synthesis.validated_final_answer == "First draft [1] [5]"
+    delta = next(e for e in events if e.type == "message.delta")
+    assert delta.payload["content"] == "First draft [1] [5]"
+    assert (
+        result.values.get("citation_overall_status")
+        == CitationValidationStatus.PARTIALLY_SUPPORTED.value
+    )
+
+
+@pytest.mark.anyio
+async def test_single_round_supported_answer_is_unchanged_by_best_draft():
+    host = ScriptedHost(final_answers=["Only draft [1] [5]"])
+    host.validator_results = [
+        {
+            "unverified_claims": None,
+            "citation_validation_results": _supported_results(2),
+            "citation_overall_status": CitationValidationStatus.SUPPORTED.value,
+            "validated_evidence": list(host.records),
+        }
+    ]
+    result, events = await _run(host, _run_state())
+
+    assert host.calls["finalizer"] == 1
+    assert host.calls["citation_validator"] == 1
+    assert result.synthesis.validated_final_answer == "Only draft [1] [5]"
+    delta = next(e for e in events if e.type == "message.delta")
+    assert delta.payload["content"] == "Only draft [1] [5]"
 
 
 @pytest.mark.anyio

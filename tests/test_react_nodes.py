@@ -14,6 +14,7 @@ from app.services.agent.steps.reasoner import (
     build_working_memory,
     _extract_code_block,
     _same_script,
+    _strip_await_on_sync_sdk_calls,
 )
 from app.services.agent.steps.execution_validator import execution_validator_node
 from app.shared.retrieval_artifacts import (
@@ -102,6 +103,53 @@ def test_working_memory_forbids_file_api_bypass_after_open_rejection():
     assert "Blocked call: open()" in memory
 
 
+def test_strip_await_on_sync_sdk_calls():
+    # Observed live: the model awaited sdk.document_outline() for 3 turns.
+    code = (
+        "outline = await sdk.document_outline()\n"
+        "summaries = await sdk.list_document_summaries()\n"
+        "ranked = await sdk.rank(hits, top_k=5)\n"
+        "hits = await sdk.fanout('q', variants=['v'], concurrency=4)\n"
+        "one = await sdk.retrieve('q')\n"
+        "parsed = await sdk.llm.parse_jsonl(text)\n"
+    )
+    fixed = _strip_await_on_sync_sdk_calls(code)
+    assert "outline = sdk.document_outline()" in fixed
+    assert "summaries = sdk.list_document_summaries()" in fixed
+    assert "ranked = sdk.rank(hits, top_k=5)" in fixed
+    assert "parsed = sdk.llm.parse_jsonl(text)" in fixed
+    # Genuinely async SDK calls keep their await.
+    assert "hits = await sdk.fanout('q', variants=['v'], concurrency=4)" in fixed
+    assert "one = await sdk.retrieve('q')" in fixed
+
+
+def test_working_memory_recovery_rule_for_keyerror_on_sdk_shapes():
+    memory = build_working_memory(
+        {
+            "directive": "Count the chapters",
+            "current_turn": 1,
+            "last_error": "KeyError: 'coverage_score'",
+        }
+    )
+    assert "RECOVERY RULE" in memory
+    assert "'coverage'" in memory
+    assert "outline[i]['headings']" in memory
+    assert "hit.score" in memory
+
+
+def test_working_memory_recovery_rule_for_awaited_sync_sdk():
+    memory = build_working_memory(
+        {
+            "directive": "Summarize the document",
+            "current_turn": 1,
+            "last_error": "TypeError: object list can't be used in 'await' expression",
+        }
+    )
+    assert "SYNCHRONOUS" in memory
+    assert "sdk.document_outline()" in memory
+    assert "without await" in memory
+
+
 @pytest.mark.anyio
 async def test_planner_node_initialization():
     state = {
@@ -129,6 +177,10 @@ async def test_planner_node_initialization():
     assert isinstance(messages[0], SystemMessage)
     assert isinstance(messages[1], HumanMessage)
     assert "sdk.search.web_many" in messages[0].content
+    # Registered-tool hints rendered from the catalog definitions.
+    assert "Registered tools (typed equivalents of the SDK calls above)" in messages[0].content
+    assert "retrieval.fanout" in messages[0].content
+    assert "When to use:" in messages[0].content
     assert "Extract active exploits" in messages[1].content
     assert "CVE-2023-38606" in messages[1].content
     assert "No system calls" in messages[1].content
@@ -180,6 +232,76 @@ results = await sdk.retrieve("CVE-2023-38606")
     assert len(res["messages"]) == 1
     assert isinstance(res["messages"][0], AIMessage)
     assert "I will search for the requested CVEs now." in res["messages"][0].content
+
+
+@pytest.mark.anyio
+@patch("app.services.llm.gateway.get_llm_gateway")
+async def test_reasoner_reraises_llm_failure_when_no_evidence(mock_get_llm_client):
+    # Regression (observed live): a 429 from the provider was swallowed and
+    # turned into a fake "no code / missing evidence" refusal. The native
+    # loop owns the recoverable/terminal mapping, so the reasoner must
+    # propagate the LLM error when there is nothing to fall back on.
+    from app.core.llm.types import LLMError, LLMFailureCode
+
+    def failing_stream(*args, **kwargs):
+        async def iterate():
+            raise LLMError(LLMFailureCode.RATE_LIMITED, "429 RESOURCE_EXHAUSTED")
+            yield  # pragma: no cover - makes this an async generator
+
+        return iterate()
+
+    mock_llm_instance = MagicMock()
+    mock_llm_instance.stream = MagicMock(side_effect=failing_stream)
+    mock_get_llm_client.return_value = mock_llm_instance
+
+    state = {
+        "task_id": "test-reasoner-429",
+        "directive": "Summarize the document",
+        "messages": [SystemMessage(content="System instruction template")],
+        "turns": [],
+        "current_turn": 0,
+        "max_turns": 10,
+        "state_dir": "/tmp/test",
+        "state_files": [],
+        "turn_summaries": [],
+    }
+    with pytest.raises(LLMError):
+        await reasoner_node(state)
+
+
+@pytest.mark.anyio
+@patch("app.services.llm.gateway.get_llm_gateway")
+async def test_reasoner_llm_failure_with_evidence_stays_graceful(
+    mock_get_llm_client,
+):
+    from app.core.llm.types import LLMError, LLMFailureCode
+
+    def failing_stream(*args, **kwargs):
+        async def iterate():
+            raise LLMError(LLMFailureCode.SERVER_ERROR, "503")
+            yield  # pragma: no cover
+
+        return iterate()
+
+    mock_llm_instance = MagicMock()
+    mock_llm_instance.stream = MagicMock(side_effect=failing_stream)
+    mock_get_llm_client.return_value = mock_llm_instance
+
+    state = {
+        "task_id": "test-reasoner-503-evidence",
+        "directive": "Summarize the document",
+        "messages": [SystemMessage(content="System instruction template")],
+        "turns": [],
+        "current_turn": 1,
+        "max_turns": 10,
+        "state_dir": "/tmp/test",
+        "state_files": [],
+        "turn_summaries": [],
+        "selected_evidence": [{"evidence_id": "ev-1", "content": "grounded"}],
+        "selected_evidence_run_id": "test-reasoner-503-evidence",
+    }
+    res = await reasoner_node(state)
+    assert res["_pending_code"] is None
 
 
 @pytest.mark.anyio

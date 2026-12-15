@@ -23,6 +23,7 @@ from app.services.agent.steps.reasoning import (  # noqa: E402,F401
     _same_script,
     _short_query_variants,
     _should_normalize_multifaceted_retrieval,
+    _strip_await_on_sync_sdk_calls,
     build_working_memory,
 )
 
@@ -98,9 +99,22 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
         model_call_failed = True
         response_text = f"LLM error: {str(e)}"
         logger.error("Lỗi khi gọi mô hình qua LLMGateway: %s", str(e), exc_info=True)
+        if not state.get("selected_evidence") and not state.get("history_evidence"):
+            # No evidence anywhere to fall back on: do not disguise a
+            # provider failure (e.g. 429 quota exhausted) as a model that
+            # finished without code — the finalizer would invent a
+            # "missing evidence" refusal. Re-raise so AgentLoopRunner can
+            # map it to RecoverableAgentError/TerminalAgentError (direct-RAG
+            # fallback or a truthful SSE error). With evidence already
+            # collected, keep the graceful path below.
+            raise
 
     # 5. Trích xuất code block
     code = _extract_code_block(response_text)
+    if code and not model_call_failed:
+        # Models often await synchronous SDK helpers (document_outline etc.);
+        # strip the await deterministically instead of burning retry turns.
+        code = _strip_await_on_sync_sdk_calls(code)
     if _should_normalize_multifaceted_retrieval(
         str(state.get("directive", "")), code
     ):

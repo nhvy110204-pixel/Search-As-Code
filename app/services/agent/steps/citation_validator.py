@@ -8,6 +8,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
+from app.observability.metrics import record_citation_filtered
 from app.services.agent.steps.agent_state import AgentState
 from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 from app.services.rag.citation_evidence import create_citation_evidence_service
@@ -376,13 +377,28 @@ async def citation_validator_node(
         "unverified_claims": unverified_items or None,
     }
     if unverified_items:
+        logger.warning(
+            "Citation validation rejected items: %s",
+            [str(item)[:300] for item in unverified_items[:12]],
+            extra={"retry_count": retry_count},
+        )
         retry_count += 1
         updates["citation_retry_counter"] = retry_count
         if retry_count >= 2:
+            # Excerpts per marker let the filter rescue the individual
+            # table cells a rejected row's evidence actually supports.
+            marker_sources: dict[str, str] = {}
+            for marker_name, marker_evidence, _pre in marker_targets:
+                if marker_evidence is None:
+                    continue
+                content = source_contents.get(marker_evidence.evidence_id)
+                if isinstance(content, str) and content:
+                    marker_sources[marker_name] = content
             filtered_answer = _remove_unverified_sentences(
                 final_answer,
                 set(invalid_markers),
                 unsupported_occurrences,
+                marker_sources,
             )
             for label in empty_answer_labels:
                 filtered_answer = re.sub(
@@ -463,6 +479,7 @@ async def citation_validator_node(
                 updates["unverified_claims"] = None
                 updates["citation_overall_status"] = CitationValidationStatus.PARTIALLY_SUPPORTED.value
                 updates["stop_reason"] = StopReason.COMPLETED
+                record_citation_filtered("filtered_partial")
                 logger.warning(
                     "Filtered unverified sentences and retained grounded partial answer",
                     extra={
@@ -474,6 +491,7 @@ async def citation_validator_node(
                     },
                 )
             else:
+                record_citation_filtered("refusal")
                 updates["stop_reason"] = StopReason.CITATION_VALIDATION_FAILED
                 updates["final_answer"] = _UNVERIFIED_REFUSAL
         logger.warning(

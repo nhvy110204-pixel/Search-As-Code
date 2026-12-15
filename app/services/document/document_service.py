@@ -11,6 +11,7 @@ from app.core.audit import log_audit_event
 from qdrant_client.http.models import Filter, FieldCondition, MatchValue, MatchAny
 from app.core.qdrant import qdrant_manager
 from app.config.settings import settings
+from app.services.chat.semantic_cache import semantic_cache
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,22 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         if doc.user_id == user_id:
             return True
         return self.project_is_owned_by(doc.project_id, user_id)
+
+    def _invalidate_semantic_cache(self, project_id: uuid.UUID) -> None:
+        """Fail-safe semantic-cache invalidation for a project.
+
+        This service is synchronous (runs in a threadpool/worker context),
+        so the blocking Qdrant/Redis cleanup runs inline here; it never
+        raises into the document operation.
+        """
+        try:
+            semantic_cache.invalidate_project(str(project_id))
+        except Exception as exc:
+            logger.warning(
+                "Failed to invalidate semantic cache for project_id=%s error_type=%s",
+                project_id,
+                type(exc).__name__,
+            )
 
     def _invalidate_cache(self, project_id: uuid.UUID) -> None:
         if not redis_cache_service.redis:
@@ -142,6 +159,7 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         success = super().delete(id, hard=hard)
         if success and project_id:
             self._invalidate_cache(project_id)
+            self._invalidate_semantic_cache(project_id)
 
         if self.uow and success:
             log_audit_event(
@@ -195,6 +213,8 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
 
         for pid in project_ids_to_invalidate:
             self._invalidate_cache(pid)
+            if deleted_ids:
+                self._invalidate_semantic_cache(pid)
 
         # Cleanup Qdrant vectors for all deleted documents
         if deleted_ids:

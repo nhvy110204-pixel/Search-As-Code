@@ -1,0 +1,92 @@
+"""ModeRegistry: lazy registration of built-in modes, fail-closed lookup."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterable
+
+from app.services.agent.modes.contract import (
+    AgentMode,
+    BudgetProfile,
+    LoopStrategy,
+    ModeDefinition,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _normal_definition() -> ModeDefinition:
+    return ModeDefinition(
+        id=AgentMode.NORMAL,
+        display_name="Normal",
+        description="Default grounded chat loop (search-as-code / facet pipeline).",
+        stages=(
+            "planner",
+            "reasoner",
+            "executor",
+            "execution_validator",
+            "observer",
+            "finalizer",
+            "citation_validator",
+            "memory_extractor",
+        ),
+        tools_used=(
+            "memory.recall_context",
+            "facet.plan",
+            "retrieval.query",
+            "retrieval.fanout",
+            "document.outline",
+            "document.summaries",
+            "facets.check",
+            "spill.read",
+            "answer.compose_facet",
+            "citation.verify_facet",
+            "sandbox.exec",
+        ),
+        loop_strategy=LoopStrategy.AGENT_LOOP,
+        budget_profile=BudgetProfile(),
+        approval_gates=(),
+        memory_profile="default",
+    )
+
+
+class ModeRegistry:
+    """Registry of mode factories; unknown ids fail closed to NORMAL."""
+
+    def __init__(self, enabled_modes: Iterable[str] | None = None) -> None:
+        self._factories: dict[str, Callable[[], ModeDefinition]] = {}
+        self._enabled: set[str] | None = (
+            None if enabled_modes is None else {str(m).strip().lower() for m in enabled_modes}
+        )
+
+    def register(self, mode_id: str, factory: Callable[[], ModeDefinition]) -> None:
+        key = str(mode_id).strip().lower()
+        if self._enabled is not None and key not in self._enabled and key != "normal":
+            logger.info("Mode %s not in AGENT_MODES_ENABLED; not registered", key)
+            return
+        self._factories[key] = factory
+
+    def get(self, mode_id: str | None) -> ModeDefinition:
+        """Resolve a mode; unknown/disabled ids fail closed to NORMAL."""
+        key = str(mode_id or "normal").strip().lower()
+        factory = self._factories.get(key)
+        if factory is None:
+            if key != "normal":
+                logger.warning("Unknown agent mode %r; failing closed to NORMAL", key)
+            factory = self._factories.get("normal") or _normal_definition
+        return factory()
+
+    def enabled_ids(self) -> list[str]:
+        return sorted(self._factories)
+
+    def __contains__(self, mode_id: str) -> bool:
+        return str(mode_id).strip().lower() in self._factories
+
+
+def build_default_mode_registry(enabled_modes: Iterable[str] | None = None) -> ModeRegistry:
+    registry = ModeRegistry(enabled_modes)
+    registry.register("normal", _normal_definition)
+    return registry
+
+
+__all__ = ["ModeRegistry", "build_default_mode_registry"]

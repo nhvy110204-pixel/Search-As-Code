@@ -146,6 +146,13 @@ class AgentRunState:
     search: SearchProgress = field(default_factory=SearchProgress)
     synthesis: SynthesisState = field(default_factory=SynthesisState)
     metrics: MetricsAccumulator = field(default_factory=MetricsAccumulator)
+    # Agent-tools framework (T0/T3): frozen ModeSnapshot for this run, plus
+    # the run-scoped EvidenceRegistry / FacetTracker objects when the tool
+    # host created them. Typed as Any to avoid a runtime/state import cycle;
+    # the authoritative snapshot also lives in ``values`` as plain data.
+    mode_snapshot: Any = None
+    evidence_registry: Any = None
+    facet_tracker: Any = None
     # Working state dict the step services read/write. Structured
     # components above are refreshed from it after every merge.
     values: dict[str, Any] = field(default_factory=dict)
@@ -252,6 +259,13 @@ class AgentRunState:
             values.get("citation_retry_counter", 0) or 0
         )
         synthesis.stop_reason = values.get("stop_reason")
+
+        if values.get("mode_snapshot") is not None and self.mode_snapshot is None:
+            self.mode_snapshot = values.get("mode_snapshot")
+        if values.get("evidence_registry") is not None and self.evidence_registry is None:
+            self.evidence_registry = values.get("evidence_registry")
+        if values.get("facet_tracker") is not None and self.facet_tracker is None:
+            self.facet_tracker = values.get("facet_tracker")
 
         self.metrics.total_sdk_calls = int(values.get("total_sdk_calls", 0) or 0)
         self.metrics.cost_usd = float(values.get("cost_usd", 0.0) or 0.0)

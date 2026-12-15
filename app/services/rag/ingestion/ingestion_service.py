@@ -27,6 +27,7 @@ from app.schemas.dto.ingestion import (
     ProjectIngestionStatsResponse,
 )
 from app.services.core.redis_service import redis_cache_service
+from app.services.chat.semantic_cache import semantic_cache
 from app.services.user.quota_service import check_upload_quota
 from app.shared.enums import IngestionTaskStatus, DocumentStatus
 from app.core.audit import log_audit_event
@@ -36,6 +37,19 @@ from app.core.audit import log_audit_event
 class IngestionService:
     def __init__(self, uow_factory: UnitOfWork):
         self.uow_factory = uow_factory
+
+    @staticmethod
+    def _invalidate_semantic_cache(project_id: UUID) -> None:
+        """Fail-safe semantic-cache invalidation (sync worker context)."""
+        try:
+            semantic_cache.invalidate_project(str(project_id))
+        except Exception as exc:
+            logger.warning(
+                "Failed to invalidate semantic cache on reindex "
+                "project_id=%s error_type=%s",
+                project_id,
+                type(exc).__name__,
+            )
 
     @service_boundary("Upload Document")
     def upload_document(
@@ -330,6 +344,7 @@ class IngestionService:
                     redis_cache_service.redis.delete(cache_key)
             except Exception as cache_err:
                 logger.warning(f"Cache invalidation failed on reindex: {cache_err}")
+            self._invalidate_semantic_cache(document.project_id)
 
             log_audit_event(
                 uow=uow,
@@ -391,6 +406,7 @@ class IngestionService:
                     redis_cache_service.redis.delete(cache_key)
             except Exception:
                 pass
+            self._invalidate_semantic_cache(project_id)
 
             log_audit_event(
                 uow=uow,

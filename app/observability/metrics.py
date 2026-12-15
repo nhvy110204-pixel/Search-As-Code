@@ -227,6 +227,52 @@ INGESTION_CHUNKS_PER_DOCUMENT = Histogram(
     buckets=[5, 20, 50, 100, 250, 500, 1000, 5000]
 )
 
+# Memory upgrade (M0-M3): spill / compaction / consolidation / qdrant sync.
+MEMORY_SPILL_TOTAL = Counter(
+    "memory_spill_total",
+    "Sandbox outputs offloaded to the spill store",
+    ["source"],
+)
+
+MEMORY_SPILL_TOKENS_SAVED = Counter(
+    "memory_spill_tokens_saved_total",
+    "Tokens kept out of observations by spilling",
+)
+
+MEMORY_COMPACTION_TOKENS_SAVED = Counter(
+    "memory_compaction_tokens_saved_total",
+    "Tokens saved by deterministic history compaction in the chat preparer",
+)
+
+MEMORY_OPS_TOTAL = Counter(
+    "memory_consolidator_ops_total",
+    "Consolidator operations by op and outcome",
+    ["op", "status"],
+)
+
+MEMORY_DEDUP_HITS_TOTAL = Counter(
+    "memory_dedup_hits_total",
+    "Memory writes skipped as duplicates (hash or cosine)",
+    ["kind"],
+)
+
+MEMORY_RECALL_FALLBACK_TOTAL = Counter(
+    "memory_recall_fallback_total",
+    "Memory recalls that fell back to the Postgres query",
+)
+
+MEMORY_QDRANT_SYNC_FAILURES_TOTAL = Counter(
+    "memory_qdrant_sync_failures_total",
+    "Qdrant sync failures after the Postgres commit (eventual-consistency resync enqueued)",
+    ["op"],
+)
+
+CITATION_FILTERED_TOTAL = Counter(
+    "citation_filtered_total",
+    "Answers retained/refused after citation filtering removed unverified content",
+    ["outcome"],  # filtered_partial, refusal
+)
+
 # Audit log metrics
 AUDIT_LOG_EVENTS_TOTAL = Counter(
     'audit_log_events_total',
@@ -457,3 +503,8 @@ def record_audit_log_event(action: str, status: str):
 def record_audit_log_failed(action: str):
     """Record failed audit log event in Prometheus."""
     AUDIT_LOG_FAILED_TOTAL.labels(action=action).inc()
+
+
+def record_citation_filtered(outcome: str):
+    """Record an answer retained (or refused) after citation filtering."""
+    CITATION_FILTERED_TOTAL.labels(outcome=outcome).inc()

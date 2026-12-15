@@ -3,7 +3,12 @@ import json
 import asyncio
 import pytest
 from unittest.mock import MagicMock, patch
-from app.services.chat.semantic_cache import SemanticCacheManager, semantic_query_hash
+from app.services.chat.semantic_cache import (
+    SemanticCacheManager,
+    semantic_query_hash,
+    should_cache_answer,
+)
+from app.shared.enums import CitationValidationStatus
 from qdrant_client.models import PointIdsList
 from app.core.qdrant import qdrant_manager
 
@@ -138,6 +143,81 @@ def test_semantic_cache_stampede_protection():
             asyncio.run(run_stampede_flow())
     finally:
         qdrant_manager._client = old_client
+
+
+def test_should_cache_answer_only_allows_fully_supported_non_refusals():
+    assert should_cache_answer("SUPPORTED", "Câu trả lời có trích dẫn [1].")
+    assert should_cache_answer(CitationValidationStatus.SUPPORTED, "Answer [1].")
+    assert not should_cache_answer("PARTIALLY_SUPPORTED", "Partial answer [1].")
+    assert not should_cache_answer("UNSUPPORTED", "Answer [1].")
+    assert not should_cache_answer(None, "Answer [1].")
+    refusal = "Mình chưa thể xác minh câu trả lời từ tài liệu của dự án."
+    assert not should_cache_answer("SUPPORTED", refusal)
+
+
+def test_save_sync_skips_partial_and_refusal_answers():
+    mock_redis = MockRedis()
+    with patch("app.services.core.redis_service.redis_cache_service.redis", mock_redis), \
+         patch("app.core.qdrant.qdrant_manager.upsert_vector") as mock_upsert, \
+         patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as mock_embed:
+        provider = MagicMock()
+        provider.embed_text.return_value = [0.1] * 1536
+        mock_embed.return_value = provider
+        manager = SemanticCacheManager()
+        base = dict(
+            query="Python là gì?",
+            prompt_tokens=1,
+            completion_tokens=2,
+            language="vi",
+            citations=[{"evidence_index": 1}],
+            citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+        )
+        manager.save_sync(
+            content="Câu trả lời một phần [1].",
+            citation_overall_status="PARTIALLY_SUPPORTED",
+            **base,
+        )
+        manager.save_sync(
+            content="Mình chưa thể xác minh câu trả lời từ tài liệu của dự án.",
+            citation_overall_status="SUPPORTED",
+            **base,
+        )
+        assert mock_redis.store == {}
+        mock_upsert.assert_not_called()
+
+
+def test_save_sync_supported_writes_project_and_status_into_payload():
+    mock_redis = MockRedis()
+    project_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    with patch("app.services.core.redis_service.redis_cache_service.redis", mock_redis), \
+         patch("app.core.qdrant.qdrant_manager.upsert_vector") as mock_upsert, \
+         patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as mock_embed:
+        provider = MagicMock()
+        provider.embed_text.return_value = [0.1] * 1536
+        mock_embed.return_value = provider
+        manager = SemanticCacheManager()
+        manager.save_sync(
+            "Python là gì?",
+            "Python là ngôn ngữ lập trình [1].",
+            1,
+            2,
+            project_id=project_id,
+            language="vi",
+            user_id=user_id,
+            citation_overall_status="SUPPORTED",
+            citations=[{"evidence_index": 1}],
+            citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+        )
+        (stored_key,) = list(mock_redis.store)
+        payload = json.loads(mock_redis.store[stored_key])
+        assert payload["project_id"] == project_id
+        assert payload["user_id"] == user_id
+        assert payload["citation_overall_status"] == "SUPPORTED"
+        mock_upsert.assert_called_once()
+        qdrant_payload = mock_upsert.call_args.kwargs["payload"]
+        assert qdrant_payload["project_id"] == project_id
+        assert qdrant_payload["citation_overall_status"] == "SUPPORTED"
 
 
 @pytest.mark.anyio

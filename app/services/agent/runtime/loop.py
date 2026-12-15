@@ -24,8 +24,10 @@ import re
 import time
 from typing import Any, Protocol
 
+from app.config.settings import settings
 from app.core.llm.types import LLMError
 from app.core.logger import service_boundary
+from app.services.agent.modes.router import ModeRouter
 from app.services.agent.steps.citation_validator import citation_validator_node
 from app.services.agent.steps.execution_validator import execution_validator_node
 from app.services.agent.steps.executor import executor_node
@@ -136,6 +138,50 @@ def _is_llm_failure(exc: BaseException) -> bool:
     return isinstance(getattr(exc, "status_code", None), int)
 
 
+_OVERALL_STATUS_RANK = {
+    "SUPPORTED": 3,
+    "PARTIALLY_SUPPORTED": 2,
+    "SOURCE_CHANGED": 1,
+    "AMBIGUOUS_REFERENCE": 1,
+    "INVALID_REFERENCE": 1,
+    "UNSUPPORTED": 0,
+}
+
+
+def _status_value(raw: Any) -> str:
+    value = getattr(raw, "value", raw)
+    return str(value or "").rsplit(".", 1)[-1].upper()
+
+
+def _draft_score(results: Any, overall_status: Any) -> tuple[int, int]:
+    """Rank a validated draft: SUPPORTED results first, overall status second."""
+    supported_count = 0
+    for item in results or []:
+        status = item.get("status") if isinstance(item, dict) else getattr(item, "status", None)
+        if _status_value(status) == "SUPPORTED":
+            supported_count += 1
+    return supported_count, _OVERALL_STATUS_RANK.get(_status_value(overall_status), 0)
+
+
+def _draft_snapshot(values: dict[str, Any]) -> dict[str, Any]:
+    """Copy everything needed to re-emit a validator-passed draft."""
+    snapshot: dict[str, Any] = {}
+    for key in (
+        "final_answer",
+        "validated_evidence",
+        "citation_validation_results",
+        "citation_overall_status",
+        "unverified_claims",
+        "citation_retry_counter",
+        "stop_reason",
+        "evidence",
+        "evidence_issues",
+    ):
+        value = values.get(key)
+        snapshot[key] = list(value) if isinstance(value, list) else value
+    return snapshot
+
+
 def _has_valid_selected_evidence(run_state: AgentRunState) -> bool:
     values = run_state.values
     selected = values.get("selected_evidence") or []
@@ -192,6 +238,17 @@ class AgentLoopRunner:
         self, run_state: AgentRunState, config: Any = None
     ) -> AgentRunState:
         try:
+            if getattr(settings, "AGENT_TOOLS_ENABLED", False):
+                # §3.6: freeze the mode snapshot for this run; later turns
+                # resolve their own snapshot, this one never mutates.
+                try:
+                    snapshot = ModeRouter().resolve_for_state(run_state.values)
+                except Exception:
+                    logger.warning("Mode resolution failed; continuing without snapshot", exc_info=True)
+                else:
+                    run_state.mode_snapshot = snapshot
+                    run_state.values["mode_snapshot"] = snapshot.to_dict()
+                    run_state.values["agent_mode"] = snapshot.mode_id
             await self._search_loop(run_state, config)
             await self._synthesis_loop(run_state, config)
             await self._memory_extraction_step(run_state, config)
@@ -349,7 +406,49 @@ class AgentLoopRunner:
         self, run_state: AgentRunState, config: Any
     ) -> None:
         values = run_state.values
+        # T3 facet pipeline: only when the flag is on AND the host provides
+        # finalize_facets (ToolHost). Any pipeline failure falls back to the
+        # legacy finalizer loop below, unchanged.
+        finalize_facets = getattr(self._host, "finalize_facets", None)
+        if (
+            getattr(settings, "AGENT_TOOLS_ENABLED", False)
+            and getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)
+            and callable(finalize_facets)
+        ):
+            self._throw_if_cancelled()
+            self._emit(
+                "agent.thinking",
+                {
+                    "status": "started",
+                    "content": "Đang soạn câu trả lời từ tài liệu truy xuất...",
+                },
+            )
+            try:
+                partial = await finalize_facets(run_state.values, config)
+            except (StreamCancelled, asyncio.CancelledError):
+                raise
+            except Exception:
+                logger.warning(
+                    "Facet pipeline failed; falling back to legacy finalizer run_id=%s",
+                    run_state.identity.run_id,
+                    exc_info=True,
+                )
+            else:
+                run_state.merge(partial or {})
+                run_state.synthesis.draft_answer = values.get("final_answer")
+                self._emit("agent.validating_citations", {"status": "started"})
+                self._emit("agent.validating_citations", {"status": "completed"})
+                facet_score = _draft_score(
+                    values.get("citation_validation_results"),
+                    values.get("citation_overall_status"),
+                )
+                await self._finish_synthesis(
+                    run_state, facet_score, _draft_snapshot(values)
+                )
+                return
         validated = False
+        best_score: tuple[int, int] | None = None
+        best_snapshot: dict[str, Any] | None = None
         for attempt in (1, 2):
             self._throw_if_cancelled()
             self._emit(
@@ -364,6 +463,16 @@ class AgentLoopRunner:
             self._emit("agent.validating_citations", {"status": "started"})
             await self._step("citation_validator", run_state, config)
             run_state.sync_from_values()
+            # Best-draft retention: only drafts that already passed through
+            # the citation validator are snapshot candidates, so a restore
+            # can never emit content this loop did not validate.
+            score = _draft_score(
+                values.get("citation_validation_results"),
+                values.get("citation_overall_status"),
+            )
+            if best_score is None or score > best_score:
+                best_score = score
+                best_snapshot = _draft_snapshot(values)
             if not values.get("unverified_claims"):
                 validated = True
                 self._emit(
@@ -384,6 +493,34 @@ class AgentLoopRunner:
                     "agent.validating_citations", {"status": "completed"}
                 )
                 break
+        await self._finish_synthesis(run_state, best_score, best_snapshot)
+        _ = validated
+
+    async def _finish_synthesis(
+        self,
+        run_state: AgentRunState,
+        best_score: tuple[int, int] | None,
+        best_snapshot: dict[str, Any] | None,
+    ) -> None:
+        """Shared synthesis tail: best-draft restore, repairs, delta."""
+        values = run_state.values
+        # Restore the best validated draft when a repair round made things
+        # worse. Ties keep the last draft (the validator's own filtered
+        # output on the final retry), so the happy path is unchanged.
+        final_score = _draft_score(
+            values.get("citation_validation_results"),
+            values.get("citation_overall_status"),
+        )
+        if best_snapshot is not None and best_score is not None and best_score > final_score:
+            values.update(best_snapshot)
+            run_state.sync_from_values()
+            logger.info(
+                "Restored best validated draft after synthesis repair run_id=%s "
+                "best_score=%s final_score=%s",
+                run_state.identity.run_id,
+                best_score,
+                final_score,
+            )
         run_state.synthesis.final_answer = values.get("final_answer") or ""
         await self._apply_final_repairs(run_state)
         run_state.synthesis.validated_final_answer = (
@@ -396,7 +533,6 @@ class AgentLoopRunner:
                 "message.delta",
                 {"content": run_state.synthesis.final_answer},
             )
-        _ = validated
 
     async def _apply_final_repairs(self, run_state: AgentRunState) -> None:
         """Recreate stream.py's post-graph steps (Phase 3 invariant).

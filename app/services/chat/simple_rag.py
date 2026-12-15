@@ -33,6 +33,29 @@ _MULTI_PART_CUES = re.compile(
     r"(?:^|\s)(?:\([a-z0-9]{1,2}\)|\d{1,2}[.)])(?=\s|$)",
     re.IGNORECASE | re.MULTILINE,
 )
+# Exhaustive whole-document scans: counting/listing every chapter, section
+# or article (or comparing across documents) needs the agent's planning and
+# multi-pass retrieval; the direct top-k path would silently miss entries.
+_EXHAUSTIVE_CUES = re.compile(
+    r"\bbao nhiêu\s+(?:chương|mục|điều|phần|trang|bài)\b|"
+    r"\btất cả\s+(?:bao nhiêu\s+)?(?:chương|mục|điều|phần|trang|các chương|các mục|các điều|các phần)\b|"
+    r"\btổng số\s+(?:chương|mục|điều|phần|trang)\b|"
+    r"\btoàn bộ\s+(?:tài liệu|văn bản|nội dung|chương|mục|điều)\b|"
+    r"\bliệt kê\s+(?:tất cả|toàn bộ|từng|mọi|đầy đủ)\b|"
+    r"\bcó những\b[^?\n]{1,80}\b(?:chương|mục|điều|phần|trang)\b|"
+    r"\b(?:theo cả hai|trong cả hai|cả hai)\s+(?:tài liệu|văn bản)\b|"
+    r"\btrong\s+(?:các|tất cả các)\s+tài liệu\b|"
+    r"\b(?:kiểm kê|đếm\s+(?:tất cả|toàn bộ|số))\b|"
+    r"\b(?:outline|sơ đồ toàn văn|cấu trúc toàn (?:văn|bộ)|mục lục toàn văn)\b|"
+    r"\bhow many\s+(?:chapters?|sections?|articles?|parts?|pages?)\b|"
+    r"\blist\s+(?:all|every|each)\b|"
+    r"\bwhat\s+(?:chapters?|sections?|articles?)\b[^?\n]{1,80}\b(?:in|does|contains?)\b|"
+    r"\b(?:across|in both|both|all|every)\b[^?\n]{0,30}\bdocuments\b|"
+    r"\bin all documents?\b|"
+    r"\b(?:whole|entire|full)\s+document\b|"
+    r"\boutline\b[^?\n]{0,30}\bdocument\b",
+    re.IGNORECASE,
+)
 # Questions that depend on prior turns (anaphora or continuation markers).
 # These keep the agent path even when short, because the direct retriever
 # only sees this turn's text as its search query.
@@ -58,6 +81,9 @@ def should_use_simple_rag(question: str, history: list[dict] | None = None) -> b
     # Keep explicit multi-part requests on SaC: they need facet planning,
     # parallel retrieval, and per-claim evidence validation.
     if _MULTI_PART_CUES.search(text) or text.count(";") >= 2:
+        return False
+    # Whole-document inventories and cross-document comparisons stay on SaC.
+    if _EXHAUSTIVE_CUES.search(text):
         return False
     if text.count("?") > 1 or text.count("？") > 1:
         return False

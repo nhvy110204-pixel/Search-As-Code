@@ -42,6 +42,46 @@ def test_keeps_complex_and_follow_up_questions_on_agent_path():
     )
 
 
+def test_exhaustive_document_scans_stay_on_agent_path():
+    exhaustive_vi = [
+        "Tài liệu có tất cả bao nhiêu chương?",
+        "Liệt kê từng chương của tài liệu.",
+        "Tài liệu có những chương nào?",
+        "Theo cả hai tài liệu, quy định nghỉ phép khác nhau thế nào?",
+        "Trong các tài liệu, có tất cả bao nhiêu điều về nghỉ phép?",
+        "Cho tôi mục lục toàn văn của văn bản này.",
+        "Kiểm kê toàn bộ các mục trong tài liệu.",
+    ]
+    for question in exhaustive_vi:
+        assert not should_use_simple_rag(question), question
+    # Exhaustive questions stay on SaC even mid-conversation.
+    assert not should_use_simple_rag(
+        "Tài liệu có tất cả bao nhiêu chương?",
+        [{"role": "user", "content": "hãy đọc quy chế nghỉ phép"}],
+    )
+    exhaustive_en = [
+        "How many chapters does the document have?",
+        "List all sections in the document.",
+        "What chapters are in the document?",
+        "Across both documents, how is leave handled?",
+        "Give me an outline of the whole document.",
+    ]
+    for question in exhaustive_en:
+        assert not should_use_simple_rag(question), question
+
+
+def test_single_fact_questions_stay_on_simple_path():
+    single_facts = [
+        "Nghỉ phép năm được mấy ngày trong một năm?",
+        "Theo quy chế, nghỉ phép năm là bao nhiêu ngày?",
+        "Phụ cấp ăn trưa là bao nhiêu tiền mỗi ngày?",
+        "How many days of annual leave are there in the document?",
+        "What is the lunch allowance according to the document?",
+    ]
+    for question in single_facts:
+        assert should_use_simple_rag(question), question
+
+
 def test_does_not_route_general_chat_or_multi_question_requests():
     assert not should_use_simple_rag("Xin chào")
     assert not should_use_simple_rag("Theo PDF, toán tử nào? Và nó khác gì với ==?")

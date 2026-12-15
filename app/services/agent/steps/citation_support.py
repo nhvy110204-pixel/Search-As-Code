@@ -617,6 +617,20 @@ def _section_heading_context(answer: str, position: int) -> str | None:
     return heading
 
 
+def _is_table_row(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith("|") and stripped.count("|") >= 2
+
+
+def _is_table_separator(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        stripped.startswith("|")
+        and "-" in stripped
+        and re.fullmatch(r"\|[\s:|-]+\|", stripped) is not None
+    )
+
+
 def _is_uncited_claim(piece: str) -> bool:
     if _CITATION_PATTERN.search(piece):
         return False
@@ -666,6 +680,18 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
             block_lines = [lines[index]]
             end = index
         for line in block_lines:
+            if _is_table_row(line):
+                # Table rows are atomic: a row carrying any citation is
+                # cited as a whole; sentence-splitting it would flag every
+                # pre-citation cell as an uncited claim.
+                if _CITATION_PATTERN.search(line) or _is_table_separator(line):
+                    continue
+                if index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
+                    continue  # header row
+                row_text = line.strip().strip("|").replace("|", " ")
+                if _is_uncited_claim(row_text) and line.strip() not in uncited:
+                    uncited.append(line.strip())
+                continue
             if _CITATION_PATTERN.search(line):
                 continue
             for piece in re.split(r"(?<!\d)(?<=[.!?])\s+", line):
@@ -693,10 +719,84 @@ def is_fragmented_answer(answer: str) -> bool:
     return False
 
 
+def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown table row into its raw cell texts (outer pipes dropped)."""
+    stripped = line.strip()
+    parts = re.split(r"(?<!\\)\|", stripped)
+    if parts and not parts[0].strip():
+        parts = parts[1:]
+    if parts and not parts[-1].strip():
+        parts = parts[:-1]
+    return [part.replace("\\|", "|") for part in parts]
+
+
+def _cell_matches_source(cell_text: str, source: str) -> bool:
+    """Deterministic per-cell support: strong lexical overlap, or every
+    number in the cell appears in the excerpt with shared wording."""
+    if _strong_lexical_support(cell_text, source):
+        return True
+    cell_numbers = numbers_in_text(cell_text)
+    if not cell_numbers or not cell_numbers.issubset(numbers_in_text(source)):
+        return False
+    cell_words = {
+        word
+        for word in re.findall(r"[a-z0-9]+", _normalized_evidence_text(cell_text))
+        if len(word) >= 3 and word not in _LEXICAL_STOP_WORDS
+    }
+    source_words = set(re.findall(r"[a-z0-9]+", _normalized_evidence_text(source)))
+    return len(cell_words & source_words) >= 2
+
+
+def _rescue_table_row_cells(
+    line: str,
+    row_markers: list[str],
+    invalid_markers: set[str],
+    marker_sources: Mapping[str, str] | None,
+) -> str | None:
+    """Per-cell rescue for a rejected table row.
+
+    Keeps cells the excerpt deterministically supports, replaces the rest
+    with ``—`` (same column count), and drops the row entirely when no data
+    cell is supported. Cells carrying an invalid marker never survive, so
+    the invalid marker disappears from the output. Returns None when the
+    row cannot be rescued.
+    """
+    if not marker_sources:
+        return None
+    sources = [
+        marker_sources[marker]
+        for marker in row_markers
+        if marker not in invalid_markers and marker_sources.get(marker)
+    ]
+    if not sources:
+        return None
+    rescued_cells: list[str] = []
+    has_supported_data = False
+    for cell in _split_table_row(line):
+        cell_markers = _CITATION_PATTERN.findall(cell)
+        if any(marker in invalid_markers for marker in cell_markers):
+            rescued_cells.append("—")
+            continue
+        text_without_markers = _CITATION_PATTERN.sub("", cell).strip()
+        if not text_without_markers:
+            # Empty cell or a marker-only source cell: preserve as-is.
+            rescued_cells.append(cell.strip())
+            continue
+        if any(_cell_matches_source(text_without_markers, source) for source in sources):
+            rescued_cells.append(cell.strip())
+            has_supported_data = True
+        else:
+            rescued_cells.append("—")
+    if not has_supported_data:
+        return None
+    return "| " + " | ".join(rescued_cells) + " |"
+
+
 def _remove_unverified_sentences(
     answer: str,
     invalid_markers: set[str],
     unsupported_occurrences: list[tuple[str, int, str]] | None = None,
+    marker_sources: Mapping[str, str] | None = None,
 ) -> str:
     occurrence_keys = {
         (marker, occurrence_index)
@@ -764,12 +864,72 @@ def _remove_unverified_sentences(
                     bullet_shared_citation_lines.add(b_idx)
         index = block_end + 1
 
+    # Markdown table rows are atomic: sentence-splitting a row keeps only
+    # the fragment containing the citation marker and destroys the row
+    # (observed live: all cells before the last period were dropped).
+    # Keep a data row whole when it carries a supported citation; keep the
+    # header/separator of a block only when at least one data row survives.
+    supported_by_line: set[int] = set()
+    for (marker, occurrence_index), cited_line in citation_line_by_occurrence.items():
+        if marker in invalid_markers or (marker, occurrence_index) in occurrence_keys:
+            continue
+        supported_by_line.add(cited_line)
+    table_keep_lines: set[int] = set()
+    table_rescued_lines: dict[int, str] = {}
+    table_lines: set[int] = set()
+    _t = 0
+    while _t < len(lines):
+        if _t in fenced_lines or not _is_table_row(lines[_t]):
+            _t += 1
+            continue
+        block: list[int] = []
+        while _t < len(lines) and _is_table_row(lines[_t]):
+            block.append(_t)
+            _t += 1
+        table_lines.update(block)
+        header_idx = (
+            block[0]
+            if len(block) > 1 and _is_table_separator(lines[block[1]])
+            else None
+        )
+        separator_idxs = {i for i in block if _is_table_separator(lines[i])}
+        data_rows = [
+            i for i in block if i != header_idx and i not in separator_idxs
+        ]
+        # Whole-row support first; otherwise try to rescue the individual
+        # cells the excerpt supports (a row is many facts, not one).
+        for i in data_rows:
+            if i in supported_by_line:
+                table_keep_lines.add(i)
+                continue
+            row_markers = _CITATION_PATTERN.findall(lines[i])
+            if not row_markers or all(m in invalid_markers for m in row_markers):
+                continue
+            rescued = _rescue_table_row_cells(
+                lines[i], row_markers, invalid_markers, marker_sources
+            )
+            if rescued is not None:
+                table_rescued_lines[i] = rescued
+        if any(
+            i in table_keep_lines or i in table_rescued_lines for i in data_rows
+        ):
+            table_keep_lines.update(separator_idxs)
+            if header_idx is not None:
+                table_keep_lines.add(header_idx)
+
     kept_lines: list[str] = []
     for line_index, line in enumerate(lines):
         if line_index in fenced_lines:
             kept_lines.append(line)
             continue
+        if line_index in table_rescued_lines:
+            kept_lines.append(table_rescued_lines[line_index])
+            continue
         if line_index in unsupported_lines:
+            continue
+        if line_index in table_lines:
+            if line_index in table_keep_lines:
+                kept_lines.append(line)
             continue
         kept = []
         for piece in re.split(r"(?<!\d)(?<=[.!?])\s+", line):
@@ -946,7 +1106,18 @@ async def _semantically_unsupported_markers(
             "is subject to discipline contradicts a claim that the same act is exempt. A claim that a rule "
             "is absent from the entire document requires complete coverage of the relevant section. When a "
             "claim is explicitly limited to the supplied excerpt or retrieved passages, check only that bounded "
-            "text and do not broaden it to the whole document. Return one JSON object only: "
+            "text and do not broaden it to the whole document. "
+            "A claim that restates a cited value, compares two cited values, or performs simple arithmetic "
+            "(subtraction, remaining allowance, day counting) directly on numbers and conditions explicitly "
+            "stated in the excerpt(s) for its marker IS supported when every input comes from those excerpts; "
+            "judge derived conclusions by their inputs, not by requiring the conclusion sentence to appear "
+            "verbatim. A claim explicitly framed as hypothetical ('nếu...', 'giả sử...', 'suppose/if ...') "
+            "IS supported when every premise and number it relies on appears in the excerpt(s) for its marker "
+            "and the sentence itself states the hypothetical frame; still reject a hypothetical presented as a "
+            "document fact with no stated premise. A claim that restates or rephrases an earlier cited answer in "
+            "the same conversation is judged as a derived claim from the cited inputs of that earlier answer. "
+            "A table row is one claim: it is supported when the excerpt establishes the row's "
+            "factual cells, even if the row also restates them in column form. Return one JSON object only: "
             '{"supported_claim_ids": ["C0"], "unsupported_claim_ids": ["C1"]}. Include every supplied '
             "claim ID exactly once in one of those arrays."
         )

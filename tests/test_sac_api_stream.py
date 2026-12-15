@@ -133,10 +133,12 @@ class ScriptedHost:
             return {
                 "unverified_claims": ["2"],
                 "citation_retry_counter": 1,
+                "citation_overall_status": "UNSUPPORTED",
                 "final_answer": state.get("final_answer"),
             }
         return {
             "unverified_claims": None,
+            "citation_overall_status": "SUPPORTED",
             "validated_evidence": [self.record],
             "final_answer": state.get("final_answer"),
         }

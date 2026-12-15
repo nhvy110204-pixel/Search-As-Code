@@ -147,6 +147,7 @@ class DirectRAGFallbackService:
         execution_mode: str = "direct_rag_fallback",
         is_fallback: bool = True,
         timings: ChatStageTimings | None = None,
+        memory_context_text: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         return self._stream_events(
             prepared=prepared,
@@ -161,6 +162,7 @@ class DirectRAGFallbackService:
             execution_mode=execution_mode,
             is_fallback=is_fallback,
             timings=timings,
+            memory_context_text=memory_context_text,
         )
 
     async def _stream_events(
@@ -178,6 +180,7 @@ class DirectRAGFallbackService:
         execution_mode: str = "direct_rag_fallback",
         is_fallback: bool = True,
         timings: ChatStageTimings | None = None,
+        memory_context_text: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         owns_timings = timings is None
         if timings is None:
@@ -395,8 +398,9 @@ class DirectRAGFallbackService:
                     if history_lines
                     else ""
                 )
+                memory_block = f"{memory_context_text}\n\n" if memory_context_text else ""
                 human_text = (
-                    f"{history_context}Câu hỏi hiện tại: {directive_text}\n\n"
+                    f"{history_context}{memory_block}Câu hỏi hiện tại: {directive_text}\n\n"
                     f"Các đoạn trích từ tài liệu dự án:\n{evidence_block}"
                 )
 

@@ -284,3 +284,65 @@ def test_remove_unverified_keeps_complete_numbered_answer():
     result = _remove_unverified_sentences(answer, set())
     assert result.startswith("1.")
     assert "[1]" in result
+
+
+@pytest.mark.anyio
+async def test_verifier_prompt_covers_hypothetical_and_restated_claims(monkeypatch):
+    """Capture the verifier system prompt with a fake gateway: hypothetical
+    (counterfactual) claims grounded in cited premises and restatements of
+    a prior cited answer must be judgeable as supported derived claims."""
+    import uuid as _uuid
+    from types import SimpleNamespace
+
+    payloads: list[str] = []
+
+    class _FakeGateway:
+        async def complete(self, prepared, messages):
+            payloads.append(messages[0].content)
+            return SimpleNamespace(
+                content='{"supported_claim_ids": ["C0"], "unsupported_claim_ids": []}'
+            )
+
+    monkeypatch.setattr(
+        "app.services.agent.steps.citation_support.prepare_gateway_call",
+        lambda config, caller=None: (_FakeGateway(), object()),
+    )
+    from app.schemas.dto.source import EvidenceRecord
+    from app.services.agent.steps.citation_support import (
+        _semantically_unsupported_markers,
+    )
+
+    record = EvidenceRecord(
+        evidence_id="cit-" + "a" * 24,
+        evidence_index=1,
+        document_id=_uuid.uuid4(),
+        chunk_id=_uuid.uuid4(),
+        source_digest="b" * 64,
+        page_index=0,
+        page_number=1,
+        parser_signature="test-parser",
+        preview_url="/preview",
+    )
+    state = {
+        "directive": "Nếu nộp muộn 6 ngày thì sao?",
+        "final_answer": (
+            "Nếu nộp muộn 6 ngày thì tổng số ngày phép còn lại trong năm "
+            "sẽ giảm tương ứng so với kế hoạch ban đầu [1]."
+        ),
+    }
+    invalid, unsupported = await _semantically_unsupported_markers(
+        state,
+        ["1"],
+        {1: record},
+        {record.evidence_id: [record]},
+        {record.evidence_id: "Mỗi năm người lao động được nghỉ phép năm theo chế độ hiện hành của công ty."},
+        {"1"},
+        config=object(),
+    )
+    assert unsupported == []
+    assert invalid == set()
+    assert payloads, "verifier LLM was not consulted"
+    prompt = payloads[0]
+    assert "hypothetical" in prompt
+    assert "restates or rephrases an earlier cited answer" in prompt
+    assert "judge derived conclusions by their inputs" in prompt

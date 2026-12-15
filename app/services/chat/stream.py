@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +42,11 @@ from app.services.chat.idempotency import ChatStreamIdempotencyHandler
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
-from app.services.chat.semantic_cache import semantic_cache, semantic_query_hash
+from app.services.chat.semantic_cache import (
+    semantic_cache,
+    semantic_query_hash,
+    should_cache_answer,
+)
 from app.observability.stage_timing import (
     ChatStageTimings,
     observe_async_stage,
@@ -79,6 +83,7 @@ from app.services.agent.runtime.loop import (
     RecoverableAgentError,
     TerminalAgentError,
 )
+from app.services.agent.tools.host import ToolHost
 from app.services.agent.runtime.sse_adapter import SACEventAdapter
 from app.services.agent.runtime.state import AgentRunState, RunIdentity
 from app.services.agent.runtime.stream_bus import AgentEvent, StreamBus
@@ -180,9 +185,19 @@ def _schedule_budget_flush(coro) -> asyncio.Task:
 
 
 def _create_native_runner(bus: StreamBus, cancellation: CancellationController) -> AgentLoopRunner:
-    """Build the native runner (Phase 3). Patchable seam for tests."""
+    """Build the native runner (Phase 3). Patchable seam for tests.
+
+    ``AGENT_TOOLS_ENABLED=False`` restores the plain NodeHost unchanged
+    (the documented rollback path); otherwise ToolHost delegates to the
+    same nodes and only the flag-gated paths differ.
+    """
+    host = (
+        ToolHost(cancellation=cancellation)
+        if getattr(settings, "AGENT_TOOLS_ENABLED", False)
+        else NodeHost()
+    )
     return AgentLoopRunner(
-        host=NodeHost(), bus=bus, cancellation=cancellation
+        host=host, bus=bus, cancellation=cancellation
     )
 
 
@@ -284,6 +299,32 @@ def _register_run_in_rate_limits(
     daily_key = f"chat:daily:{user_id}"
     r.zadd(daily_key, {run_id_str: now_ts})
     r.expire(daily_key, 86400)
+
+
+def _delta_text_from_event(event: Any) -> str:
+    """Extract streamed text from an SSE event dict (for memory extraction).
+
+    DirectRAGFallbackService never appends to the shared ``content_parts``
+    list, so callers must accumulate deltas themselves. Event ``data`` may
+    be a dict or a JSON string depending on the producer.
+    """
+    if not isinstance(event, Mapping):
+        return ""
+    if event.get("event") not in (None, "message.delta"):
+        return ""
+    data = event.get("data")
+    if isinstance(data, Mapping):
+        content = data.get("content")
+        return content if isinstance(content, str) else ""
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (TypeError, ValueError):
+            return ""
+        if isinstance(parsed, Mapping):
+            content = parsed.get("content")
+            return content if isinstance(content, str) else ""
+    return ""
 
 
 class ChatStreamService:
@@ -752,6 +793,108 @@ class ChatStreamService:
                     uow.sac_tasks.update(task, {"context": context})
         finally:
             db.close()
+
+    async def _recall_memory_context_text(
+        self, prepared: PreparedChatStream, directive_text: str
+    ) -> str:
+        """L2/L3 long-term memory block for non-SaC answer synthesis.
+
+        The SaC planner recalls LTM into the reasoner prompt; the
+        simple-RAG/direct-fallback synthesizer previously received no
+        memory at all, so personal questions ("which department am I
+        in?") were unanswerable even after extraction had learned the
+        facts. Fail-open: any recall error means an empty block.
+        """
+        if not settings.MEMORY_RECALL_ENABLED or not prepared.user_id:
+            return ""
+        try:
+            from app.services.agent.memory_service import MemoryService
+
+            context = await MemoryService.recall_context(
+                user_id=prepared.user_id,
+                project_id=str(prepared.project_id) if prepared.project_id else None,
+                query=directive_text,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to recall long-term memories for simple RAG", exc_info=True
+            )
+            return ""
+        lines: list[str] = []
+        for item in (context.l2_project or []) + (context.l3_global or []):
+            text = item if isinstance(item, str) else getattr(item, "content", "")
+            if text:
+                lines.append(f"- {text}")
+        if not lines:
+            return ""
+        return (
+            "Thông tin ghi nhớ dài hạn về người dùng (chỉ dùng để trả lời các "
+            "câu hỏi về chính người dùng; đây không phải bằng chứng tài liệu "
+            "và không được gắn trích dẫn [n] cho phần này):\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
+
+    def _schedule_post_answer_memory_extraction(
+        self,
+        prepared: PreparedChatStream,
+        directive_text: str,
+        answer_text: str,
+        runner_config: dict,
+    ) -> None:
+        """Fire-and-forget LTM extraction for non-SaC routes.
+
+        The native SaC loop runs memory extraction as its final step; the
+        simple-RAG / direct-fallback routes bypass the loop entirely, so
+        durable user facts stated on those turns were never learned
+        (observed live). The extractor itself enqueues consolidation and
+        never raises; scheduling is detached and bounded so it can never
+        delay or fail the answer stream.
+        """
+        if not settings.MEMORY_CONSOLIDATION_ENABLED or not prepared.user_id:
+            return
+        answer = (answer_text or "").strip()
+        if not answer:
+            logger.info(
+                "Skipping post-answer memory extraction: empty answer run_id=%s",
+                prepared.run_id,
+            )
+            return
+        from app.services.agent.steps.memory_extractor import memory_extractor_node
+
+        state = {
+            "user_id": str(prepared.user_id),
+            "project_id": str(prepared.project_id) if prepared.project_id else None,
+            "task_id": str(prepared.sac_task_id or prepared.run_id),
+            "directive": directive_text,
+            "turn_summaries": [
+                {
+                    "turn": 1,
+                    "action": "simple_rag_answer",
+                    "outcome": (
+                        f"User asked: {directive_text[:400]} "
+                        f"Assistant answered: {answer[:1200]}"
+                    ),
+                }
+            ],
+        }
+
+        async def _run() -> None:
+            try:
+                await asyncio.wait_for(
+                    memory_extractor_node(state, runner_config), timeout=60.0
+                )
+            except Exception:
+                logger.warning(
+                    "Post-answer memory extraction failed (non-fatal)", exc_info=True
+                )
+
+        try:
+            asyncio.create_task(_run())
+        except RuntimeError:
+            logger.warning(
+                "No running event loop for memory extraction; skipping", exc_info=True
+            )
 
     @service_boundary("Stream Chat Events")
     async def stream_events(
@@ -1523,6 +1666,9 @@ class ChatStreamService:
             timings.record("intent_route", route_started)
             if use_simple_rag:
                 timings.set_execution_mode("simple_rag")
+                simple_memory_text = await self._recall_memory_context_text(
+                    prepared, directive_text
+                )
                 simple_events = await self.direct_rag_fallback.stream_events(
                     prepared=prepared,
                     project_id=project_uuid,
@@ -1536,9 +1682,12 @@ class ChatStreamService:
                     execution_mode="simple_rag",
                     is_fallback=False,
                     timings=timings,
+                    memory_context_text=simple_memory_text,
                 )
                 next_settle_id = event_id
+                simple_answer_parts: list[str] = []
                 async for simple_event in simple_events:
+                    simple_answer_parts.append(_delta_text_from_event(simple_event))
                     if await cancellation.poll_once():
                         settle_event = await settle_for_cancellation(
                             cancellation.reason,
@@ -1552,6 +1701,18 @@ class ChatStreamService:
                         next_settle_id = int(simple_event.get("id", next_settle_id)) + 1
                     except (TypeError, ValueError, AttributeError):
                         pass
+                self._schedule_post_answer_memory_extraction(
+                    prepared=prepared,
+                    directive_text=directive_text,
+                    answer_text="".join(simple_answer_parts) or "".join(content_parts),
+                    runner_config={
+                        "configurable": {
+                            "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                            "user_api_keys": decrypted_keys,
+                            "user_llm_config": personal_llm_config,
+                        }
+                    },
+                )
                 return
 
             # Native AgentLoopRunner + StreamBus + SACEventAdapter: the
@@ -1789,10 +1950,17 @@ class ChatStreamService:
                 ]
             ):
                 yield sse_event
+            overall_status = (
+                run_state.values.get("citation_overall_status")
+                or run_state.synthesis.citation_overall_status
+            )
+            # Only fully supported answers enter the cache: partially
+            # supported / filtered / refusal answers must never replay.
             if (
                 prepared.query_hash
                 and run_state.synthesis.citations
                 and final_answer.strip()
+                and should_cache_answer(overall_status, final_answer)
             ):
                 try:
                     # Celery .delay() does synchronous broker I/O; keep it
@@ -1813,6 +1981,8 @@ class ChatStreamService:
                             else item
                             for item in run_state.synthesis.validated_evidence
                         ],
+                        str(prepared.user_id),
+                        str(getattr(overall_status, "value", overall_status)),
                     )
                     cache_saved_or_enqueued = True
                 except Exception as cache_error:
@@ -1897,6 +2067,9 @@ class ChatStreamService:
             # The adapter counter is authoritative for the next id (the
             # local event_id lags it after adapted yields).
             fallback_start_id = _next_sse_id()
+            fallback_memory_text = await self._recall_memory_context_text(
+                prepared, directive_text
+            )
             try:
                 fallback_events = await self.direct_rag_fallback.stream_events(
                     prepared=prepared,
@@ -1911,9 +2084,12 @@ class ChatStreamService:
                     execution_mode="direct_rag_fallback",
                     is_fallback=True,
                     timings=timings,
+                    memory_context_text=fallback_memory_text,
                 )
                 next_settle_id = fallback_start_id
+                fallback_answer_parts: list[str] = []
                 async for fallback_event in fallback_events:
+                    fallback_answer_parts.append(_delta_text_from_event(fallback_event))
                     if await cancellation.poll_once():
                         settle_event = await settle_for_cancellation(
                             cancellation.reason,
@@ -1927,6 +2103,18 @@ class ChatStreamService:
                         next_settle_id = int(fallback_event.get("id", next_settle_id)) + 1
                     except (TypeError, ValueError, AttributeError):
                         pass
+                self._schedule_post_answer_memory_extraction(
+                    prepared=prepared,
+                    directive_text=directive_text,
+                    answer_text="".join(fallback_answer_parts) or "".join(content_parts),
+                    runner_config={
+                        "configurable": {
+                            "thread_id": str(prepared.sac_task_id or prepared.run_id),
+                            "user_api_keys": decrypted_keys,
+                            "user_llm_config": personal_llm_config,
+                        }
+                    },
+                )
             except asyncio.CancelledError:
                 # This fallback runs inside the generic ``except`` handler,
                 # so the main try's CancelledError settlement above never

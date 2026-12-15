@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from app.config.settings import settings
 from app.services.agent.steps.citation_support import numbers_in_text
+from app.services.agent.evidence_registry import EvidenceRegistry, register_sandbox_hits
 from app.services.agent.steps.evidence_io import EvidenceArtifactLoad, load_turn_evidence
 from app.services.agent.steps.agent_state import AgentState
 from app.shared.enums import StopReason
@@ -368,10 +369,31 @@ async def execution_validator_node(state: AgentState) -> dict:
         retrieval_score,
     )
 
+    # T3: sandbox-ingested hits pass through the single EvidenceRegistry
+    # registration point (tracking/dedupe; public citation indexes remain
+    # CitationEvidenceService-assigned and are not renumbered here).
+    evidence_registry_state = state.get("evidence_registry_state")
+    if getattr(settings, "AGENT_TOOLS_ENABLED", False) and artifact_result.status in {
+        "completed", "partial"
+    } and selected_evidence:
+        try:
+            _registry = EvidenceRegistry.from_state(
+                evidence_registry_state if isinstance(evidence_registry_state, dict) else None
+            )
+            register_sandbox_hits(_registry, list(selected_evidence))
+            evidence_registry_state = _registry.to_state()
+        except Exception:
+            logger.warning("EvidenceRegistry ingest failed (non-fatal)", exc_info=True)
+
     return {
         "selected_evidence": selected_evidence,
         "selected_evidence_run_id": selected_run_id,
         "selected_evidence_turn": selected_turn,
+        **(
+            {"evidence_registry_state": evidence_registry_state}
+            if isinstance(evidence_registry_state, dict)
+            else {}
+        ),
         "retrieval_artifact_status": artifact_result.status,
         "retrieval_artifact_error": None,
         "artifact_recovery_count": state.get("artifact_recovery_count", 0),
