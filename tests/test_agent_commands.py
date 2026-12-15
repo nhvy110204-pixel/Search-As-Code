@@ -22,7 +22,14 @@ from pydantic import ValidationError
 from app.api.controllers.chat import list_chat_commands, router as chat_router
 from app.config.settings import settings
 from app.schemas.dto.chat import ChatStreamRequest
-from app.services.agent.commands import list_commands, resolve_command
+from app.services.agent.commands import (
+    list_commands,
+    merge_command_citation_mode,
+    merge_command_exhaustive,
+    merge_command_instructions,
+    resolve_command,
+    resolve_commands,
+)
 from app.services.agent.tools.catalog import build_default_registry
 from app.services.agent.tools import facet_pipeline as facet_pipeline_module
 from app.services.agent.tools.facet_pipeline import FacetPipeline
@@ -376,6 +383,40 @@ async def test_find_exhaustive_overrides_zero_canary(monkeypatch):
     selected_ids = [h["id"] for h in update["selected_evidence"]]
     assert hidden_hit["id"] in selected_ids
     assert f"{EXHAUSTIVE_FACET} answered" in update["final_answer"]
+
+
+# ------------------------------------------------------- multi-command merge
+def test_resolve_commands_registry_order_dedupe_and_skip_unavailable():
+    defs = resolve_commands(["table", "find", "table", "goal", "bogus", None])
+    # Registry order wins over client order; duplicates/unavailable drop.
+    assert [d.id for d in defs] == ["find", "table"]
+    assert merge_command_exhaustive(defs) is True
+    joined = merge_command_instructions(defs)
+    assert joined.index("Liệt kê mọi điều khoản") < joined.index("Trả lời chủ yếu dạng bảng")
+    assert merge_command_citation_mode(defs) == "verified"
+
+
+def test_merge_citation_mode_strongest_wins():
+    assert merge_command_citation_mode(resolve_commands(["table"])) is None
+    assert merge_command_citation_mode(resolve_commands(["table", "explain"])) == "verified"
+    assert merge_command_exhaustive(resolve_commands(["table", "compare"])) is False
+
+
+def test_dto_commands_list_validation():
+    base = {"session_id": uuid.uuid4(), "message": "hi"}
+    ok = ChatStreamRequest(**base, commands=["find", "table"])
+    assert ok.commands == ["find", "table"]
+    with pytest.raises(ValidationError):
+        ChatStreamRequest(**base, commands=["banana"])
+    with pytest.raises(ValidationError):
+        ChatStreamRequest(**base, commands=["find", "table", "compare", "explain"])
+
+
+def test_resolve_citation_mode_with_command_list():
+    defs = resolve_commands(["find", "table"])
+    assert _resolve_citation_mode(None, defs) == "verified"
+    # Explicit per-turn field still wins over every command suggestion.
+    assert _resolve_citation_mode("off", defs) == "off"
 
 
 # ---------------------------------------------------------------- endpoint

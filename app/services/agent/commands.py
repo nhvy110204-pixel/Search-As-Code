@@ -103,6 +103,52 @@ def resolve_command(command_id: str | None) -> CommandDefinition | None:
     return COMMAND_REGISTRY.get(command_id.strip().lower())
 
 
+def resolve_commands(command_ids) -> list[CommandDefinition]:
+    """Resolve several command ids for one turn, in registry order.
+
+    Only available commands participate; unknown/unavailable/duplicate
+    ids are dropped. Registry order (not client order) decides template
+    stacking order, so merges are deterministic for a given id set.
+    """
+    if not command_ids:
+        return []
+    wanted = {
+        str(cid).strip().lower()
+        for cid in command_ids
+        if isinstance(cid, str) and cid.strip()
+    }
+    return [
+        definition
+        for definition in COMMAND_REGISTRY.values()
+        if definition.id in wanted and definition.available
+    ]
+
+
+def merge_command_instructions(definitions) -> str:
+    """Join command templates in registry order for prompt injection."""
+    parts = [d.instruction for d in definitions if d.instruction]
+    return "\n".join(parts)
+
+
+def merge_command_citation_mode(definitions) -> str | None:
+    """Strongest citation suggestion wins (verified beats off beats None)."""
+    suggestions = {
+        d.citation_mode.strip().lower()
+        for d in definitions
+        if isinstance(d.citation_mode, str) and d.citation_mode.strip()
+    }
+    if "verified" in suggestions:
+        return "verified"
+    if "off" in suggestions:
+        return "off"
+    return None
+
+
+def merge_command_exhaustive(definitions) -> bool:
+    """Exhaustive evidence loading is OR-merged across commands."""
+    return any(bool(d.exhaustive) for d in definitions)
+
+
 def _public_entry(definition: CommandDefinition) -> dict[str, object]:
     return {
         "id": definition.id,
@@ -131,5 +177,9 @@ __all__ = [
     "COMMAND_REGISTRY",
     "CommandDefinition",
     "list_commands",
+    "merge_command_citation_mode",
+    "merge_command_exhaustive",
+    "merge_command_instructions",
     "resolve_command",
+    "resolve_commands",
 ]

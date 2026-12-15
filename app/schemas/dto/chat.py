@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol
+from typing import Any, Literal, Optional, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -31,6 +31,11 @@ class ChatStreamRequest(BaseModel):
         None,
         pattern=r"^(explain|compare|find|table)$",
         description="Lệnh người dùng chọn cho lượt này (backend là nguồn sự thật qua GET /chat/commands); bỏ trống = trả lời thường. Frontend gửi trường cấu trúc này mỗi lượt (backend không parse tiền tố lệnh trong nội dung tin nhắn)",
+    )
+    commands: Optional[list[Literal["explain", "compare", "find", "table"]]] = Field(
+        None,
+        max_length=3,
+        description="Danh sách lệnh gộp cho lượt này (tối đa 3, khử trùng và sắp theo thứ tự registry ở backend); ưu tiên hơn 'command' đơn lẻ khi được gửi",
     )
     resume_after_event_id: Optional[int] = Field(
         None,
@@ -84,6 +89,9 @@ class PreparedChatStream:
     # Resolved (available) command id for this turn (slice G), attached by
     # prepare_stream; None for no command / legacy constructors.
     command: str | None = None
+    # All resolved available command ids for this turn, in registry order
+    # (multi-command merge); empty for no command / legacy constructors.
+    commands: list[str] = field(default_factory=list)
     # Set only on the idempotent-resume path: the in-process attachment of
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None

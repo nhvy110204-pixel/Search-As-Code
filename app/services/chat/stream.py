@@ -74,7 +74,12 @@ from app.services.agent.budget_service import (
     record_platform_daily_usage_async,
     record_task_usage_async,
 )
-from app.services.agent.commands import resolve_command
+from app.services.agent.commands import (
+    merge_command_exhaustive,
+    merge_command_instructions,
+    resolve_command,
+    resolve_commands,
+)
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     CancellationReason,
@@ -116,8 +121,16 @@ def _resolve_citation_mode(requested: str | None, command=None) -> str:
         normalized = requested.strip().lower()
         if normalized in {"off", "verified"}:
             return normalized
-    definition = resolve_command(command) if isinstance(command, str) else command
-    suggestion = getattr(definition, "citation_mode", None)
+    if isinstance(command, (list, tuple)):
+        from app.services.agent.commands import merge_command_citation_mode, resolve_commands
+
+        _defs = [c for c in command if not isinstance(c, str)] + resolve_commands(
+            [c for c in command if isinstance(c, str)]
+        )
+        suggestion = merge_command_citation_mode(_defs)
+    else:
+        definition = resolve_command(command) if isinstance(command, str) else command
+        suggestion = getattr(definition, "citation_mode", None)
     if isinstance(suggestion, str):
         normalized = suggestion.strip().lower()
         if normalized in {"off", "verified"}:
@@ -718,9 +731,13 @@ class ChatStreamService:
         # Slice G: backend registry is the source of truth for commands.
         # Unknown/unavailable ids (DTO already restricts to the available
         # set) resolve to no command rather than failing the turn.
-        _command_definition = resolve_command(payload.command)
-        if _command_definition is not None and not _command_definition.available:
-            _command_definition = None
+        # Multi-command merge: `commands` list wins over the legacy single
+        # `command`; resolve_commands dedupes in registry order.
+        _requested_command_ids = payload.commands or (
+            [payload.command] if payload.command else []
+        )
+        _command_definitions = resolve_commands(_requested_command_ids)
+        _command_definition = _command_definitions[0] if _command_definitions else None
 
         return self._attach_prepare_timings(
             PreparedChatStream(
@@ -739,9 +756,10 @@ class ChatStreamService:
                 llm_key_id=effective_key_id,
                 reasoning_effort=payload.reasoning_effort,
                 citation_mode=_resolve_citation_mode(
-                    payload.citation_mode, _command_definition
+                    payload.citation_mode, _command_definitions
                 ),
                 command=_command_definition.id if _command_definition else None,
+                commands=[d.id for d in _command_definitions],
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -1677,18 +1695,15 @@ class ChatStreamService:
         # Slice G: the command template travels as structured state
         # (instruction text + exhaustive flag), never parsed from the
         # message text. Unknown/unavailable ids resolve to no command.
-        _command_definition = resolve_command(prepared.command)
-        if _command_definition is not None and not _command_definition.available:
-            _command_definition = None
-        command_instruction = (
-            _command_definition.instruction if _command_definition else ""
+        _command_definitions = resolve_commands(
+            prepared.commands or ([prepared.command] if prepared.command else [])
         )
-        command_exhaustive = (
-            bool(_command_definition.exhaustive) if _command_definition else False
-        )
+        _command_definition = _command_definitions[0] if _command_definitions else None
+        command_instruction = merge_command_instructions(_command_definitions)
+        command_exhaustive = merge_command_exhaustive(_command_definitions)
         citation_mode = (
-            _resolve_citation_mode(prepared.citation_mode, _command_definition)
-            if prepared.citation_mode is not None or _command_definition is not None
+            _resolve_citation_mode(prepared.citation_mode, _command_definitions)
+            if prepared.citation_mode is not None or _command_definitions
             else None
         )
         initial_state = {
@@ -1696,6 +1711,7 @@ class ChatStreamService:
             "directive": directive_text,
             "citation_mode": citation_mode,
             "command": _command_definition.id if _command_definition else None,
+            "commands": [d.id for d in _command_definitions],
             "command_instruction": command_instruction,
             "command_exhaustive": command_exhaustive,
             "conversation_history": prepared.conversation_history or [],
