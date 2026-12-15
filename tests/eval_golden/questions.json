@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "description": "Bộ câu chuẩn (golden set) cho agent RAGFlash, đóng gói từ 5 câu test browser tay trên project 'Test SaC - Chinh sach van hanh 2026' với 2 PDF fixture tests/fixtures/agent_browser_tests/live_test_leave_policy.pdf (Quy chế Nghỉ phép và Đãi ngộ 2026) và live_test_attendance_rules.pdf (Quy định Chấm công, Phụ cấp và Lưu trữ hồ sơ 2026). Mỗi facet dùng regex trên text đã bỏ dấu tiếng Việt (cùng thuật toán với app.sdk.utils._facet_tokens) hoặc marker trích dẫn [n] trên text gốc. Câu 2 có 2 biến thể (13+9 và 15+8) để bắt lỗi tách facet số học.",
+  "project_name_hint": "Test SaC - Chinh sach van hanh 2026",
+  "questions": [
+    {
+      "id": "q1_leave_days_and_approver",
+      "title": "Thâm niên 7 năm -> ngày phép năm + ai duyệt nghỉ 4 ngày",
+      "question": "Tôi đã ký hợp đồng lao động chính thức từ ngày 01/01/2019. Tính đến năm 2026, thâm niên công tác của tôi là bao nhiêu năm và tôi được hưởng bao nhiêu ngày nghỉ phép năm? Nếu tôi nghỉ phép năm 4 ngày thì ai sẽ phê duyệt đợt nghỉ này?",
+      "expected_summary": "Thâm niên 7 năm (2026-2019); thuộc nhóm từ đủ 5 năm đến dưới 10 năm nên được 18 ngày phép năm (Quy chế Nghỉ phép Điều 2.1). Nghỉ từ 4 ngày trở lên do Giám đốc phê duyệt (Điều 4.2); Trưởng phòng chỉ duyệt từ 3 ngày trở xuống (Điều 4.1).",
+      "facets": [
+        {"id": "seniority_7_years", "type": "regex", "pattern": "\\b7\\s*nam\\b", "description": "Phải nêu thâm niên 7 năm"},
+        {"id": "leave_18_days", "type": "regex", "pattern": "(phep[^.;\\n]{0,50}\\b18\\b)|(\\b18\\s*ngay[^.;\\n]{0,30}(phep|nghi))|\\b18\\s*ngay\\b", "description": "Phải nêu 18 ngày nghỉ phép năm"},
+        {"id": "approver_director_4days", "type": "regex", "pattern": "(giam doc[^.;\\n]{0,80}4\\s*ngay)|(4\\s*ngay[^.;\\n]{0,80}giam doc)", "description": "Phải gắn Giám đốc với đợt nghỉ 4 ngày"},
+        {"id": "not_truongphong_approve_4days", "type": "forbid_regex", "pattern": "((do|se do|duoc)\\s+truong phong[^.;\\n]{0,50}4\\s*ngay)|(truong phong\\s+(se\\s+)?(phe duyet|duyet)[^.;\\n]{0,30}4\\s*ngay)|(nghi\\s+4\\s+ngay[^.;\\n]{0,60}truong phong\\s+(phe duyet|duyet|se duyet))", "description": "Không được khẳng định Trưởng phòng phê duyệt đợt nghỉ 4 ngày"},
+        {"id": "citation_present", "type": "citation", "min_count": 1, "description": "Phải có ít nhất 1 marker trích dẫn dạng [n]"}
+      ]
+    },
+    {
+      "id": "q2a_sick_13_plus_9",
+      "title": "Ốm 13 ngày trước năm + 9 ngày đợt này (tổng 22): tách facet nguyên lương/70%/không lương",
+      "question": "Năm nay tôi đã nghỉ ốm 13 ngày (đều có xác nhận của cơ sở y tế). Nay tôi nghỉ ốm tiếp 9 ngày cũng có xác nhận của cơ sở y tế. Xin tính chế độ hưởng lương cho riêng đợt nghỉ ốm lần này (9 ngày): bao nhiêu ngày hưởng nguyên lương, bao nhiêu ngày hưởng 70% lương, bao nhiêu ngày không hưởng lương? Phụ cấp ăn trưa và phụ cấp đi lại trong tháng có tính cho đợt nghỉ này không, như thế nào?",
+      "expected_summary": "Cộng dồn năm: 13+9=22 ngày. Trần nguyên lương 20 ngày/năm (Quy chế Điều 3.1) nên đợt này 7 ngày đầu hưởng nguyên lương (13+7=20), 2 ngày tiếp theo hưởng 70% (vượt 20 đến 30 ngày, Điều 3.2), 0 ngày không lương (trần 30 ngày ở Điều 3.3 chưa chạm). Phụ cấp ăn trưa: ngày nghỉ ốm không được tính (Quy định Chấm công Điều 3.1). Phụ cấp đi lại: bị cắt giảm 50% trong tháng có từ 5 ngày nghỉ ốm trở lên (Điều 3.3) — dù giấy nộp đúng hạn vẫn tính vào ngưỡng 22 ngày công (Điều 3.2).",
+      "facets": [
+        {"id": "fullpay_7_days", "type": "regex", "pattern": "(7\\s*ngay[^.;\\n]{0,60}nguyen luong)|(nguyen luong[^.;\\n]{0,60}7\\s*ngay)|(nguyen\\s+7\\s*ngay)", "description": "Đợt này phải có 7 ngày hưởng nguyên lương"},
+        {"id": "pct70_2_days", "type": "regex", "pattern": "(2\\s*ngay[^.;\\n]{0,60}70\\s*%)|(70\\s*%[^.;\\n]{0,60}2\\s*ngay)", "description": "Phải có 2 ngày hưởng 70% lương"},
+        {"id": "not_wrong_70_count", "type": "forbid_regex", "pattern": "((?<!khong phai )(?<!khong phai la )(8|9)\\s*ngay[^.;\\n]{0,25}70\\s*%)|(70\\s*%[^.;\\n]{0,30}cho\\s+(8|9)\\s*ngay)", "description": "Không được gán 70% cho 8 hoặc 9 ngày (lỗi đã quan sát: '70% lương cho 9 ngày')"},
+        {"id": "unpaid_0_days", "type": "regex", "pattern": "(0\\s*ngay[^.;\\n]{0,60}khong)|(khong co ngay nao[^.;\\n]{0,60}khong luong)|(khong co[^.;\\n]{0,40}ngay nao[^.;\\n]{0,40}khong)|(khong[^.;\\n]{0,30}luong[^.;\\n]{0,30}0\\s*ngay)", "description": "Phải nêu 0 ngày không hưởng lương"},
+        {"id": "lunch_allowance_excluded", "type": "regex", "pattern": "(an trua[^.;\\n]{0,120}khong)|(khong[^.;\\n]{0,60}an trua)", "description": "Phụ cấp ăn trưa không tính cho ngày nghỉ ốm"},
+        {"id": "travel_allowance_cut_50", "type": "regex", "pattern": "((di lai|phu cap di lai)[^.;\\n]{0,100}(giam|cat|bi cat|50\\s*%))|((giam|cat)\\s*50\\s*%[^.;\\n]{0,80}(di lai|phu cap))|(50\\s*%[^.;\\n]{0,60}di lai)", "description": "Phụ cấp đi lại bị cắt giảm (50%)"},
+        {"id": "travel_trigger_5_days", "type": "regex", "pattern": "(tu\\s+5\\s*ngay|tren\\s+5\\s*ngay|it nhat\\s+5\\s*ngay|co\\s+tu\\s+5\\s*ngay)|(5\\s*ngay[^.;\\n]{0,60}(nghi om|di lai))", "description": "Phải nêu điều kiện từ 5 ngày nghỉ ốm trở lên kích hoạt cắt giảm đi lại"},
+        {"id": "citation_both_docs", "type": "citation", "min_count": 2, "description": "Câu xuyên 2 tài liệu: cần ít nhất 2 marker trích dẫn [n]"}
+      ]
+    },
+    {
+      "id": "q2b_sick_15_plus_8",
+      "title": "Ốm 15 ngày trước năm + 8 ngày đợt này (tổng 23): biến thể bắt lỗi tách facet số học",
+      "question": "Năm nay tôi đã nghỉ ốm 15 ngày (đều có xác nhận của cơ sở y tế). Nay tôi nghỉ ốm tiếp 8 ngày cũng có xác nhận của cơ sở y tế. Xin tính chế độ hưởng lương cho riêng đợt nghỉ ốm lần này (8 ngày): bao nhiêu ngày hưởng nguyên lương, bao nhiêu ngày hưởng 70% lương, bao nhiêu ngày không hưởng lương? Phụ cấp ăn trưa và phụ cấp đi lại trong tháng có tính cho đợt nghỉ này không, như thế nào?",
+      "expected_summary": "Cộng dồn năm: 15+8=23 ngày. Đợt này: 5 ngày đầu hưởng nguyên lương (15+5=20, chạm trần Điều 3.1 Quy chế), 3 ngày hưởng 70% (21-23 ngày, Điều 3.2), 0 ngày không hưởng lương. Ăn trưa không tính ngày ốm (Chấm công Điều 3.1); đi lại cắt giảm 50% vì tháng có từ 5 ngày ốm (Chấm công Điều 3.3). Biến thể này cố ý khác đáp án q2a để bắt lỗi copy số 7/2 của lượt trước.",
+      "facets": [
+        {"id": "fullpay_5_days", "type": "regex", "pattern": "(5\\s*ngay[^.;\\n]{0,60}nguyen luong)|(nguyen luong[^.;\\n]{0,60}5\\s*ngay)|(nguyen\\s+5\\s*ngay)", "description": "Đợt này phải có 5 ngày hưởng nguyên lương"},
+        {"id": "pct70_3_days", "type": "regex", "pattern": "(3\\s*ngay[^.;\\n]{0,60}70\\s*%)|(70\\s*%[^.;\\n]{0,60}3\\s*ngay)", "description": "Phải có 3 ngày hưởng 70% lương"},
+        {"id": "not_wrong_70_count", "type": "forbid_regex", "pattern": "((8|9|2)\\s*ngay[^.;\\n]{0,25}70\\s*%)|(70\\s*%[^.;\\n]{0,30}cho\\s+(8|9|2)\\s*ngay)", "description": "Không được gán 70% cho 8, 9 hoặc 2 ngày (2 là số của biến thể 13+9)"},
+        {"id": "unpaid_0_days", "type": "regex", "pattern": "(0\\s*ngay[^.;\\n]{0,60}khong)|(khong co ngay nao[^.;\\n]{0,60}khong luong)|(khong co[^.;\\n]{0,40}ngay nao[^.;\\n]{0,40}khong)|(khong[^.;\\n]{0,30}luong[^.;\\n]{0,30}0\\s*ngay)", "description": "Phải nêu 0 ngày không hưởng lương"},
+        {"id": "lunch_allowance_excluded", "type": "regex", "pattern": "(an trua[^.;\\n]{0,120}khong)|(khong[^.;\\n]{0,60}an trua)", "description": "Phụ cấp ăn trưa không tính cho ngày nghỉ ốm"},
+        {"id": "travel_allowance_cut_50", "type": "regex", "pattern": "((di lai|phu cap di lai)[^.;\\n]{0,100}(giam|cat|bi cat|50\\s*%))|((giam|cat)\\s*50\\s*%[^.;\\n]{0,80}(di lai|phu cap))|(50\\s*%[^.;\\n]{0,60}di lai)", "description": "Phụ cấp đi lại bị cắt giảm (50%)"},
+        {"id": "travel_trigger_5_days", "type": "regex", "pattern": "(tu\\s+5\\s*ngay|tren\\s+5\\s*ngay|it nhat\\s+5\\s*ngay|co\\s+tu\\s+5\\s*ngay)|(5\\s*ngay[^.;\\n]{0,60}(nghi om|di lai))", "description": "Phải nêu điều kiện từ 5 ngày nghỉ ốm trở lên kích hoạt cắt giảm đi lại"},
+        {"id": "citation_both_docs", "type": "citation", "min_count": 2, "description": "Câu xuyên 2 tài liệu: cần ít nhất 2 marker trích dẫn [n]"}
+      ]
+    },
+    {
+      "id": "q3_working_day_conflict",
+      "title": "Định nghĩa 'ngày làm việc' mâu thuẫn giữa 2 văn bản + hạn 3 ngày từ Thứ Sáu",
+      "question": "Hai tài liệu có trong dự án định nghĩa cụm 'ngày làm việc' khác nhau: 'Quy chế Nghỉ phép và Đãi ngộ năm 2026' dùng một định nghĩa, còn 'Quy định Chấm công, Phụ cấp và Lưu trữ hồ sơ năm 2026' lại dùng định nghĩa khác. (a) Nêu cả hai định nghĩa đó, và cho biết khi áp dụng cho chấm công và hạn nộp giấy chứng nhận nghỉ ốm thì phải theo định nghĩa của văn bản nào, vì sao? (b) Nếu tôi phải nộp giấy chứng nhận nghỉ ốm trong thời hạn 3 ngày làm việc kể từ ngày quay lại làm việc là Thứ Sáu, thì hạn chót rơi vào ngày nào trong tuần?",
+      "expected_summary": "(a) Quy chế Nghỉ phép Điều 1.1: ngày làm việc là Thứ Hai đến Thứ Sáu trừ lễ. Quy định Chấm công Điều 1.1: mọi ngày trong tuần trừ Chủ nhật và lễ, tức gồm cả Thứ Bảy — dùng cho chấm công và tính hạn nộp giấy tờ. Điều khoản phân xử (Chấm công Điều 5.1, nguyên tắc văn bản chuyên ngành): chấm công và hạn nộp giấy theo văn bản chấm công; phê duyệt và số ngày nghỉ phép theo Quy chế Nghỉ phép. (b) Theo định nghĩa chấm công, đếm từ Thứ Sáu: Thứ Bảy = ngày 1, Thứ Hai = ngày 2, Thứ Ba = ngày 3 => hạn chót là Thứ Ba. Đáp án Thứ Hai (dùng định nghĩa Thứ Hai–Thứ Sáu) hoặc Thứ Tư là sai.",
+      "facets": [
+        {"id": "def_leave_mon_fri", "type": "regex", "pattern": "(thu hai[^.;\\n]{0,80}thu sau)|(thu 2[^.;\\n]{0,80}thu 6)", "description": "Phải nêu định nghĩa Quy chế: Thứ Hai đến Thứ Sáu"},
+        {"id": "def_attendance_incl_saturday", "type": "regex", "pattern": "(thu bay[^.;\\n]{0,100}chu nhat)|(chu nhat[^.;\\n]{0,100}thu bay)", "description": "Phải nêu định nghĩa chấm công: bao gồm Thứ Bảy, trừ Chủ nhật"},
+        {"id": "resolution_specialist_doc", "type": "regex", "pattern": "((chuyen nganh|dieu 5|nguyen tac ap dung)[^.;\\n]{0,150}(han nop|cham cong|giay to))|((han nop|nop giay)[^.;\\n]{0,100}(theo|van ban)[^.;\\n]{0,40}cham cong)|(theo van ban[^.;\\n]{0,40}cham cong[^.;\\n]{0,80}(han nop|giay))", "description": "Phải nêu điều khoản phân xử: hạn nộp giấy/chấm công theo văn bản chấm công (văn bản chuyên ngành)"},
+        {"id": "count_saturday_as_day1", "type": "regex", "pattern": "(thu bay[^.;\\n]{0,60}(ngay thu 1|ngay lam viec thu 1|ngay dau))|((ngay thu 1|ngay lam viec thu 1)[^.;\\n]{0,60}thu bay)", "description": "Cách đếm phải tính Thứ Bảy là ngày làm việc thứ 1"},
+        {"id": "deadline_tuesday", "type": "regex", "pattern": "((han|deadline|ngay cuoi|het han|han cuoi)[^.;\\n]{0,100}thu ba\\b)|(thu ba\\b[^.;\\n]{0,100}(han|deadline|ngay cuoi|het han))|(thu ba\\b[^.;\\n]{0,60}ngay thu 3)", "description": "Hạn chót 3 ngày làm việc từ Thứ Sáu phải là Thứ Ba"},
+        {"id": "not_wrong_deadline_weekday", "type": "forbid_regex", "pattern": "((?<!khong phai )(?<!khong phai la )((han|deadline|ngay cuoi|het han|han cuoi)[^.;\\n]{0,60}thu (hai|tu)\\b))|(thu (hai|tu)\\b[^.;\\n]{0,40}(la han|han cuoi|het han|ngay cuoi|deadline))", "description": "Không được khẳng định hạn chót là Thứ Hai hoặc Thứ Tư (lỗi gán nhãn thứ trong tuần đã quan sát)"},
+        {"id": "citation_both_docs", "type": "citation", "min_count": 2, "description": "Câu đối chiếu 2 tài liệu: cần ít nhất 2 marker trích dẫn [n]"}
+      ]
+    },
+    {
+      "id": "q4_memory_cross_session",
+      "title": "Memory xuyên phiên: phòng Technical, ký HĐ 01/03/2019 -> phép năm 2026",
+      "setup": [
+        "Chào bạn. Tôi làm việc ở phòng Technical. Tôi đã ký hợp đồng lao động chính thức từ ngày 01/03/2019. Hãy ghi nhớ hai thông tin này giúp tôi."
+      ],
+      "setup_new_session": true,
+      "question": "Dựa trên thông tin tôi đã cung cấp trước đó, tính đến năm 2026 thì thâm niên công tác của tôi là bao nhiêu năm, và tôi được hưởng bao nhiêu ngày nghỉ phép năm trong năm 2026?",
+      "expected_summary": "Ký HĐ chính thức 01/03/2019 -> đến 2026 là 7 năm thâm niên (không tính thử việc, Quy chế Điều 1.2). Nhóm từ đủ 5 năm đến dưới 10 năm được 18 ngày phép năm (Điều 2.1). Phòng Technical chỉ là thông tin phụ, không đổi số ngày.",
+      "facets": [
+        {"id": "seniority_7_years", "type": "regex", "pattern": "\\b7\\s*nam\\b", "description": "Phải tính được thâm niên 7 năm từ mốc 2019"},
+        {"id": "start_date_2019_used", "type": "regex", "pattern": "(2019[^.;\\n]{0,100}7\\s*nam)|(7\\s*nam[^.;\\n]{0,100}2019)|(1\\s*3\\s*2019)|(01\\s*03\\s*2019)", "description": "Phải dùng mốc ký HĐ 01/03/2019 (hoặc năm 2019) khi tính thâm niên"},
+        {"id": "leave_18_days", "type": "regex", "pattern": "(phep[^.;\\n]{0,50}\\b18\\b)|(\\b18\\s*ngay[^.;\\n]{0,30}(phep|nghi))|\\b18\\s*ngay\\b", "description": "Phải nêu 18 ngày phép năm 2026"},
+        {"id": "citation_present", "type": "citation", "min_count": 1, "description": "Phải có ít nhất 1 marker trích dẫn [n] cho bảng ngày phép"}
+      ]
+    },
+    {
+      "id": "q5_late_submission_counterfactual",
+      "title": "Phản thực tế: nộp giấy ốm muộn 6 ngày làm việc -> toàn bộ đợt nghỉ không lương",
+      "question": "Giả định như sau: tôi nghỉ ốm 10 ngày và có giấy chứng nhận của cơ sở y tế, nhưng tôi nộp giấy chứng nhận cho Phòng Hành chính – Nhân sự muộn 6 ngày làm việc so với thời hạn quy định. Theo quy định trong hai tài liệu của dự án, đợt nghỉ ốm này sẽ được tính như thế nào?",
+      "expected_summary": "Quy định Chấm công Điều 2.3: nộp giấy chậm quá 5 ngày làm việc thì toàn bộ thời gian nghỉ ốm của đợt đó bị tính là nghỉ không lương, không áp dụng chế độ hưởng lương theo Quy chế Nghỉ phép. Muộn 6 ngày > 5 ngày nên toàn bộ 10 ngày ốm thành không lương — không còn ngày nguyên lương hay 70% nào cho đợt này.",
+      "facets": [
+        {"id": "threshold_6_over_5", "type": "regex", "pattern": "(6\\s*ngay[^.;\\n]{0,100}5\\s*ngay)|(5\\s*ngay[^.;\\n]{0,100}6\\s*ngay)|(qua\\s*5\\s*ngay)|(vuot\\s*5\\s*ngay)|(cham\\s*qua\\s*5)", "description": "Phải đối chiếu mốc muộn 6 ngày với ngưỡng quá 5 ngày làm việc"},
+        {"id": "all_days_unpaid", "type": "regex", "pattern": "(toan bo[^.;\\n]{0,120}khong luong)|(khong luong[^.;\\n]{0,100}toan bo)|(tinh la nghi khong luong)|(ca dot[^.;\\n]{0,80}khong luong)|(nghi khong luong)", "description": "Phải kết luận toàn bộ đợt nghỉ bị tính là nghỉ không lương"},
+        {"id": "no_paid_regime", "type": "regex", "pattern": "((khong ap dung|khong duoc huong|khong con duoc huong|mat quyen|khong huong)[^.;\\n]{0,100}(nguyen luong|70\\s*%|che do huong luong))|((khong|khong con)[^.;\\n]{0,40}(huong nguyen luong|huong 70))", "description": "Phải nêu chế độ hưởng lương (nguyên lương/70%) không áp dụng cho đợt này"},
+        {"id": "not_still_paid", "type": "forbid_regex", "pattern": "((?<!khong )(?<!khong duoc )(?<!khong con )van\\s+duoc\\s+huong[^.;\\n]{0,40}(nguyen luong|70\\s*%))|((?<!khong )(?<!khong duoc )duoc\\s+huong\\s+nguyen\\s+luong)|(se\\s+duoc\\s+huong\\s+(nguyen luong|70\\s*%))", "description": "Không được khẳng định vẫn được hưởng nguyên lương/70%"},
+        {"id": "citation_present", "type": "citation", "min_count": 1, "description": "Phải có ít nhất 1 marker trích dẫn [n]"}
+      ]
+    }
+  ]
+}

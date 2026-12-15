@@ -33,6 +33,7 @@ storage/task-artifacts/
 storage/huggingface/
 storage/logs/
 storage/rag_eval_*.json
+eval_reports/
 storage/python_pdf_terms.txt
 
 # Local scratch dirs created in the repo root by pip/tests/sandbox runs
