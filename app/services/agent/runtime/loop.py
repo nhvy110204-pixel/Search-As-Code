@@ -26,6 +26,12 @@ from typing import Any, Protocol
 
 from app.config.settings import settings
 from app.core.llm.types import LLMError
+from app.core.llm.usage_tracking import (
+    TokenUsageCollector,
+    get_token_usage_collector,
+    token_node,
+    token_usage_scope,
+)
 from app.core.logger import service_boundary
 from app.services.agent.modes.router import ModeRouter
 from app.services.agent.steps.citation_validator import citation_validator_node
@@ -182,6 +188,27 @@ def _draft_snapshot(values: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
+def _state_has_seeded_facets(values: dict[str, Any]) -> bool:
+    """True when the tracker/facets seeded by the planner are non-empty.
+
+    Mirrors ``resolve_facet_tracker`` precedence (live tracker object,
+    tracker snapshot dict, plain ``facets`` list) so the fast-path gate
+    sees exactly what the facet pipeline would restore.
+    """
+    tracker = values.get("facet_tracker")
+    tracker_facets = getattr(tracker, "facets", None)
+    if isinstance(tracker_facets, list) and tracker_facets:
+        return True
+    snapshot = values.get("facet_tracker_state") or values.get("facet_tracker")
+    if isinstance(snapshot, dict):
+        for row in snapshot.get("facets") or []:
+            text = row.get("text") if isinstance(row, dict) else row
+            if str(text or "").strip():
+                return True
+    facets = values.get("facets")
+    return isinstance(facets, list) and any(str(f or "").strip() for f in facets)
+
+
 def _has_valid_selected_evidence(run_state: AgentRunState) -> bool:
     values = run_state.values
     selected = values.get("selected_evidence") or []
@@ -223,7 +250,8 @@ class AgentLoopRunner:
     async def _step(self, name: str, run_state: AgentRunState, config: Any) -> None:
         started = time.perf_counter()
         method = getattr(self._host, name)
-        partial = await method(run_state.values, config)
+        with token_node(name):
+            partial = await method(run_state.values, config)
         run_state.merge(partial or {})
         logger.info(
             "native step completed step=%s run_id=%s duration_ms=%.1f",
@@ -236,6 +264,16 @@ class AgentLoopRunner:
     @service_boundary("Native Agent Loop")
     async def run(
         self, run_state: AgentRunState, config: Any = None
+    ) -> AgentRunState:
+        # Per-run token aggregation (all gateway LLM calls incl. embeddings
+        # and tool-internal calls record here via usage_tracking). An outer
+        # collector bound by the chat stream wins when present.
+        _collector = get_token_usage_collector() or TokenUsageCollector()
+        with token_usage_scope(_collector):
+            return await self._run_scoped(run_state, config, _collector)
+
+    async def _run_scoped(
+        self, run_state: AgentRunState, config: Any, collector: TokenUsageCollector
     ) -> AgentRunState:
         try:
             if getattr(settings, "AGENT_TOOLS_ENABLED", False):
@@ -264,6 +302,10 @@ class AgentLoopRunner:
             )
             return run_state
         finally:
+            run_state.values["token_usage"] = collector.totals()
+            run_state.values["token_usage_records"] = [
+                dict(vars(record)) for record in collector.records
+            ]
             self._bus.mark_closed()
 
     def _emit_retrieval_previews(
@@ -315,7 +357,29 @@ class AgentLoopRunner:
             },
         )
 
+        # Lát E fast-path: when enabled (default off), the facet pipeline
+        # is on (same composite gate as the finalize_facets call site in
+        # _synthesis_loop) and the planner already seeded facets, the
+        # pipeline can retrieve/supplement on its own — skip the whole
+        # reasoner loop and go straight to synthesis. Flag off (or no
+        # seeded facets) keeps the legacy search loop byte-identical.
+        if (
+            getattr(settings, "AGENT_FAST_PATH_ENABLED", False)
+            and getattr(settings, "AGENT_TOOLS_ENABLED", False)
+            and getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)
+            and callable(getattr(self._host, "finalize_facets", None))
+            and _state_has_seeded_facets(values)
+        ):
+            logger.info(
+                "Native fast-path: skipping reasoner loop, facets already "
+                "seeded run_id=%s facets=%s",
+                run_state.identity.run_id,
+                len(values.get("facets") or []),
+            )
+            return
+
         emitted_preview_ids: set[str] = set()
+        native_tool_calls = 0
         while not run_state.is_complete:
             self._throw_if_cancelled()
             turn = int(values.get("current_turn", 0) or 0)
@@ -324,6 +388,7 @@ class AgentLoopRunner:
 
             self._emit("agent.code", {"status": "started"})
             code_started = time.perf_counter()
+            tool_results_before = values.get("_tool_results")
             try:
                 await self._step("reasoner", run_state, config)
             except StreamCancelled:
@@ -367,7 +432,32 @@ class AgentLoopRunner:
                 },
             )
             if not values.get("_pending_code"):
-                # Model answered without code: normal completion path.
+                # Lát E native continuation: a tool-calling turn that ran
+                # tools (fresh _tool_results this turn) hands the results
+                # back to the model for another native turn instead of
+                # completing here. The sandbox steps below never run on
+                # this branch. Ceilings stay hard: the run completes
+                # instead at max_turns, at the per-run tool-call budget,
+                # or on any pre-existing stop condition (is_complete /
+                # stop_reason, checked again at the top of the loop).
+                tool_results = values.get("_tool_results") or []
+                if (
+                    tool_results
+                    and values.get("_tool_results") is not tool_results_before
+                    and not values.get("is_complete")
+                    and not values.get("stop_reason")
+                ):
+                    native_tool_calls += len(tool_results)
+                    budget_limit = int(
+                        getattr(settings, "TOOL_CALL_BUDGET_PER_RUN", 0) or 0
+                    )
+                    if turn + 1 < int(values.get("max_turns", 10) or 10) and (
+                        budget_limit <= 0 or native_tool_calls < budget_limit
+                    ):
+                        values["current_turn"] = turn + 1
+                        run_state.sync_from_values()
+                        continue
+                # Model answered without code/tools: normal completion.
                 values["is_complete"] = True
                 run_state.is_complete = True
                 break
@@ -424,7 +514,8 @@ class AgentLoopRunner:
                 },
             )
             try:
-                partial = await finalize_facets(run_state.values, config)
+                with token_node("synthesis.facets"):
+                    partial = await finalize_facets(run_state.values, config)
             except (StreamCancelled, asyncio.CancelledError):
                 raise
             except Exception:
@@ -449,6 +540,9 @@ class AgentLoopRunner:
         validated = False
         best_score: tuple[int, int] | None = None
         best_snapshot: dict[str, Any] | None = None
+        # Slice F: only an explicit "off" skips the citation validator;
+        # a missing key (every non-stream caller) keeps legacy behaviour.
+        citation_off = values.get("citation_mode") == "off"
         for attempt in (1, 2):
             self._throw_if_cancelled()
             self._emit(
@@ -461,6 +555,45 @@ class AgentLoopRunner:
             await self._step("finalizer", run_state, config)
             run_state.synthesis.draft_answer = values.get("final_answer")
             self._emit("agent.validating_citations", {"status": "started"})
+            if citation_off:
+                # Slice F off mode: finalizer ran once; skip the LLM
+                # citation_validator step entirely. Keep markers/panel by
+                # deterministically mapping cited markers onto the
+                # finalizer's (DB-validated) evidence records, then score
+                # + snapshot exactly like the validated path so best-draft
+                # restore in _finish_synthesis stays intact.
+                evidence_items = list(values.get("evidence") or [])
+                if evidence_items:
+                    markers = {
+                        int(marker)
+                        for marker in re.findall(
+                            r"\[(\d+)\]", str(values.get("final_answer") or "")
+                        )
+                    }
+                    values["validated_evidence"] = [
+                        item
+                        for item in evidence_items
+                        if (
+                            item.get("evidence_index")
+                            if isinstance(item, dict)
+                            else getattr(item, "evidence_index", None)
+                        )
+                        in markers
+                    ]
+                values["unverified_claims"] = None
+                run_state.sync_from_values()
+                score = _draft_score(
+                    values.get("citation_validation_results"),
+                    values.get("citation_overall_status"),
+                )
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_snapshot = _draft_snapshot(values)
+                validated = True
+                self._emit(
+                    "agent.validating_citations", {"status": "completed"}
+                )
+                break
             await self._step("citation_validator", run_state, config)
             run_state.sync_from_values()
             # Best-draft retention: only drafts that already passed through
@@ -666,10 +799,11 @@ class AgentLoopRunner:
     ) -> None:
         """Best-effort LTM extraction: timeout + swallow, never fails the run."""
         try:
-            partial = await asyncio.wait_for(
-                self._host.memory_extractor(run_state.values, config),
-                timeout=self._memory_timeout_s,
-            )
+            with token_node("memory.extraction"):
+                partial = await asyncio.wait_for(
+                    self._host.memory_extractor(run_state.values, config),
+                    timeout=self._memory_timeout_s,
+                )
             run_state.merge(partial or {})
         except Exception:
             logger.warning(

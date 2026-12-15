@@ -22,6 +22,11 @@ class ChatStreamRequest(BaseModel):
         max_length=16,
         description="Mức độ suy luận cho lượt này; backend chỉ chuyển tiếp khi model đang dùng chấp nhận mức đó (xem catalog), còn lại bỏ qua",
     )
+    citation_mode: Optional[str] = Field(
+        None,
+        pattern=r"^(off|verified)$",
+        description="Chế độ trích dẫn cho lượt này: 'off' bỏ vòng kiểm chứng citation bằng LLM (vẫn giữ marker/panel nguồn và checker thuần code), 'verified' bật toàn bộ verify+retry; bỏ trống = mặc định cấu hình máy chủ (CITATION_MODE_DEFAULT). Frontend gửi trường cấu trúc này mỗi lượt (backend không parse tiền tố lệnh trong nội dung tin nhắn)",
+    )
     resume_after_event_id: Optional[int] = Field(
         None,
         ge=0,
@@ -67,6 +72,10 @@ class PreparedChatStream:
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     llm_key_id: uuid.UUID | None = None
     reasoning_effort: str | None = None
+    # Resolved citation mode ("off"|"verified") attached by prepare_stream;
+    # None only for direct/legacy constructors, which keep the pre-slice-F
+    # behaviour (missing-key compat in pipeline/loop).
+    citation_mode: str | None = None
     # Set only on the idempotent-resume path: the in-process attachment of
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None

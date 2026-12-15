@@ -17,6 +17,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from app.services.llm.gateway import prepare_gateway_call
+from app.services.agent.prompts import load_prompt
 from app.shared.text_content import extract_text_content
 from app.schemas.dto.source import CitationValidationResult, EvidenceRecord
 from app.shared.enums import CitationValidationStatus, StopReason
@@ -642,6 +643,19 @@ def _is_uncited_claim(piece: str) -> bool:
         return False
     if re.fullmatch(r"\*\*[^*]*\?\*\*\s*", piece.strip()):
         return False
+    # Structural labels are not factual claims: markdown headings and
+    # bold-only lead-in lines carry no citation by design (the factual
+    # sentences under them still require their own markers).
+    stripped_piece = piece.strip()
+    if stripped_piece.startswith("#"):
+        return False
+    if re.fullmatch(r"\*\*[^*]+\*\*:?\s*", stripped_piece):
+        return False
+    # Pure arithmetic/equation lines ("150% x 22.000.000 = 33.000.000 dong")
+    # carry at most a couple of alphabetic tokens (operator words, units);
+    # the premises they combine are cited in the surrounding sentences.
+    if len(re.findall(r"[^\W\d_]+", cleaned, flags=re.UNICODE)) <= 2:
+        return False
     if _RETRIEVAL_SCOPE_PATTERN.search(_normalized_evidence_text(cleaned)):
         # A qualified statement about what this retrieval pass returned is a
         # scope note, not a claim that the full source document omits the rule.
@@ -664,6 +678,18 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
             index += 1
             continue
 
+        if stripped.startswith("#"):
+            # Heading line: structural label, never a factual claim. When a
+            # heading shares its line with the first factual sentence, only
+            # the remainder after the heading fragment is claim-checked.
+            remainder_match = re.search(r"[.!?]\s+", stripped)
+            if remainder_match:
+                lines[index] = stripped[remainder_match.end():]
+                stripped = lines[index].strip()
+            else:
+                index += 1
+                continue
+
         if re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", lines[index]):
             end = index
             while end + 1 < len(lines) and re.match(
@@ -677,8 +703,26 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
                 continue
             block_lines = lines[index:end + 1]
         else:
-            block_lines = [lines[index]]
             end = index
+            while end + 1 < len(lines):
+                nxt = lines[end + 1]
+                ns = nxt.strip()
+                if (
+                    not ns
+                    or ns.startswith("#")
+                    or _is_table_row(nxt)
+                    or re.match(r"^\s*(?:[-*•]|\d+[.)])\s+", nxt)
+                ):
+                    break
+                end += 1
+            block_lines = lines[index:end + 1]
+            if _CITATION_PATTERN.search("\n".join(block_lines)):
+                # Paragraph-level citation, mirroring the bullet-block rule:
+                # a marker anywhere in the paragraph covers its sentences
+                # for this deterministic pre-filter; the LLM verifier still
+                # judges entailment per claim.
+                index = end + 1
+                continue
         for line in block_lines:
             if _is_table_row(line):
                 # Table rows are atomic: a row carrying any citation is
@@ -1097,29 +1141,7 @@ async def _semantically_unsupported_markers(
 
     system = SystemMessage(
         content=(
-            "You are a strict evidence entailment checker. Judge each claim ID independently against "
-            "the source excerpt for its marker. Use only the question, "
-            "listed claims, and supplied excerpts. A matching topic or valid source identity is not enough. "
-            "Mark a citation unsupported when its excerpt is unrelated, only loosely related, or does not "
-            "establish every listed claim. A list of prohibited acts does not establish their penalty. "
-            "A procedure heading without steps does not establish a procedure. A source that says an act "
-            "is subject to discipline contradicts a claim that the same act is exempt. A claim that a rule "
-            "is absent from the entire document requires complete coverage of the relevant section. When a "
-            "claim is explicitly limited to the supplied excerpt or retrieved passages, check only that bounded "
-            "text and do not broaden it to the whole document. "
-            "A claim that restates a cited value, compares two cited values, or performs simple arithmetic "
-            "(subtraction, remaining allowance, day counting) directly on numbers and conditions explicitly "
-            "stated in the excerpt(s) for its marker IS supported when every input comes from those excerpts; "
-            "judge derived conclusions by their inputs, not by requiring the conclusion sentence to appear "
-            "verbatim. A claim explicitly framed as hypothetical ('nếu...', 'giả sử...', 'suppose/if ...') "
-            "IS supported when every premise and number it relies on appears in the excerpt(s) for its marker "
-            "and the sentence itself states the hypothetical frame; still reject a hypothetical presented as a "
-            "document fact with no stated premise. A claim that restates or rephrases an earlier cited answer in "
-            "the same conversation is judged as a derived claim from the cited inputs of that earlier answer. "
-            "A table row is one claim: it is supported when the excerpt establishes the row's "
-            "factual cells, even if the row also restates them in column form. Return one JSON object only: "
-            '{"supported_claim_ids": ["C0"], "unsupported_claim_ids": ["C1"]}. Include every supplied '
-            "claim ID exactly once in one of those arrays."
+            load_prompt("citation_verifier_system.txt")
         )
     )
     claim_ids = {

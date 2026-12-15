@@ -30,6 +30,7 @@ from app.observability.metrics import MEMORY_OPS_TOTAL, MEMORY_QDRANT_SYNC_FAILU
 from app.repositories.user_memory import UserMemoryRepository
 from app.schemas.dto.memory import MemoryConsolidationOpDTO
 from app.services.agent.memory_service import MemoryService, _payload, memory_content_hash
+from app.services.agent.prompts import load_prompt
 from app.services.agent.runtime.db import run_db_task
 from app.services.llm.gateway import prepare_gateway_call
 from app.shared.enums import MemoryLayer, MemoryOperation, MemoryType
@@ -308,25 +309,7 @@ def _apply_ops_sync(session: Session, job: dict) -> dict:
 
 
 _SYSTEM_PROMPT = (
-    "You maintain a user's long-term memory. Given the user's directive, a "
-    "summary of what happened, and the memories that already exist, propose a "
-    "JSON list of operations to keep memory accurate without duplicates.\n"
-    "Return ONLY a JSON array of operation objects, no prose, no fences:\n"
-    '[{"op":"add","layer":"l2_project|l3_global","memory_type":"fact|preference|summary","content":"..."},'
-    '{"op":"update","target_id":"<uuid>","content":"..."},'
-    '{"op":"delete","target_id":"<uuid>","reason":"contradicted|superseded|stale|low-signal"}]\n'
-    "Rules:\n"
-    "- layer l2_project: facts tied to this specific project (repo, framework, port, paths, conventions). "
-    "layer l3_global: durable user habits/facts valid across projects.\n"
-    "- memory_type: classify honestly (preference for habits, fact for facts, summary for session summaries).\n"
-    "- content: 1..500 chars, a single concise statement. Never store full secrets, tokens, passwords or API keys (a masked prefix at most).\n"
-    "- Prefer update/delete over add when existing memory is contradicted or superseded; do not re-add what already exists.\n"
-    "- NEVER extract facts from hypothetical, example, or counterfactual scenarios posed in the directive "
-    "(e.g. 'an employee has taken 13 sick days', 'suppose the limit changes to 45 days'). Only statements the "
-    "user makes about themselves, their preferences, or durable project facts count; scenario numbers are not the user's facts.\n"
-    "- User identity facts (employer start date, department, role) and durable preferences are l3_global "
-    "even when learned inside a project; reserve l2_project for facts about the project itself.\n"
-    "- If nothing durable should change, return []."
+    load_prompt("memory_consolidator_system.txt")
 )
 
 

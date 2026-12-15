@@ -23,6 +23,8 @@ from app.config.settings import settings
 from app.core.database import SessionLocal
 from app.core.langfuse_tracing import get_langfuse_callback
 from app.core.llm.pricing import estimate_cost_usd
+from app.core.llm.usage_tracking import TokenUsageCollector, token_usage_scope
+from app.services.llm.usage_ledger import persist_usage_records
 from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
 from app.models.chat_session import ChatSession
@@ -92,6 +94,27 @@ from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
 
+
+def _resolve_citation_mode(requested: str | None) -> str:
+    """Resolve one turn's citation mode (slice F).
+
+    Priority, highest first: (1) the explicit per-turn request field,
+    (2) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
+    ``"verified"`` opts in, strange values count as ``"off"``).
+    Anything else (including None) falls back to that setting.
+
+    The backend never parses a ``/cite`` (or any) textual command prefix
+    out of the user message — the frontend strips commands/toggles and
+    sends this structured field on every turn. Session stickiness is
+    therefore a frontend concern by design in this slice: there is no
+    backend session mode and no DB column for it.
+    """
+    if isinstance(requested, str):
+        normalized = requested.strip().lower()
+        if normalized in {"off", "verified"}:
+            return normalized
+    default = str(getattr(settings, "CITATION_MODE_DEFAULT", "off") or "")
+    return "verified" if default.strip().lower() == "verified" else "off"
 
 
 def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
@@ -699,6 +722,7 @@ class ChatStreamService:
                 response_language=response_language,
                 llm_key_id=effective_key_id,
                 reasoning_effort=payload.reasoning_effort,
+                citation_mode=_resolve_citation_mode(payload.citation_mode),
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -968,6 +992,9 @@ class ChatStreamService:
         heartbeat_task = asyncio.create_task(
             self._heartbeat_run(attachment.run_id)
         )
+        _collector = TokenUsageCollector()
+        _scope_cm = token_usage_scope(_collector)
+        _scope_cm.__enter__()
         try:
             async for event in self._stream_events_inner(prepared, never_disconnected):
                 if attachment.base_id is None:
@@ -991,6 +1018,16 @@ class ChatStreamService:
                     "Chat stream producer failed run_id=%s", attachment.run_id
                 )
         finally:
+            try:
+                await persist_usage_records(
+                    [dict(vars(record)) for record in _collector.records],
+                    run_id=prepared.run_id,
+                    session_id=prepared.session_id,
+                    user_id=prepared.user_id,
+                    project_id=prepared.project_id,
+                )
+            finally:
+                _scope_cm.__exit__(None, None, None)
             heartbeat_task.cancel()
             try:
                 await flush_pending()
@@ -1606,9 +1643,20 @@ class ChatStreamService:
         else:
             directive_text = "Analyze project sources"
 
+        # Slice F: prepare_stream attaches the resolved mode to Prepared.
+        # It is recorded in the run values below for observability/debug
+        # (no new SSE event schema). Direct Prepared constructions leave
+        # it None; pipeline/loop treat that like a missing key (legacy
+        # verified behaviour) for compat.
+        citation_mode = (
+            _resolve_citation_mode(prepared.citation_mode)
+            if prepared.citation_mode is not None
+            else None
+        )
         initial_state = {
             "task_id": str(prepared.sac_task_id or prepared.run_id),
             "directive": directive_text,
+            "citation_mode": citation_mode,
             "conversation_history": prepared.conversation_history or [],
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []
@@ -1906,9 +1954,16 @@ class ChatStreamService:
             total_tokens_native = int(
                 run_state.values.get("total_tokens", 0) or 0
             )
-            if total_tokens_native:
+            _token_usage = run_state.values.get("token_usage") or {}
+            _usage_input = int(_token_usage.get("input_tokens") or 0)
+            _usage_output = int(_token_usage.get("output_tokens") or 0)
+            _usage_cached = int(_token_usage.get("cached_tokens") or 0)
+            prompt_tokens_done = _usage_input or total_tokens_native
+            completion_tokens_done = _usage_output
+            total_tokens_done = (_usage_input + _usage_output) or total_tokens_native
+            if total_tokens_done:
                 usage_accumulator.record(
-                    "native-run", total_tokens_native, 0
+                    "native-run", total_tokens_done, 0
                 )
             settled = True
             elapsed_sec = time.perf_counter() - started_at
@@ -1917,8 +1972,8 @@ class ChatStreamService:
                     self.outcome.mark_completed,
                     prepared,
                     final_answer,
-                    total_tokens_native,
-                    0,
+                    prompt_tokens_done,
+                    completion_tokens_done,
                     started_at,
                     time.perf_counter(),
                     citation_evidence=run_state.synthesis.validated_evidence,
@@ -1936,9 +1991,12 @@ class ChatStreamService:
                             "message_id": str(prepared.assistant_message_id),
                             "content": final_answer,
                             "citations": run_state.synthesis.citations,
-                            "prompt_tokens": total_tokens_native,
-                            "completion_tokens": 0,
-                            "total_tokens": total_tokens_native,
+                            "prompt_tokens": prompt_tokens_done,
+                            "completion_tokens": completion_tokens_done,
+                            "total_tokens": total_tokens_done,
+                            "cached_tokens": _usage_cached,
+                            "cache_hit_rate": float(_token_usage.get("cache_hit_rate") or 0.0),
+                            "token_usage_by_node": _token_usage.get("by_node") or {},
                             "duration_ms": int(elapsed_sec * 1000),
                             "tps": 0,
                             "produced_files": [],
@@ -1956,8 +2014,10 @@ class ChatStreamService:
             )
             # Only fully supported answers enter the cache: partially
             # supported / filtered / refusal answers must never replay.
+            # Slice F: unverified ("off") answers must never enter the cache.
             if (
-                prepared.query_hash
+                citation_mode == "verified"
+                and prepared.query_hash
                 and run_state.synthesis.citations
                 and final_answer.strip()
                 and should_cache_answer(overall_status, final_answer)

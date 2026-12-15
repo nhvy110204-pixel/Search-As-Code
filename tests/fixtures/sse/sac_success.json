@@ -174,6 +174,8 @@
     },
     "message.done": {
       "keys": [
+        "cache_hit_rate",
+        "cached_tokens",
         "citations",
         "completion_tokens",
         "content",
@@ -184,10 +186,13 @@
         "produced_files",
         "prompt_tokens",
         "stage_timings_ms",
+        "token_usage_by_node",
         "total_tokens",
         "tps"
       ],
       "values": {
+        "cache_hit_rate": 0.0,
+        "cached_tokens": 0,
         "citations": [
           {
             "asset_type": "text",
@@ -225,6 +230,7 @@
           "sac_final_state_load": "<volatile>",
           "sac_response_persistence": "<volatile>"
         },
+        "token_usage_by_node": {},
         "total_tokens": "<volatile>",
         "tps": "<volatile>"
       }

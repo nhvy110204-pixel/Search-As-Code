@@ -154,6 +154,13 @@ class Settings(BaseSettings):
     AGENT_TOOLS_ENABLED: bool = True
     AGENT_TOOL_CALLING_ENABLED: bool = False
     AGENT_FACET_PIPELINE_ENABLED: bool = False
+    # Lát E fast-path: skip the reasoner loop entirely when the facet
+    # pipeline is on and the planner already seeded facets into state.
+    AGENT_FAST_PATH_ENABLED: bool = False
+    # Lát F: default citation mode when the client sends none. "off" skips
+    # the LLM citation-verify/retry loop (pure-code checkers still run);
+    # "verified" restores the full verify+retry behaviour.
+    CITATION_MODE_DEFAULT: str = "off"
     AGENT_MODES_ENABLED: list[str] = ["normal"]
     AGENT_DEFAULT_MODE: str = "normal"
     TOOL_MAX_PARALLEL_CALLS: int = 8
@@ -351,6 +358,14 @@ class Settings(BaseSettings):
                 return [str(item).strip().lower() for item in parsed if str(item).strip()]
             return [item.strip().lower() for item in text.split(",") if item.strip()]
         return value
+
+    @field_validator("CITATION_MODE_DEFAULT", mode="before")
+    @classmethod
+    def _normalize_citation_mode_default(cls, value):
+        """Soft-validate: only "verified" opts in, anything else is "off"."""
+        if isinstance(value, str) and value.strip().lower() == "verified":
+            return "verified"
+        return "off"
 
     @field_validator("PLATFORM_FALLBACK_ROUTES", mode="before")
     @classmethod

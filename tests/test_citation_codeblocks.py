@@ -117,6 +117,60 @@ def test_table_row_without_marker_sources_keeps_old_atomic_behaviour():
     assert "12 ngày trong một năm" not in cleaned
 
 
+def test_uncited_factual_sentences_ignores_structural_headings():
+    # Regression (salary/KPI browser test): drafts now open each part with
+    # a markdown heading; headings are labels, not factual claims, and must
+    # not be flagged as uncited (that rejected otherwise-supported drafts).
+    answer = (
+        "## Lương cơ bản tháng này\n"
+        "Nhân viên thuộc ngạch B có lương cơ bản là **20.000.000 đồng/tháng** "
+        "và được cộng hệ số thâm niên **10%** [1].\n\n"
+        "## Tiền thưởng KPI tháng này\n"
+        "Tiền thưởng KPI là 150% lương cơ bản [2].\n\n"
+        "## Tổng thu nhập tháng này\n"
+        "**Tổng thu nhập:**\n"
+        "Tổng thu nhập là 22.000.000 + 33.000.000 = 55.000.000 đồng [1], [2]."
+    )
+    assert _uncited_factual_sentences(answer) == []
+
+
+def test_uncited_factual_sentences_ignores_equation_lines():
+    # Regression (salary/KPI browser test): derived-amount equations are
+    # arithmetic restatements of already-cited premises, not new claims.
+    answer = (
+        "## Lương cơ bản tháng này\n"
+        "Nhân viên thuộc ngạch B có lương cơ bản là **20.000.000 đồng/tháng** [1]. "
+        "20.000.000 + (10% x 20.000.000) = 20.000.000 + 2.000.000 = **22.000.000 đồng**.\n"
+        "150% x 22.000.000 = 33.000.000 đồng.\n"
+        "22.000.000 + 33.000.000 = 55.000.000 đồng."
+    )
+    assert _uncited_factual_sentences(answer) == []
+
+
+def test_uncited_paragraph_with_trailing_citation_passes():
+    answer = (
+        "## Lương cơ bản tháng này\n"
+        "Nhân viên thuộc ngạch B có lương cơ bản là 20.000.000 đồng/tháng. "
+        "Với thâm niên 6 năm, nhân viên được cộng thêm hệ số thâm niên 10% "
+        "nên lương cơ bản tháng này là 22.000.000 đồng [1]."
+    )
+    assert _uncited_factual_sentences(answer) == []
+    # Same paragraph with no marker anywhere still flags its sentences.
+    uncited = _uncited_factual_sentences(answer.replace(" [1]", ""))
+    assert uncited
+
+
+def test_uncited_factual_sentences_still_flags_uncited_claim_under_heading():
+    answer = (
+        "## Lương cơ bản tháng này\n"
+        "Nhân viên thuộc ngạch B có lương cơ bản là 99.000.000 đồng mỗi tháng "
+        "theo bảng lương hiện hành của công ty."
+    )
+    uncited = _uncited_factual_sentences(answer)
+    assert len(uncited) == 1
+    assert "99.000.000" in uncited[0]
+
+
 def test_missing_answer_facets_general_comparison_does_not_require_legal_articles():
     directive = "So sánh các kiểu dữ liệu cơ bản trong Python Programming.pdf"
     answer = (

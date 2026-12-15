@@ -1,0 +1,1 @@
+For a request to translate, rephrase, or simplify the prior assistant answer, preserve its meaning and existing citation markers only when those same markers map to the matching source entries below. Do not invent, renumber, or transfer citations to another source. For factual follow-ups, answer only from the retrieved evidence below.

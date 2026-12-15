@@ -385,6 +385,13 @@ def test_parse_json_action_and_native_support_flag():
     assert parse_json_action("```json\n{\"done\": true}\n```") == {"done": True}
     assert parse_json_action("no json here") is None
     assert gateway_supports_native_tool_calling(_FakeGateway(), _FakePrepared()) is False
+    # The real prepared-call contract now carries tools -> native supported.
+    from app.core.llm.types import LLMRouteConfig, PreparedLLMCall
+
+    prepared = PreparedLLMCall(
+        route=LLMRouteConfig(provider="openai", model="gpt-4o-mini", api_key="k")
+    )
+    assert gateway_supports_native_tool_calling(_FakeGateway(), prepared) is True
 
 
 @pytest.mark.anyio
@@ -423,6 +430,67 @@ async def test_tool_calling_turn_executes_via_registry_with_audit():
 
 
 @pytest.mark.anyio
+async def test_tool_calling_turn_prefers_native_tool_calls_and_passes_tools():
+    registry = build_default_registry()
+    seen_args = {}
+
+    async def _fake_query(ctx, args):
+        seen_args.update(args.model_dump())
+        return ToolResult(content="native hit content")
+
+    definition = registry.get("retrieval.query")
+    registry.register(ToolDefinition(
+        name=definition.name, description=definition.description, args_model=definition.args_model,
+        handler=_fake_query, concurrency_safe=True,
+    ))
+
+    class _GWNative:
+        async def stream(self, prepared, messages):
+            # Native chunks win over whatever text the model also emitted;
+            # adapters emit completed calls on the finishing chunk.
+            yield SimpleNamespace(delta_text="", tool_calls=())
+            yield SimpleNamespace(
+                delta_text="",
+                tool_calls=(
+                    {
+                        # Provider-native: the model answers with the wire
+                        # name from the schema (underscores); the host must
+                        # resolve it back to the canonical catalog name.
+                        "index": 0, "id": "call-1", "name": "retrieval_query",
+                        "arguments": '{"query": "leave"}',
+                    },
+                ),
+            )
+
+    captured_tools = {}
+
+    def _resolver(cfg, caller, tools=None):
+        captured_tools["tools"] = tools
+        return _GWNative(), _FakePrepared()
+
+    from langchain_core.messages import SystemMessage
+
+    state = {
+        "messages": [SystemMessage(content="sys")], "directive": "leave?",
+        "project_id": str(uuid.uuid4()), "user_id": str(uuid.uuid4()),
+        "task_id": str(uuid.uuid4()), "current_turn": 0, "turns": [],
+        "selected_evidence": [], "history_evidence": [],
+    }
+    update = await run_tool_calling_turn(
+        state, {"configurable": {}}, registry=registry,
+        gateway_resolver=_resolver,
+    )
+    assert update["_tool_result"]["success"] is True
+    assert seen_args.get("query") == "leave"
+    assert any(r["tool_name"] == "retrieval.query" and r["status"] == "completed" for r in _AuditFake.rows)
+    # Mounted schemas travelled through the prepare path as neutral tools,
+    # with provider-safe wire names (dots rejected by tool-name patterns).
+    names = [t["function"]["name"] for t in captured_tools["tools"]]
+    assert "retrieval_query" in names
+    assert "retrieval.query" not in names
+
+
+@pytest.mark.anyio
 async def test_tool_calling_blocks_unmounted_and_sandbox_passthrough():
     registry = build_default_registry()
 
@@ -454,6 +522,232 @@ async def test_tool_calling_blocks_unmounted_and_sandbox_passthrough():
         gateway_resolver=lambda cfg, caller: (_GWSandbox(), _FakePrepared()),
     )
     assert sandbox["_pending_code"] == "print(1)"
+
+
+def _swap_handler(registry, name, handler):
+    definition = registry.get(name)
+    registry.register(ToolDefinition(
+        name=definition.name, description=definition.description, args_model=definition.args_model,
+        handler=handler, concurrency_safe=definition.concurrency_safe,
+    ))
+
+
+def _tc_state():
+    from langchain_core.messages import SystemMessage
+
+    return {
+        "messages": [SystemMessage(content="sys")], "directive": "leave?",
+        "project_id": str(uuid.uuid4()), "user_id": str(uuid.uuid4()),
+        "task_id": str(uuid.uuid4()), "current_turn": 0, "turns": [],
+        "selected_evidence": [], "history_evidence": [],
+    }
+
+
+class _MultiCallGateway:
+    """Fake gateway emitting a fixed set of completed native calls."""
+
+    def __init__(self, calls, captured=None):
+        self.calls = calls
+        self.captured = captured if captured is not None else {}
+
+    async def stream(self, prepared, messages):
+        self.captured["messages"] = messages
+        yield SimpleNamespace(delta_text="", tool_calls=tuple(self.calls))
+
+
+class _MultiCallGatewayNative(_MultiCallGateway):
+    """Same fake, but ``complete`` advertises the tools= channel."""
+
+    async def complete(self, prepared, messages, tools=None):
+        raise NotImplementedError
+
+
+@pytest.mark.anyio
+async def test_tool_calling_turn_executes_two_native_calls_in_order():
+    from langchain_core.messages import ToolMessage
+
+    registry = build_default_registry()
+    ran: list[str] = []
+
+    async def _fake_query(ctx, args):
+        ran.append("retrieval.query")
+        return ToolResult(content="hit-result-A")
+
+    async def _fake_facets(ctx, args):
+        ran.append("facets.check")
+        return ToolResult(content="facet-result-B")
+
+    _swap_handler(registry, "retrieval.query", _fake_query)
+    _swap_handler(registry, "facets.check", _fake_facets)
+
+    gateway = _MultiCallGateway([
+        {"index": 0, "id": "call-1", "name": "retrieval_query", "arguments": '{"query": "leave"}'},
+        {"index": 1, "id": "call-2", "name": "facets_check", "arguments": '{"facets": ["leave"], "hits": []}'},
+    ])
+    update = await run_tool_calling_turn(
+        _tc_state(), {"configurable": {}}, registry=registry,
+        gateway_resolver=lambda cfg, caller: (gateway, _FakePrepared()),
+    )
+
+    # Both calls ran through the registry: one audit row each, completed.
+    assert sorted(ran) == ["facets.check", "retrieval.query"]
+    audit_names = sorted(r["tool_name"] for r in _AuditFake.rows)
+    assert audit_names == ["facets.check", "retrieval.query"]
+    assert all(r["status"] == "completed" for r in _AuditFake.rows)
+    # Native path drops the fake completion-signal pending code.
+    assert update["_pending_code"] is None
+    # _tool_result mirrors the first call; _tool_results carries both.
+    assert update["_tool_result"]["success"] is True
+    assert "hit-result-A" in str(update["_tool_result"]["content"])
+    assert len(update["_tool_results"]) == 2
+    assert all(r["success"] is True for r in update["_tool_results"])
+    assert "facet-result-B" in str(update["_tool_results"][1]["content"])
+    # One ToolMessage per call, back in call order with ids intact.
+    messages = update["messages"]
+    assert all(isinstance(m, ToolMessage) for m in messages)
+    assert [m.tool_call_id for m in messages] == ["call-1", "call-2"]
+    assert "hit-result-A" in messages[0].content
+    assert "facet-result-B" in messages[1].content
+
+
+@pytest.mark.anyio
+async def test_tool_calling_turn_sandbox_in_batch_is_exclusive_barrier():
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    registry = build_default_registry()
+    ran: list[str] = []
+
+    async def _fake_query(ctx, args):
+        ran.append("retrieval.query")
+        return ToolResult(content="hit-result-A")
+
+    async def _fake_facets(ctx, args):
+        ran.append("facets.check")
+        return ToolResult(content="facet-result-B")
+
+    async def _fake_sandbox(ctx, args):
+        ran.append("sandbox.exec")
+        return ToolResult(content="sandbox-stdout")
+
+    _swap_handler(registry, "retrieval.query", _fake_query)
+    _swap_handler(registry, "facets.check", _fake_facets)
+    _swap_handler(registry, "sandbox.exec", _fake_sandbox)
+
+    gateway = _MultiCallGateway([
+        {"index": 0, "id": "call-1", "name": "retrieval_query", "arguments": '{"query": "leave"}'},
+        {"index": 1, "id": "call-2", "name": "sandbox_exec", "arguments": '{"code": "print(1)"}'},
+        {"index": 2, "id": "call-3", "name": "facets_check", "arguments": '{"facets": ["leave"], "hits": []}'},
+    ])
+    update = await run_tool_calling_turn(
+        _tc_state(), {"configurable": {}}, registry=registry,
+        gateway_resolver=lambda cfg, caller: (gateway, _FakePrepared()),
+    )
+
+    # Barrier: the pre-sandbox call ran now; sandbox itself is deferred
+    # to the sandbox loop (legacy _pending_code branch, never through the
+    # registry); the post-barrier call is stubbed, not run early.
+    assert update["_pending_code"] == "print(1)"
+    assert ran == ["retrieval.query"]
+    assert [r["tool_name"] for r in _AuditFake.rows] == ["retrieval.query"]
+
+    results = update["_tool_results"]
+    assert len(results) == 3
+    assert results[0]["success"] is True
+    assert results[1]["metadata"]["sandbox_pending"] is True
+    assert results[2]["success"] is False
+    assert results[2]["metadata"]["reason"] == "sandbox_barrier"
+    assert update["_tool_result"] == results[0]
+
+    messages = update["messages"]
+    assert isinstance(messages[0], ToolMessage) and messages[0].tool_call_id == "call-1"
+    assert isinstance(messages[1], AIMessage)
+    assert "Executing sandbox.exec" in messages[1].content
+    assert isinstance(messages[2], ToolMessage) and messages[2].tool_call_id == "call-3"
+    assert "exclusive barrier" in messages[2].content
+
+
+@pytest.mark.anyio
+async def test_tool_calling_turn_unmounted_call_stubbed_valid_call_still_runs():
+    from langchain_core.messages import ToolMessage
+
+    registry = build_default_registry()
+    ran: list[str] = []
+
+    async def _fake_query(ctx, args):
+        ran.append("retrieval.query")
+        return ToolResult(content="hit-result-A")
+
+    _swap_handler(registry, "retrieval.query", _fake_query)
+
+    gateway = _MultiCallGateway([
+        # facet.plan is pipeline-only: never model-visible/mounted.
+        {"index": 0, "id": "call-1", "name": "facet_plan", "arguments": '{"directive": "x"}'},
+        {"index": 1, "id": "call-2", "name": "retrieval_query", "arguments": '{"query": "leave"}'},
+    ])
+    update = await run_tool_calling_turn(
+        _tc_state(), {"configurable": {}}, registry=registry,
+        gateway_resolver=lambda cfg, caller: (gateway, _FakePrepared()),
+    )
+
+    assert ran == ["retrieval.query"]
+    assert [r["tool_name"] for r in _AuditFake.rows] == ["retrieval.query"]
+    assert update["_pending_code"] is None
+
+    results = update["_tool_results"]
+    assert len(results) == 2
+    assert results[0]["success"] is False
+    assert results[0]["metadata"]["error_type"] == "NotMounted"
+    assert "not mounted" in str(results[0]["content"])
+    assert results[1]["success"] is True
+    # Back-compat key mirrors the FIRST call (here: the stub).
+    assert update["_tool_result"] == results[0]
+
+    messages = update["messages"]
+    assert all(isinstance(m, ToolMessage) for m in messages)
+    assert [m.tool_call_id for m in messages] == ["call-1", "call-2"]
+    assert "not mounted" in messages[0].content
+    assert "hit-result-A" in messages[1].content
+
+
+@pytest.mark.anyio
+async def test_tool_calling_turn_native_instruction_omits_schemas_fallback_keeps_them():
+    registry = build_default_registry()
+
+    async def _fake_query(ctx, args):
+        return ToolResult(content="hit-result-A")
+
+    _swap_handler(registry, "retrieval.query", _fake_query)
+    calls = [
+        {"index": 0, "id": "call-1", "name": "retrieval_query", "arguments": '{"query": "leave"}'},
+    ]
+
+    # Native-capable gateway: schemas only via tools=, prompt keeps
+    # hints + canonical names + wire-name note.
+    captured_native: dict = {}
+    native_gateway = _MultiCallGatewayNative(calls, captured_native)
+    await run_tool_calling_turn(
+        _tc_state(), {}, registry=registry,
+        gateway_resolver=lambda cfg, caller, tools=None: (native_gateway, _FakePrepared()),
+    )
+    human_native = str(captured_native["messages"][1].content)
+    assert "Mounted tools (schemas):" not in human_native
+    assert '"parameters"' not in human_native
+    assert "Tool guidance:" in human_native
+    assert "Mounted tool names:" in human_native
+    assert "retrieval.query" in human_native
+    assert "retrieval_fanout" in human_native  # wire-name note kept
+
+    # Legacy fake gateway (no tools channel): reduced schemas stay in
+    # the prompt so the JSON fallback remains usable.
+    captured_legacy: dict = {}
+    legacy_gateway = _MultiCallGateway(calls, captured_legacy)
+    await run_tool_calling_turn(
+        _tc_state(), {}, registry=registry,
+        gateway_resolver=lambda cfg, caller: (legacy_gateway, _FakePrepared()),
+    )
+    human_legacy = str(captured_legacy["messages"][1].content)
+    assert "Mounted tools (schemas):" in human_legacy
+    assert "retrieval_query" in human_legacy
 
 
 @pytest.mark.anyio

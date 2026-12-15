@@ -13,6 +13,7 @@ from app.services.agent.runtime.db import run_db_task
 from app.shared.text_content import sanitize_user_facing_content
 from app.models.document import Document
 from app.services.agent.steps.agent_state import AgentState
+from app.services.agent.prompts import load_prompt
 from app.shared.enums import CitationValidationStatus, StopReason
 from app.guardrails.alignment import build_proactive_refusal
 from app.services.llm.gateway import prepare_gateway_call
@@ -104,12 +105,7 @@ async def _finalize_compute_answer(
             config, stream=True, caller="agent.finalizer"
         )
         system_prompt = (
-            "You are a helpful assistant. The user's question was answered by executing "
-            "Python code in a sandbox over input data taken from the question or the "
-            "conversation. Answer using ONLY the execution output below. Every number "
-            "in your answer must appear verbatim in that output. Do NOT add citation "
-            "markers like [1]. Do NOT invent or adjust values. Present the result "
-            "clearly and concisely.\n"
+            load_prompt("finalizer_compute_system.txt")
             + response_language_instruction(response_language)
         )
         if feedback:
@@ -409,47 +405,10 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             else ""
         )
         history_instruction = (
-            "For a request to translate, rephrase, or simplify the prior assistant answer, "
-            "preserve its meaning and existing citation markers only when those same markers map to "
-            "the matching source entries below. Do not invent, renumber, or transfer citations to another source. "
-            "For factual follow-ups, answer only from the retrieved evidence below.\n"
+            load_prompt("finalizer_history.txt")
         )
         evidence_discipline = (
-            "Completeness: Before drafting, split every compound question into all separately answerable "
-            "facets, including details joined by commas, 'and/or', or semicolons. Answer each facet in the "
-            "order asked, even when the answer is that the retrieved text does not specify it. For questions "
-            "about a person, steps, a deadline, a specific sanction, a comparison, or a page, address each "
-            "one explicitly. Never copy a question as an answer heading, leave a numbered item empty, or "
-            "silently omit a requested facet. For comparisons, describe each side separately and cite the "
-            "matching excerpt for each side; if one side was not retrieved, say so instead of inferring it. "
-            "Evidence discipline: Keep definitions, prohibited conduct, procedures, sanctions, time limits, "
-            "and exceptions distinct. Never label prohibited conduct as disciplinary forms or penalties; "
-            "name a sanction only when the evidence names that sanction. A list of prohibited conduct does not establish a particular penalty. "
-            "When asked whether a procedure is complete, distinguish a list of required topics from actual steps, "
-            "responsible people, and deadlines; a heading or blank field does not supply those details. "
-            "Do not infer an exception by reversing a rule that does apply. Do not use legal "
-            "or general knowledge unless asked. A nearby excerpt does not prove that the document omits a rule: "
-            "for a missing detail, say only that the retrieved passages do not specify it, unless the evidence "
-            "shows the relevant field is blank or covers the full applicable section. Never attach an unrelated "
-            "page citation to a missing-detail statement. If the retrieved evidence cannot establish document-wide "
-            "absence, explicitly say that the detail was not found in the retrieved passages and avoid claiming "
-            "that the full document omits it. State an article number only when the cited excerpt shows that number "
-            "as the heading for the same rule; if an excerpt is a continuation or nearby section, name the page only. "
-            "A citation marker such as [2] identifies the evidence entry, never the PDF page number. Copy markers "
-            "exactly from the evidence list. Write article numbers as plain text ('Điều 21'), never in brackets; "
-            "bracketed numbers are reserved for citation markers. Write page numbers as plain text "
-            "(for example, 'trang 13'), never [13]. "
-            "Entries can share a page but contain different articles: match each claim to the entry whose excerpt "
-            "shows the same article heading and topic, not merely the same page. If a claim names a page, it must "
-            "match the Page value of its cited entry. Claims about different article headings need their own matching "
-            "citations. "
-            "Derived and hypothetical conclusions: when a conclusion is derived from cited premises or is an "
-            "explicit hypothetical ('nếu...', 'giả sử...', 'suppose/if ...'), state the premises with their "
-            "citations in the same sentence and open with an explicit hypothetical frame; never present a "
-            "hypothetical conclusion as a fact stated by the document. When restating or rephrasing a prior "
-            "assistant answer, keep the citations that supported the original claim. "
-            "For a numbered sub-question, put its answer in one concise sentence. For a multi-item list, either "
-            "cite each bullet or put one citation at the end of the complete list; keep all listed items in one block.\n"
+            load_prompt("finalizer_discipline.txt")
         )
         
         # Self-correction check: if unverified_claims exist, we prompt for correction
@@ -469,30 +428,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
                 else ""
             )
             system_prompt = (
-                "You are a helpful assistant. You previously generated an answer to the user's question, "
-                "but it contained invalid/fabricated citation markers or factual sentences without citations.\n"
-                "Your task is to rewrite the answer. Preserve the previous draft's structure: keep each table row "
-                "and numbered item on its own line with its numbers unchanged; only replace invalid markers with "
-                "correct ones from the evidence list and add the missing citation to rows that lacked one. "
-                "Do not merge rows, move numbers between rows, or recompute values while repairing. "
-                "Ensure that EVERY factual claim has a valid citation from "
-                "the list below (e.g. [1], [2]). Do NOT use or fabricate any other citations. Do NOT cite sources "
-                "that do not support the claim. Rewrite the full answer from scratch using the original question "
-                "as a checklist. Answer every separately requested detail, including who, steps, deadlines, "
-                "sanctions, comparisons, and page numbers where asked. Retain supported parts "
-                "with citations and explicitly mark unsupported parts as not specified in the retrieved evidence. "
-                "For a numbered or lettered request, mirror every requested label in order and never omit a part. "
-                "For a natural-language compound request, split it into atomic facets and address each in order. "
-                "Never copy the question as an answer heading or leave an empty numbered item. Do not abstain "
-                "from the whole answer when some parts are supported. Use one factual claim per "
-                "sentence, put its citation at that sentence's end, and cite only the evidence entry whose excerpt "
-                "directly supports it. When a conclusion combines inputs from two excerpts, cite BOTH markers at that sentence's end. "
-                "Cite factual introductions and conclusions too; do not let a heading classify a list unless its "
-                "citation supports that classification. When the source says 'prohibited acts', call them prohibited "
-                "acts, not disciplinary forms or penalties. Remove any claim the sources do not establish. "
-                "If a citation is unsupported because its excerpt is for a different article or page, replace it only "
-                "with an allowed marker whose excerpt shows the exact article and topic; do not reuse a source merely "
-                "because it is on the same PDF page.\n"
+                load_prompt("finalizer_repair_system.txt")
                 + response_language_instruction(response_language)
                 + evidence_discipline
                 + history_instruction
@@ -507,26 +443,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             )
         else:
             system_prompt = (
-                "You are a helpful assistant. Generate a clear answer to the user's question "
-                "based ONLY on the provided evidence. Cite sources using markdown format like [1], [2]. "
-                "Every factual claim must include a citation. Do not mention or use any other external facts "
-                "not found in the evidence. For multi-part questions, answer each part separately. When evidence "
-                "supports some parts but not others, provide the supported answers with citations and state which "
-                "parts are not specified in the retrieved evidence; do not refuse the whole response. Mirror every "
-                "numbered or lettered label from the question in order; never omit a part. For natural-language "
-                "compound questions, split every separately asked detail into its own answer, including details "
-                "joined by commas, conjunctions, or semicolons. Answer who, steps, deadlines, sanctions, comparisons, "
-                "and page-number requests explicitly when present. Never copy a question as an answer heading, "
-                "leave an empty numbered item, or silently omit a facet. If the "
-                "document shows an unfilled template heading or placeholder, identify it as unfilled and cite that "
-                "page. Never infer a missing rule from general knowledge or cite a merely related page. Use one "
-                "factual claim per sentence, put the citation at that sentence's end, and cite only the evidence "
-                "entry whose excerpt directly supports it. When a conclusion combines inputs from two excerpts "
-                "(for example an allowance cap from one article plus days already used from the question), "
-                "cite BOTH markers at that sentence's end. Entries can share a page but contain different articles: "
-                "match each claim to the entry whose excerpt shows the same article heading and topic, not merely the "
-                "same page. If a claim names a page, it must match the Page value of its cited entry. Claims about "
-                "different article headings need their own matching citations.\n"
+                load_prompt("finalizer_system.txt")
                 + response_language_instruction(response_language)
                 + evidence_discipline
                 + history_instruction
