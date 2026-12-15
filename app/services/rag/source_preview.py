@@ -230,7 +230,13 @@ class SourcePreviewService:
         source = _source_bytes(document)
         self._validate_digest(document, source, source_digest)
         if document.mime_type != "application/pdf" and Path(document.file_name).suffix.lower() != ".pdf":
-            raise SourceAssetError("Page preview supports PDF documents only")
+            # Page-preview rendering is PDF-only, but citation *reference*
+            # validation is not: ownership and source digest were verified
+            # above, and the caller additionally matches the chunk row
+            # (page_index/crop/parser signature). Rejecting non-PDF sources
+            # here marked every .md/.txt/.docx citation INVALID_REFERENCE,
+            # which made those documents unanswerable.
+            return None
         try:
             with pymupdf.open(stream=source, filetype="pdf") as pdf:
                 if pdf.needs_pass:
