@@ -101,13 +101,41 @@ from app.shared.language import detect_response_language
 logger = logging.getLogger(__name__)
 
 
-def _resolve_citation_mode(requested: str | None, command=None) -> str:
-    """Resolve one turn's citation mode (slices F + G).
+def _user_turn_preferences(user: Any) -> dict[str, Any]:
+    """Slice-H preferences of an already-loaded user object (no DB read).
+
+    Falls back to empty preferences for legacy/fake user objects without
+    a ``metadata_`` mapping, so every existing caller keeps its behaviour.
+    """
+    from app.services.user.preferences_service import preferences_from_user
+
+    return preferences_from_user(user)
+
+
+def _resolve_turn_commands(command_ids, disabled_commands=()) -> list:
+    """Resolve command ids, dropping any the user disabled in settings.
+
+    A disabled command behaves exactly like an unknown/unavailable id:
+    it contributes no instruction, no citation hint and no exhaustive
+    flag to the turn.
+    """
+    disabled = {
+        str(cid).strip().lower()
+        for cid in (disabled_commands or ())
+        if isinstance(cid, str) and cid.strip()
+    }
+    return [d for d in resolve_commands(command_ids) if d.id not in disabled]
+
+
+def _resolve_citation_mode(requested: str | None, command=None, user_default=None) -> str:
+    """Resolve one turn's citation mode (slices F + G + H).
 
     Priority, highest first: (1) the explicit per-turn request field,
     (2) the resolved command's ``citation_mode`` suggestion (slice G;
     ``command`` may be a ``CommandDefinition`` or a command id string),
-    (3) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
+    (3) the user's stored ``citation_mode_default`` preference (slice H;
+    only ``"off"``/``"verified"`` count, ``None`` falls through),
+    (4) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
     ``"verified"`` opts in, strange values count as ``"off"``).
     Anything else falls back to that setting.
 
@@ -133,6 +161,10 @@ def _resolve_citation_mode(requested: str | None, command=None) -> str:
         suggestion = getattr(definition, "citation_mode", None)
     if isinstance(suggestion, str):
         normalized = suggestion.strip().lower()
+        if normalized in {"off", "verified"}:
+            return normalized
+    if isinstance(user_default, str):
+        normalized = user_default.strip().lower()
         if normalized in {"off", "verified"}:
             return normalized
     default = str(getattr(settings, "CITATION_MODE_DEFAULT", "off") or "")
@@ -733,10 +765,16 @@ class ChatStreamService:
         # set) resolve to no command rather than failing the turn.
         # Multi-command merge: `commands` list wins over the legacy single
         # `command`; resolve_commands dedupes in registry order.
+        # Slice H: commands the user disabled in settings are treated as
+        # if they were never sent, and the user's disabled tools +
+        # citation default ride along to the agent initial state.
+        _turn_preferences = _user_turn_preferences(user)
         _requested_command_ids = payload.commands or (
             [payload.command] if payload.command else []
         )
-        _command_definitions = resolve_commands(_requested_command_ids)
+        _command_definitions = _resolve_turn_commands(
+            _requested_command_ids, _turn_preferences["disabled_commands"]
+        )
         _command_definition = _command_definitions[0] if _command_definitions else None
 
         return self._attach_prepare_timings(
@@ -756,10 +794,15 @@ class ChatStreamService:
                 llm_key_id=effective_key_id,
                 reasoning_effort=payload.reasoning_effort,
                 citation_mode=_resolve_citation_mode(
-                    payload.citation_mode, _command_definitions
+                    payload.citation_mode,
+                    _command_definitions,
+                    user_default=_turn_preferences["citation_mode_default"],
                 ),
                 command=_command_definition.id if _command_definition else None,
                 commands=[d.id for d in _command_definitions],
+                disabled_tools=list(_turn_preferences["disabled_tools"]),
+                disabled_commands=list(_turn_preferences["disabled_commands"]),
+                citation_mode_default=_turn_preferences["citation_mode_default"],
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -1695,15 +1738,27 @@ class ChatStreamService:
         # Slice G: the command template travels as structured state
         # (instruction text + exhaustive flag), never parsed from the
         # message text. Unknown/unavailable ids resolve to no command.
-        _command_definitions = resolve_commands(
-            prepared.commands or ([prepared.command] if prepared.command else [])
+        # Slice H: re-filter against the turn's disabled commands so a
+        # Prepared built outside prepare_stream cannot smuggle a disabled
+        # command (or its instruction) into the agent state.
+        _disabled_commands = getattr(prepared, "disabled_commands", None) or []
+        _command_definitions = _resolve_turn_commands(
+            prepared.commands or ([prepared.command] if prepared.command else []),
+            _disabled_commands,
         )
         _command_definition = _command_definitions[0] if _command_definitions else None
         command_instruction = merge_command_instructions(_command_definitions)
         command_exhaustive = merge_command_exhaustive(_command_definitions)
+        _user_citation_default = getattr(prepared, "citation_mode_default", None)
         citation_mode = (
-            _resolve_citation_mode(prepared.citation_mode, _command_definitions)
-            if prepared.citation_mode is not None or _command_definitions
+            _resolve_citation_mode(
+                prepared.citation_mode,
+                _command_definitions,
+                user_default=_user_citation_default,
+            )
+            if prepared.citation_mode is not None
+            or _command_definitions
+            or _user_citation_default is not None
             else None
         )
         initial_state = {
@@ -1714,6 +1769,9 @@ class ChatStreamService:
             "commands": [d.id for d in _command_definitions],
             "command_instruction": command_instruction,
             "command_exhaustive": command_exhaustive,
+            # Slice H: consumed by tool_calling (model-visible mount only).
+            "disabled_tools": list(getattr(prepared, "disabled_tools", None) or []),
+            "disabled_commands": list(_disabled_commands),
             "conversation_history": prepared.conversation_history or [],
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []

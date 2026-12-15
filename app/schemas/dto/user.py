@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -100,3 +100,49 @@ class UserListResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True
     )
+
+
+# ------------------------------------------------------- slice H: preferences
+class ToolPreference(BaseModel):
+    id: str
+    name: str
+    description: str
+    available: bool
+    enabled: bool
+    unavailable_reason: str | None = None
+
+
+class CommandPreference(BaseModel):
+    id: str
+    label: str
+    detail: str
+    available: bool
+    enabled: bool
+
+
+class ModePreference(BaseModel):
+    id: str
+    label: str
+    available: bool
+    enabled: bool
+
+
+class UserPreferencesResponse(BaseModel):
+    tools: list[ToolPreference]
+    commands: list[CommandPreference]
+    modes: list[ModePreference]
+    citation_mode_default: Literal["off", "verified"] | None = None
+
+
+class UserPreferencesUpdate(BaseModel):
+    """Partial preferences update; only fields the client sends change.
+
+    ``citation_mode_default=None`` sent explicitly clears the user
+    default (falls back to the server setting); omit the field to keep
+    the stored value. An explicit empty ``disabled_*`` list re-enables
+    everything in that group.
+    """
+
+    disabled_tools: list[str] | None = None
+    disabled_commands: list[str] | None = None
+    citation_mode_default: Literal["off", "verified"] | None = None

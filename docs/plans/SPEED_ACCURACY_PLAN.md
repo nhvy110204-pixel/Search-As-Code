@@ -290,6 +290,26 @@ manifest, harness plugin command), không phải nhãn tĩnh phía client. Hư�
 - Lệnh mới đợt này: `/explain`, `/compare`, `/find` (exhaustive khi khớp ngưỡng), `/table` —
   đều là template chỉ thị bơm vào compose/finalizer qua tham số tường minh, không parse văn bản.
 
+## Lát H — Settings tabs: Tools / Commands / Modes (điều khiển thật, MCP khóa beta)
+
+Tab Tools hiện tại chỉ là bề mặt trang trí phía client (toggle cục bộ, MCP bịa).
+Ngược lại theo khuôn hai mẫu — DeepTutor: `/settings/tools` bật/tắt tool người dùng được dùng
+và readiness matrix khóa theo điều kiện sẵn sàng; harness: settings của plugin là nguồn sự thật
+thực thi ở backend — lát này biến ba tab thành điều khiển thật:
+
+- **Preferences là nguồn sự thật ở backend** (lưu trong `users.metadata_["preferences"]`):
+  `GET/PUT /api/v1/users/me/preferences` trả kèm catalog tool (kèm trạng thái sẵn sàng theo
+  cổng readiness), danh sách lệnh từ registry, danh sách mode từ ModeRegistry, và
+  `citation_mode_default` của người dùng. Thứ tự resolve citation trở thành:
+  trường tường minh > gợi ý của lệnh > preference người dùng > settings mặc định máy chủ.
+- **Tools**: toggle ghi vào `disabled_tools`; mount policy loại các tool model-callable
+  bị tắt khỏi bề mặt model thấy theo lượt (tool pipeline nội bộ không bị ảnh hưởng).
+  Tool chưa đủ điều kiện sẵn sàng (web chưa có key, chưa có skill) khóa kèm lý do.
+- **Commands**: toggle ghi vào `disabled_commands`; backend từ chối lệnh bị tắt khi resolve.
+- **Modes**: chỉ Normal dùng được; Plan/Deep Research khóa beta cho tới khi có mode thật.
+- **MCP**: chưa có adapter — mục MCP trong tab Tools khóa toàn bộ kèm nhãn beta,
+  không làm tab riêng cho tới khi có MCP engine.
+
 ## Thứ tự thực hiện
 
 Đợt 1 (song song): A (đo token), B (kiểm tra khoảng/toàn văn), C (song song tiền xử lý + tách xác định).

@@ -51,6 +51,10 @@ class ToolMountFlags:
     sandbox_enabled: bool = True
     facet_pipeline_enabled: bool = False
     agent_tools_enabled: bool = True
+    #: Slice H: canonical model-callable tool names the user disabled in
+    #: settings. Only the model-visible surface honours this;
+    #: ``compose_enabled_tools`` (the internal pipeline mount) ignores it.
+    disabled_tools: frozenset[str] = frozenset()
 
 
 def readiness_flags() -> dict[str, bool]:
@@ -134,10 +138,21 @@ def compose_enabled_tools(flags: ToolMountFlags) -> list[str]:
 
 
 def model_visible_tools(flags: ToolMountFlags) -> list[str]:
-    """Subset of mounted tools the model may call directly this turn."""
+    """Subset of mounted tools the model may call directly this turn.
+
+    Slice H: tools the user disabled in settings (canonical names in
+    ``flags.disabled_tools``) are removed from the model-visible surface
+    only; the internal pipeline mount (``compose_enabled_tools``) is
+    untouched, so planner/facet-seed batch calls keep working.
+    """
     if not flags.tool_calling_enabled:
         return []
-    return [name for name in compose_enabled_tools(flags) if name in MODEL_CALLABLE]
+    disabled = {str(name).strip() for name in (flags.disabled_tools or ()) if str(name).strip()}
+    return [
+        name
+        for name in compose_enabled_tools(flags)
+        if name in MODEL_CALLABLE and name not in disabled
+    ]
 
 
 def pipeline_tools(flags: ToolMountFlags) -> list[str]:

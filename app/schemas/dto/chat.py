@@ -92,6 +92,14 @@ class PreparedChatStream:
     # All resolved available command ids for this turn, in registry order
     # (multi-command merge); empty for no command / legacy constructors.
     commands: list[str] = field(default_factory=list)
+    # Slice H: the user's stored preferences that gate this turn — canonical
+    # tool names disabled in settings (removed from the model-visible mount
+    # in tool_calling; the internal pipeline mount is unaffected), command
+    # ids disabled in settings (treated as if never sent), and the user's
+    # citation-mode default (a resolve tier below the command hint).
+    disabled_tools: list[str] = field(default_factory=list)
+    disabled_commands: list[str] = field(default_factory=list)
+    citation_mode_default: str | None = None
     # Set only on the idempotent-resume path: the in-process attachment of
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None

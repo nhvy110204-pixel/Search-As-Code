@@ -382,6 +382,8 @@ async def run_tool_calling_turn(
         sandbox_enabled=True,
         facet_pipeline_enabled=bool(settings.AGENT_FACET_PIPELINE_ENABLED),
         agent_tools_enabled=True,
+        # Slice H: user-disabled tools leave the model-visible surface.
+        disabled_tools=frozenset(str(n) for n in (state.get("disabled_tools") or [])),
         **readiness_flags(),
     )
     mounted = model_visible_tools(flags)
