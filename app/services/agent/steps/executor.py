@@ -12,8 +12,11 @@ import os
 import time
 import uuid
 import logging
-from app.observability.metrics import SAC_TELEMETRY_ERRORS_TOTAL
+from app.config.settings import settings as _settings
+from app.core.utils import count_tokens
+from app.observability.metrics import MEMORY_SPILL_TOKENS_SAVED, SAC_TELEMETRY_ERRORS_TOTAL
 from app.observability.stage_timing import observe_chat_stage
+from app.services.agent.runtime.spill import SpillStore
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +206,9 @@ async def executor_node(state: AgentState) -> dict:
                 stderr=safe_stderr,
                 returncode=result.returncode,
             )
-        obs_content = _build_observation(observation_result, state_files, turn_num)
+        obs_content = _build_observation(
+            observation_result, state_files, turn_num, state_dir=state_dir
+        )
         observation_msg = HumanMessage(content=obs_content)
 
         last_error = safe_stderr[:500] if result.returncode != 0 else None
@@ -262,15 +267,59 @@ def _summarize_outcome(result) -> str:
     return lines[-1][:120] if lines else "OK (no output)"
 
 
-def _build_observation(result, state_files: list, turn_num: int) -> str:
+_SPILL_HEAD_CHARS = 1200
+_SPILL_TAIL_CHARS = 800
+
+
+def _spilled_stdout_section(result, state_dir: Path | None, turn_num: int) -> str | None:
+    """Offload oversized stdout to the run's spill store; ``None`` = keep legacy truncation."""
+    stdout = result.stdout or ""
+    if not _settings.MEMORY_SPILL_ENABLED or state_dir is None or not stdout:
+        return None
+    store = SpillStore(state_dir)
+    if not store.exceeds_threshold(stdout):
+        return None
+    try:
+        ref = store.store(stdout, turn=turn_num)
+    except Exception:
+        logger.warning("Failed to spill sandbox stdout turn=%s", turn_num, exc_info=True)
+        return None
+    if ref is None:
+        return None
+    head = stdout[:_SPILL_HEAD_CHARS]
+    tail = stdout[-_SPILL_TAIL_CHARS:] if len(stdout) > _SPILL_HEAD_CHARS else ""
+    try:
+        MEMORY_SPILL_TOKENS_SAVED.inc(
+            max(0, ref.total_tokens - count_tokens(head + tail))
+        )
+    except Exception:
+        pass
+    section = (
+        f"[SPILLED] stdout exceeded the spill threshold "
+        f"({ref.total_tokens} tokens, {ref.total_chars} chars). Full output was "
+        f"written to this run's spill store with locator '{ref.locator}'. "
+        f"Re-read slices with sdk.read_spill('{ref.locator}', offset_chars=<n>, "
+        f"limit_chars=<n>) (max 8000 chars per call); the locator is valid only "
+        f"until this run ends.\nHEAD:\n{head}"
+    )
+    if tail:
+        section += f"\nTAIL:\n{tail}"
+    return section
+
+
+def _build_observation(result, state_files: list, turn_num: int, state_dir: Path | None = None) -> str:
     status = "✓ Success" if result.returncode == 0 else "✗ Error"
+    spilled = _spilled_stdout_section(result, state_dir, turn_num)
+    stdout_section = spilled if spilled is not None else (
+        result.stdout[:3000] if result.stdout else "(empty)"
+    )
     return f"""
 === EXECUTION RESULT (Turn {turn_num}) ===
 Status: {status}
 Return code: {result.returncode}
 
 STDOUT:
-{result.stdout[:3000] if result.stdout else "(empty)"}
+{stdout_section}
 
 {f"STDERR:{chr(10)}{result.stderr[:1000]}" if result.stderr else ""}
 

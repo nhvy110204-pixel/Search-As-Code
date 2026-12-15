@@ -8,7 +8,8 @@ celery_app = Celery(
     backend=settings.CELERY_RESULT_BACKEND,
     include=[
         "app.tasks.ingestion_tasks",
-        "app.tasks.chat_tasks"  # Tách biệt tác vụ Chat và Cache
+        "app.tasks.chat_tasks",  # Tách biệt tác vụ Chat và Cache
+        "app.tasks.memory_tasks",
     ]
 )
 
@@ -24,6 +25,9 @@ celery_app.conf.update(
         "app.tasks.ingestion_tasks.reembed_failed_chunks": {"queue": settings.CELERY_INGESTION_QUEUE},
         "app.tasks.chat_tasks.save_semantic_cache": {"queue": settings.CELERY_INGESTION_QUEUE},
         "app.tasks.chat_tasks.cleanup_semantic_cache_orphans": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.memory_tasks.consolidate_user_memory_task": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.memory_tasks.resync_memory_vector_task": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.memory_tasks.purge_memory_events_task": {"queue": settings.CELERY_INGESTION_QUEUE},
     },
     
     # Định kỳ dọn dẹp vector mồ côi trên Qdrant hàng ngày (mỗi 24h)
@@ -31,6 +35,10 @@ celery_app.conf.update(
         "cleanup-semantic-cache-orphans": {
             "task": "app.tasks.chat_tasks.cleanup_semantic_cache_orphans",
             "schedule": 86400.0,  # 86400 giây = 24 giờ
+        },
+        "purge-memory-events": {
+            "task": "app.tasks.memory_tasks.purge_memory_events_task",
+            "schedule": 86400.0,
         }
     },
     

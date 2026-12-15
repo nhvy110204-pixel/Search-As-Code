@@ -1,11 +1,17 @@
+import logging
 from typing import Optional
 from uuid import UUID
 
 from app.models.user_preference import UserPreference
+from app.repositories.memory_event import MemoryEventRepository
 from app.repositories.user_preference import UserPreferenceRepository
 from app.schemas.dto.settings import SettingsResponse, SettingsUpdate
+from app.services.agent.memory_stamps import sanitize_stamp_label
 from app.services.core.base import BaseService
 from app.config.settings import settings
+from app.shared.enums import MemorySurface
+
+logger = logging.getLogger(__name__)
 
 
 class SettingsService(BaseService[UserPreference, dict, SettingsUpdate]):
@@ -41,5 +47,24 @@ class SettingsService(BaseService[UserPreference, dict, SettingsUpdate]):
         
         # Update the preference
         self.repo.update(pref, {"preferences": current_preferences})
-        
+
+        # L1 stamp (global, project_id NULL): changed keys only, never values.
+        # Savepoint-isolated + warning-only: a stamp failure must not fail
+        # the settings write.
+        changed_label = sanitize_stamp_label(
+            "updated preferences: " + ", ".join(sorted(update_data.keys()))
+            if update_data
+            else "updated preferences"
+        )
+        try:
+            with self.repo.db.begin_nested():
+                MemoryEventRepository(self.repo.db).create_stamp(
+                    UUID(str(user_id)),
+                    MemorySurface.PREFERENCE,
+                    changed_label,
+                    project_id=None,
+                )
+        except Exception:
+            logger.warning("Failed to record L1 preference stamp", exc_info=True)
+
         return SettingsResponse.model_validate(current_preferences)

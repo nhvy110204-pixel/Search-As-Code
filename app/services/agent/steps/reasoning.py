@@ -12,12 +12,40 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any, Optional
 
+from app.config.settings import settings
+from app.core.utils import count_tokens
+
+
+def _cap_text_to_tokens(text: str, max_tokens: int) -> str:
+    """Hard-cap ``text`` at ``max_tokens`` (tiktoken), preserving the tail."""
+    if max_tokens <= 0 or count_tokens(text) <= max_tokens:
+        return text
+    suffix = "\n[working memory truncated to fit the token budget]"
+    budget = max(1, max_tokens - count_tokens(suffix))
+    # Tokens are sub-linear in chars for most text; iterate a couple times.
+    cut = text
+    for _ in range(4):
+        over = count_tokens(cut) - budget
+        if over <= 0:
+            break
+        keep_chars = max(1, int(len(cut) * (budget / max(1, count_tokens(cut)))) - 16)
+        cut = cut[:keep_chars]
+    while count_tokens(cut) > budget and cut:
+        cut = cut[: max(1, int(len(cut) * 0.9))]
+    return cut + suffix
+
 
 def build_working_memory(state: Mapping[str, Any]) -> str:
     """
     Biên dịch tóm tắt ngắn gọn của trạng thái thực thi hiện tại.
     Ngăn chặn phình token bằng cách thay thế các bản ghi stdout/stderr đầy đủ
     bằng các tóm tắt hành động-kết quả và danh sách các file trạng thái có sẵn.
+
+    Token budget (M0): ``WORKING_MEMORY_MAX_TOKENS`` caps the whole emit.
+    History keeps the newest messages that fit its section budget; turn
+    summaries keep the last 3 turns in full detail and older turns as a
+    single outcome line (the selected-evidence / last-failed-code notices
+    below are always preserved).
     """
     current_turn = state.get("current_turn", 0)
     max_turns = state.get("max_turns", 10)
@@ -25,6 +53,9 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
     turn_summaries = state.get("turn_summaries", [])
     state_files = state.get("state_files", [])
     last_error = state.get("last_error")
+    max_tokens = int(settings.WORKING_MEMORY_MAX_TOKENS or 8000)
+    history_budget = max(400, int(max_tokens * 0.45))
+    summaries_budget = max(400, int(max_tokens * 0.30))
 
     memory_lines = [
         f"--- WORKING MEMORY (Turn {current_turn + 1}/{max_turns}) ---",
@@ -44,7 +75,22 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
         memory_lines.append(
             "\n--- PRIOR CONVERSATION (context only; not independent evidence) ---"
         )
-        for item in usable_history:
+        # Keep newest messages first within the history section budget.
+        kept: list[dict[str, Any]] = []
+        used = 0
+        for item in reversed(usable_history):
+            cost = count_tokens(item["content"]) + 4
+            if kept and used + cost > history_budget:
+                break
+            kept.append(item)
+            used += cost
+        kept.reverse()
+        omitted = len(usable_history) - len(kept)
+        if omitted > 0:
+            memory_lines.append(
+                f"[{omitted} earlier message(s) omitted from working memory to fit the token budget.]"
+            )
+        for item in kept:
             memory_lines.append(f"{item['role'].upper()}:")
             memory_lines.append(item["content"])
 
@@ -55,14 +101,35 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
 
     if turn_summaries:
         memory_lines.append("\nPrevious Turns History:")
-        for ts in turn_summaries:
-            memory_lines.append(f"  Turn {ts['turn']}:")
-            memory_lines.append(f"    Action: {ts['action']}")
-            memory_lines.append(f"    Outcome: {ts['outcome']}")
+        selected_turn = state.get("selected_evidence_turn")
+        detailed_from = max(0, len(turn_summaries) - 3)
+        summary_lines: list[str] = []
+        for idx, ts in enumerate(turn_summaries):
+            if idx >= detailed_from:
+                summary_lines.append(f"  Turn {ts['turn']}:")
+                summary_lines.append(f"    Action: {ts['action']}")
+                summary_lines.append(f"    Outcome: {ts['outcome']}")
+            else:
+                marker = (
+                    " (evidence selected from this turn)"
+                    if selected_turn is not None and ts.get("turn") == selected_turn
+                    else ""
+                )
+                summary_lines.append(f"  Turn {ts['turn']}: {ts['outcome']}{marker}")
+        # Drop oldest compressed lines first if the section is over budget.
+        while summary_lines and count_tokens("\n".join(summary_lines)) > summaries_budget:
+            summary_lines.pop(0)
+        memory_lines.extend(summary_lines)
+        if state.get("last_failed_code"):
+            memory_lines.append(
+                f"Last failed code (truncated): {str(state['last_failed_code'])[:500]}"
+            )
     else:
         memory_lines.append("\nNo previous turns executed yet. This is Turn 1.")
 
-    memory_lines.append(f"\nFiles currently in workspace (STATE_DIR): {state_files}")
+    memory_lines.append(
+        f"\nFiles currently in workspace (STATE_DIR): {str(state_files)[:1000]}"
+    )
     selected_count = len(state.get("selected_evidence", []))
     selected_turn = state.get("selected_evidence_turn")
     artifact_status = state.get("retrieval_artifact_status", "not_run")
@@ -99,6 +166,21 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
     if last_error:
         memory_lines.append(f"\n[WARNING] Last execution encountered an error:")
         memory_lines.append(f"  {last_error}")
+        if "KeyError" in last_error:
+            memory_lines.append(
+                "[RECOVERY RULE] A dict key you accessed does not exist in the SDK return value. "
+                "sdk.check_facets() returns keys 'coverage', 'covered', 'missing', 'facets' (no 'coverage_score' key). "
+                "sdk.document_outline() returns a per-document LIST; headings are outline[i]['headings'] dicts with keys "
+                "'title', 'level', 'page_number', 'chunk_id'. SearchHit objects use attributes (hit.score, hit.title, hit.content), not dict keys."
+            )
+        if "can't be used in 'await' expression" in last_error:
+            memory_lines.append(
+                "[RECOVERY RULE] One of the synchronous SDK helpers was awaited. "
+                "sdk.document_outline(), sdk.list_document_summaries(), sdk.check_facets(), "
+                "sdk.rank(), sdk.dedupe() and sdk.read_spill() are SYNCHRONOUS — call them "
+                "without await. Only sdk.retrieve(), sdk.fanout(), sdk.embed(), "
+                "sdk.llm.query_llm() and sdk.llm.extract_many() take await."
+            )
         if "Blocked call: open()" in last_error:
             memory_lines.append(
                 "[RECOVERY RULE] Do not read, open, or guess any retrieval-artifact path; "
@@ -113,7 +195,41 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
         "If you already have enough information, reply without code fences to finish."
     )
 
-    return "\n".join(memory_lines)
+    return _cap_text_to_tokens("\n".join(memory_lines), max_tokens)
+
+
+# SDK primitives that are synchronous (plain ``def``) in both the local and
+# runner SDKs. Models frequently ``await`` them anyway (every neighbouring
+# retrieval call is async), which fails turn after turn with
+# ``TypeError: object list can't be used in 'await' expression`` — observed
+# live with ``sdk.document_outline()`` repeating the same error 3 turns.
+_SYNC_SDK_METHODS = (
+    "document_outline",
+    "list_document_summaries",
+    "check_facets",
+    "rank",
+    "dedupe",
+    "cluster",
+    "chunk",
+    "parse_field",
+    "join_result_fields",
+    "flatten",
+    "unique",
+    "summarize",
+    "infer_vendor",
+    "official_vendor_advisory",
+    "read_spill",
+)
+_SYNC_SDK_CALL_RE = re.compile(
+    r"\bawait\s+(sdk\.(?:"
+    + "|".join(_SYNC_SDK_METHODS)
+    + r"|llm\.parse_jsonl)\s*\()"
+)
+
+
+def _strip_await_on_sync_sdk_calls(code: str) -> str:
+    """Remove ``await`` before synchronous SDK calls (deterministic fix)."""
+    return _SYNC_SDK_CALL_RE.sub(r"\1", code)
 
 
 def _extract_code_block(text: str) -> Optional[str]:

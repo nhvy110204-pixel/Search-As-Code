@@ -25,7 +25,9 @@ from app.sdk.low_level.retrieval import (
     fanout_detailed as backend_fanout_detailed,
     list_document_summaries as backend_list_summaries, sdk_task_context,
 )
+from app.models.chat_stream_run import ChatStreamRun
 from app.models.sac_task import SACTask
+from app.sdk.low_level.spill import read_spill_slice, resolve_spill_path
 from app.observability.metrics import SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL
 from app.shared.enums import TaskStatus
 from app.shared.language import detect_response_language
@@ -69,6 +71,12 @@ class EmbedRequest(BaseModel):
 
 class LLMQueryRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=30_000)
+
+
+class ReadSpillRequest(BaseModel):
+    locator: str = Field(min_length=1, max_length=128)
+    offset_chars: int = Field(default=0, ge=0)
+    limit_chars: int = Field(default=8000, ge=1, le=8000)
 
 
 class ExtractManyRequest(BaseModel):
@@ -237,6 +245,59 @@ def document_outline(
 ):
     with _context_manager(context):
         return backend_document_outline(document_id=document_id, limit=limit)
+
+
+def _resolve_run_spill_dir(db: Session, context: SDKTaskContext, locator: str) -> Path:
+    """Resolve the current run's spill dir for ``locator``.
+
+    The executor writes spill files under ``SANDBOX_WORKSPACE_ROOT/<run_id>``
+    while the SDK token carries the SACTask id, so resolve run_id through
+    ``chat_stream_runs.sac_task_id`` (ownership re-checked against the token
+    user). Falls back to a workspace dir named by the task id (runs without a
+    linked SACTask row use ``task_id == run_id``). No directory scan: a spill
+    locator from another run must never resolve here.
+    """
+    workspace_root = Path(settings.SANDBOX_WORKSPACE_ROOT)
+    candidates: list[Path] = []
+    run = (
+        db.query(ChatStreamRun)
+        .filter(
+            ChatStreamRun.sac_task_id == context.task_id,
+            ChatStreamRun.is_deleted.is_(False),
+        )
+        .order_by(ChatStreamRun.created_at.desc())
+        .first()
+    )
+    if run is not None and run.user_id == context.user_id:
+        candidates.append(workspace_root / str(run.id))
+    candidates.append(workspace_root / str(context.task_id))
+    for candidate in candidates:
+        path = resolve_spill_path(candidate / "spill", locator)
+        if path.is_file():
+            return path.parent
+    raise HTTPException(status_code=404, detail="Spill file not found for this run")
+
+
+@router.post("/read-spill")
+def read_spill(
+    payload: ReadSpillRequest,
+    context: SDKTaskContext = Depends(get_sdk_task_context),
+    db: Session = Depends(get_db),
+):
+    """Serve a bounded slice of a spilled sandbox output for this run only."""
+    try:
+        spill_dir = _resolve_run_spill_dir(db, context, payload.locator)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return read_spill_slice(
+            spill_dir, payload.locator,
+            offset_chars=payload.offset_chars, limit_chars=payload.limit_chars,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/embed")

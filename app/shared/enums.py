@@ -122,6 +122,26 @@ class MemoryType(str, enum.Enum):
     SUMMARY = "summary"         # Tóm tắt của một Chat Session cũ đã đóng để lưu vết kiến thức
     PREFERENCE = "preference"   # Thói quen học máy tự động đúc rút từ hành vi người dùng
 
+
+class MemoryLayer(str, enum.Enum):
+    """Long-term memory tier: L1 stamps are MemoryEvent rows, L2/L3 live on UserMemory."""
+    L1_TRACE = "l1_trace"
+    L2_PROJECT = "l2_project"
+    L3_GLOBAL = "l3_global"
+
+
+class MemoryOperation(str, enum.Enum):
+    ADD = "add"
+    UPDATE = "update"
+    DELETE = "delete"
+
+
+class MemorySurface(str, enum.Enum):
+    """L1 recent-activity stamp surfaces (M2 hooks)."""
+    CHAT = "chat"
+    DOCUMENT = "document"
+    PREFERENCE = "preference"
+
 class StopReason(str, enum.Enum):
     # Success
     COMPLETED = "completed"

@@ -2,16 +2,71 @@ from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+import logging
+import re
 import uuid
 
 from app.config.settings import settings
 from app.core.unit_of_work import UnitOfWork
+from app.core.utils import count_tokens
 from app.models.chat_message import ChatMessage
 from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.chat_message import ChatMessageCreate
 from app.schemas.dto.source import EvidenceRecord
 from app.services.chat.constants import SYSTEM_PROMPT
-from app.shared.enums import MessageRole, MessageStatus
+from app.services.agent.memory_stamps import sanitize_stamp_label
+from app.shared.enums import MemorySurface, MessageRole, MessageStatus
+
+logger = logging.getLogger(__name__)
+
+_CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
+
+
+class ContextCompactor:
+    """Deterministic (extractive) cross-run history compaction.
+
+    Deviation from the plan's LLM-summary sketch, deliberately: this runs
+    synchronously inside ``build_conversation_context`` on the request hot
+    path, so it must not call an LLM. Older messages are compressed to
+    their first lines with any citation markers preserved, and the full
+    validated ``citation_evidence`` metadata stays attached in
+    ``history_context`` so the finalizer can still revalidate follow-ups
+    that rewrite a previous answer. Recent messages stay verbatim.
+    """
+
+    MAX_COMPACTED_CHARS = 8000
+    EXCERPT_LINE_CHARS = 240
+    EXCERPT_MAX_LINES = 2
+
+    @classmethod
+    def compact_message(cls, message: ChatMessage) -> str:
+        content = message.content or ""
+        lines = [line.strip() for line in content.splitlines() if line.strip()]
+        excerpt_lines = [
+            line[: cls.EXCERPT_LINE_CHARS]
+            for line in lines[: cls.EXCERPT_MAX_LINES]
+        ]
+        excerpt = " ".join(excerpt_lines)
+        markers = sorted(
+            {int(m) for m in _CITATION_MARKER_RE.findall(content)}
+        )
+        if markers:
+            marker_text = ", ".join(f"[{m}]" for m in markers)
+            excerpt = f"{excerpt} [citations preserved: {marker_text}]"
+        role = message.role.value.upper() if message.role else "MESSAGE"
+        return f"- {role}: {excerpt}"
+
+    @classmethod
+    def compact_block(cls, older: list[ChatMessage]) -> str:
+        lines = [cls.compact_message(message) for message in older]
+        block = (
+            "[Compacted earlier conversation — extractive summary, oldest first; "
+            "citation markers/metadata are preserved for revalidation.]\n"
+            + "\n".join(lines)
+        )
+        if len(block) > cls.MAX_COMPACTED_CHARS:
+            block = block[: cls.MAX_COMPACTED_CHARS]
+        return block
 
 
 class ChatStreamPreparer:
@@ -56,6 +111,7 @@ class ChatStreamPreparer:
                 )
             )
             uow.chat_messages.update(user_message, {"status": MessageStatus.COMPLETED})
+            self._record_chat_stamp(uow, chat_session, user_id, content)
 
             assistant_message = uow.chat_messages.create(
                 ChatMessageCreate(
@@ -72,6 +128,20 @@ class ChatStreamPreparer:
             # worker thread so the event loop is not stalled.
 
             return user_message, assistant_message
+
+    def _record_chat_stamp(self, uow, chat_session, user_id, content: str) -> None:
+        """L1 ``chat`` stamp in the same transaction (savepoint-isolated so a
+        stamp failure can never poison the message writes)."""
+        try:
+            with self.db.begin_nested():
+                uow.memory_events.create_stamp(
+                    user_id,
+                    MemorySurface.CHAT,
+                    sanitize_stamp_label(content, limit=120),
+                    project_id=getattr(chat_session, "project_id", None),
+                )
+        except Exception:
+            logger.warning("Failed to record L1 chat stamp", exc_info=True)
 
     def prepare_messages_for_cache_hit(
         self,
@@ -117,6 +187,7 @@ class ChatStreamPreparer:
                 )
             )
             uow.chat_messages.update(user_message, {"status": MessageStatus.COMPLETED})
+            self._record_chat_stamp(uow, chat_session, user_id, content)
 
             # Tạo tin nhắn phản hồi của Assistant dạng COMPLETED chứa dữ liệu cache
             assistant_message = uow.chat_messages.create(
@@ -166,6 +237,31 @@ class ChatStreamPreparer:
         parent_id: uuid.UUID | None,
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         history = self._load_branch_history(session_id, parent_id)
+        usable = [
+            message
+            for message in history
+            if message.role in {MessageRole.USER, MessageRole.ASSISTANT}
+        ]
+        total_tokens = sum(count_tokens(message.content or "") for message in usable)
+        if total_tokens > settings.HISTORY_SUMMARY_TRIGGER_TOKENS:
+            try:
+                return self._build_compacted_context(
+                    usable, current_message, total_tokens
+                )
+            except Exception:
+                # Fail-safe: compaction must never break the request; fall
+                # back to the legacy drop-oldest selection below.
+                logger.warning(
+                    "History compaction failed; falling back to truncation",
+                    exc_info=True,
+                )
+        return self._build_truncated_context(history, current_message)
+
+    def _build_truncated_context(
+        self,
+        history: list[ChatMessage],
+        current_message: str,
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
         budget_used = len(SYSTEM_PROMPT) + len(current_message)
         selected_history: list[ChatMessage] = []
@@ -190,6 +286,72 @@ class ChatStreamPreparer:
             }
             for message in reversed(selected_history)
         ]
+        return messages, history_context
+
+    def _build_compacted_context(
+        self,
+        usable_history: list[ChatMessage],
+        current_message: str,
+        total_tokens: int,
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        reserve = min(
+            ContextCompactor.MAX_COMPACTED_CHARS,
+            max(1000, settings.CHAT_HISTORY_MAX_CHARS // 5),
+        )
+        budget = settings.CHAT_HISTORY_MAX_CHARS - reserve
+        budget_used = len(SYSTEM_PROMPT) + len(current_message)
+        selected: list[ChatMessage] = []
+        for message in reversed(usable_history):
+            next_size = len(message.content or "")
+            if selected and budget_used + next_size > budget:
+                break
+            if budget_used + next_size > budget:
+                break
+            budget_used += next_size
+            selected.append(message)
+        selected.reverse()
+        selected_ids = {message.id for message in selected}
+        older = [m for m in usable_history if m.id not in selected_ids]
+        compacted_block = ContextCompactor.compact_block(older) if older else ""
+
+        try:
+            from app.observability.metrics import MEMORY_COMPACTION_TOKENS_SAVED
+
+            MEMORY_COMPACTION_TOKENS_SAVED.inc(
+                max(
+                    0,
+                    total_tokens
+                    - count_tokens(compacted_block)
+                    - sum(count_tokens(m.content or "") for m in selected),
+                )
+            )
+        except Exception:
+            logger.debug("Failed to record compaction metric", exc_info=True)
+
+        messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
+        history_context: list[dict[str, Any]] = []
+        if older:
+            messages.append(
+                {"role": MessageRole.SYSTEM.value, "content": compacted_block}
+            )
+            for message in older:
+                history_context.append(
+                    {
+                        "role": message.role.value,
+                        "content": ContextCompactor.compact_message(message),
+                        "citations": self._validated_citation_metadata(message),
+                    }
+                )
+        for message in selected:
+            messages.append({"role": message.role.value, "content": message.content})
+            history_context.append(
+                {
+                    "role": message.role.value,
+                    "content": message.content or "",
+                    "citations": self._validated_citation_metadata(message),
+                }
+            )
+        messages.append({"role": MessageRole.USER.value, "content": current_message})
         return messages, history_context
 
     def _load_branch_history(

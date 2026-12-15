@@ -3,10 +3,36 @@ import uuid
 from pathlib import Path
 from typing import Any
 from langchain_core.messages import SystemMessage, HumanMessage
+from sqlalchemy.orm import Session
+from app.config.settings import settings
+from app.repositories.user_preference import UserPreferenceRepository
+from app.services.agent.runtime.db import run_db_task
 from app.services.agent.steps.agent_state import AgentState
 from app.services.agent.memory_service import MemoryService
+from app.services.agent.tools.catalog import build_default_registry
+from app.services.agent.tools.contract import ToolContext
+from app.services.agent.tools.mount import ToolMountFlags, compose_enabled_tools, readiness_flags
 
 logger = logging.getLogger(__name__)
+
+
+def _load_explicit_preferences(session: Session, user_id: str) -> dict | None:
+    """Explicit UserPreference (authoritative) as plain data for the prompt."""
+    pref = UserPreferenceRepository(session).get_by_user_id(user_id)
+    if pref is None:
+        return None
+    return dict(pref.preferences or {})
+
+
+def _render_preferences_block(preferences: dict) -> str:
+    lines = []
+    for key in sorted(preferences.keys()):
+        value = preferences[key]
+        rendered = repr(value)
+        if len(rendered) > 300:
+            rendered = rendered[:300] + "..."
+        lines.append(f"- {key}: {rendered}")
+    return "\n".join(lines)[:2000]
 
 async def planner_node(state: AgentState) -> dict:
     """
@@ -67,6 +93,7 @@ async def planner_node(state: AgentState) -> dict:
         "   - `sdk.cluster(hits: List[SearchHit], num_clusters: int = 3) -> Dict[int, List[SearchHit]]`\n"
         "   - `sdk.chunk(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]`\n"
         "   - `sdk.parse_field(hits: List[SearchHit], field: str) -> List[str]`\n"
+        "   - `sdk.read_spill(locator: str, offset_chars: int = 0, limit_chars: int = 8000) -> dict` reads a bounded slice of output an earlier turn spilled (locator given in the observation); valid only within this run, max 8000 chars per call.\n"
         "4. Utilities:\n"
         "   - `sdk.join_result_fields(hits: List[SearchHit], field: str = 'content', separator: str = '\\n') -> str`\n"
         "   - `sdk.flatten(list_of_lists: List[List[Any]]) -> List[Any]`\n"
@@ -97,15 +124,22 @@ async def planner_node(state: AgentState) -> dict:
         "the retrieved passages do not contain enough information. Keep rules, exceptions, procedures, deadlines, and "
         "penalties separate; do not infer one from another.\n"
         "- For whole-document, counting, listing, or 'is X present' questions, call `sdk.document_outline(...)` "
-        "and ground counts/lists/absence in its headings; vector top-k hits alone never prove a total or an absence.\n"
+        "and ground counts/lists/absence in its headings; vector top-k hits alone never prove a total or an absence. "
+        "`sdk.document_outline()` returns a LIST with one entry per document: "
+        "`[{'document_id': ..., 'title': ..., 'headings': [{'title': ..., 'level': int, 'page_number': ..., 'chunk_id': ...}]}]`; "
+        "read headings via `outline[i]['headings']` — the top-level entries themselves have no 'level'/'title' heading keys.\n"
         "- For multi-facet questions (compare, list, per-item), decompose the directive into explicit facets, retrieve "
         "once per facet via `sdk.fanout`, then run `sdk.check_facets(facet_texts, hits)` and write its coverage into "
-        "the completion signal. Do not self-grade coverage_score/confidence_score as 1.0. For structured per-hit "
+        "the completion signal. `sdk.check_facets(...)` returns a dict with keys "
+        "`coverage` (float), `covered`, `missing`, `facets` — read the value as `result['coverage']`, "
+        "there is NO `coverage_score` key in the result. Do not self-grade coverage_score/confidence_score as 1.0. For structured per-hit "
         "extraction, `await sdk.llm.extract_many(items, instruction, schema)` may build an intermediate table, but "
         "keep each hit's `metadata['chunk_id']` attached to extracted rows: extracted text is never citation "
         "evidence, and final claims must cite the original hits.\n\n"
         "### Types:\n"
-        "All hits are `SearchHit` instances with fields: `id`, `title`, `content`, `url`, `score`, and `metadata`.\n\n"
+        "All hits are `SearchHit` instances with fields: `id`, `title`, `content`, `url`, `score`, and `metadata` "
+        "(access them as attributes: `hit.score`, `hit.title`, `hit.content`, `hit.metadata`; they are not dicts). "
+        "Outline headings, by contrast, ARE dicts with keys `title`, `level`, `page_number`, `chunk_id`.\n\n"
         "### Sandbox Rules & Workspace Isolation:\n"
         "- The workspace path is pre-defined and exposed as the global `STATE_DIR` (Path instance).\n"
         "- Retrieval results are recorded automatically by the SDK as run- and turn-scoped artifacts. "
@@ -117,7 +151,8 @@ async def planner_node(state: AgentState) -> dict:
         "- When you have gathered sufficient search hits to answer the directive, write "
         "`STATE_DIR / 'completion_signal.json'`. Set `coverage_score` from `sdk.check_facets(facet_texts, hits)` "
         "when the directive has multiple facets; never assert 1.0 without checking. Use "
-        "`{'is_complete': True, 'coverage_score': <check_facets coverage>, 'confidence_score': 0.9}` in that case.\n"
+        "`{'is_complete': True, 'coverage_score': check_result['coverage'], 'confidence_score': 0.9}` in that case "
+        "(note: the completion-signal key is `coverage_score`, but the check_facets result key is `coverage`).\n"
         "- If you generate deliverables (e.g., summaries, reports, tables), write them directly to files inside `STATE_DIR` (e.g. `summary.md` or `data.csv`).\n"
         "- Code execution is sandbox-validated. Calls to `open`, `eval`, `exec`, `sys`, and `subprocess` imports or dangerous OS calls (`os.system`) are BLOCKED. "
         "You can import standard allowed modules: `json`, `re`, `math`, `datetime`, `collections`, `itertools`, "
@@ -148,25 +183,129 @@ async def planner_node(state: AgentState) -> dict:
         "Use another turn only when retrieved evidence shows a specific unresolved gap, and use returned `SearchHit` objects "
         "rather than reading retrieval artifacts from `STATE_DIR`."
     )
+    # Registered-tool guidance (DeepTutor-style per-tool hints rendered from
+    # the catalog definitions, so prompt guidance and tool contracts share
+    # one source of truth). Pipeline-only tools are excluded: in sandbox
+    # mode the model reaches these operations through the sdk.* calls above.
+    try:
+        from app.services.agent.tools.catalog import build_default_registry
 
-    # 3. Recall Long-Term Memories (LTM) based on User Directive
-    # Phase 0.5: the recall runs entirely off the event loop - the Qdrant
-    # vector search happens in a worker thread and the database fallback runs
-    # through run_db_task() with its own session. No session is created here.
+        _tool_hints = build_default_registry().prompt_hints_text([
+            "retrieval.query",
+            "retrieval.fanout",
+            "document.outline",
+            "document.summaries",
+            "facets.check",
+            "spill.read",
+            "sandbox.exec",
+        ])
+    except Exception as _hint_exc:  # never let prompt decoration break planning
+        logger.warning("Failed to render registered-tool hints: %s", _hint_exc)
+        _tool_hints = ""
+    if _tool_hints:
+        system_prompt += (
+            "\n\n### Registered tools (typed equivalents of the SDK calls above)\n"
+            + _tool_hints
+        )
+
+    # 3. Recall memories as 3 blocks (M2): L1 stamps / L2 project / L3 global,
+    # with explicit UserPreference rendered before L3 as the authoritative
+    # source. No zero-UUID fallback: without a user there is no recall.
+    # Phase 0.5 invariant kept: all DB/Qdrant work runs off the event loop.
     directive = state.get("directive", "")
     domain_context = state.get("domain_context", "")
     constraints = state.get("constraints", [])
     user_id = state.get("user_id")
-    recalled_memories = []
-    try:
-        user_uuid = uuid.UUID(str(user_id)) if user_id else uuid.UUID("00000000-0000-0000-0000-000000000000")
-        recalled_memories = await MemoryService.recall_memories(
-            user_id=user_uuid,
-            query=directive,
-            limit=3
-        )
-    except Exception as e:
-        logger.warning("Failed to recall long-term memories: %s", str(e), exc_info=True)
+    recall_context = None
+    explicit_preferences = None
+    if settings.MEMORY_RECALL_ENABLED and user_id:
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+        except (TypeError, ValueError):
+            user_uuid = None
+        if user_uuid is not None:
+            if getattr(settings, "AGENT_TOOLS_ENABLED", False):
+                # T1: planner recall goes through the tool registry. The
+                # injected callables read this module's MemoryService /
+                # _load_explicit_preferences globals at call time, preserving
+                # the existing test seam; any registry failure falls back to
+                # the direct calls below so behaviour never regresses.
+                async def _planner_recall(ctx, query):
+                    return await MemoryService.recall_context(
+                        user_id=ctx.user_id, project_id=ctx.project_id, query=query
+                    )
+
+                async def _planner_preferences(ctx):
+                    if ctx.user_id is None:
+                        return None
+                    return await run_db_task(
+                        _load_explicit_preferences, str(ctx.user_id),
+                        operation="planner.explicit_preferences",
+                    )
+
+                try:
+                    _registry = build_default_registry(
+                        recall_fn=_planner_recall, preferences_fn=_planner_preferences,
+                        register_llm_tools=False,
+                    )
+                    _flags = ToolMountFlags(
+                        has_documents=bool(state.get("project_id")),
+                        memory_enabled=True,
+                        agent_tools_enabled=True,
+                        **readiness_flags(),
+                    )
+                    _ctx = ToolContext.from_state(
+                        state,
+                        mounted_tools=frozenset(compose_enabled_tools(_flags)),
+                        budget_limit=getattr(settings, "TOOL_CALL_BUDGET_PER_RUN", None),
+                    )
+                    _ctx.user_id = user_uuid
+                    _result = await _registry.execute(
+                        "memory.recall_context", _ctx, {"query": directive}
+                    )
+                    if _result.success:
+                        recall_context = _result.metadata.get("recall_context")
+                        explicit_preferences = _result.metadata.get("explicit_preferences")
+                    else:
+                        logger.warning(
+                            "memory.recall_context tool failed (%s); using direct recall",
+                            _result.content,
+                        )
+                        raise RuntimeError("memory tool failed")
+                except Exception as e:
+                    if recall_context is None:
+                        try:
+                            recall_context = await MemoryService.recall_context(
+                                user_id=user_uuid,
+                                project_id=state.get("project_id"),
+                                query=directive,
+                            )
+                        except Exception as direct_e:
+                            logger.warning("Failed to recall long-term memories: %s", str(direct_e), exc_info=True)
+                    if explicit_preferences is None:
+                        try:
+                            explicit_preferences = await run_db_task(
+                                _load_explicit_preferences, str(user_uuid),
+                                operation="planner.explicit_preferences",
+                            )
+                        except Exception as pref_e:
+                            logger.warning("Failed to load explicit preferences: %s", str(pref_e))
+            else:
+                try:
+                    recall_context = await MemoryService.recall_context(
+                        user_id=user_uuid,
+                        project_id=state.get("project_id"),
+                        query=directive,
+                    )
+                except Exception as e:
+                    logger.warning("Failed to recall long-term memories: %s", str(e), exc_info=True)
+                try:
+                    explicit_preferences = await run_db_task(
+                        _load_explicit_preferences, str(user_uuid),
+                        operation="planner.explicit_preferences",
+                    )
+                except Exception as e:
+                    logger.warning("Failed to load explicit preferences: %s", str(e))
 
     # 4. Compile Human directive message
     human_prompt = f"Directive: {directive}\n"
@@ -174,12 +313,37 @@ async def planner_node(state: AgentState) -> dict:
         human_prompt += f"Domain Context: {domain_context}\n"
     if constraints:
         human_prompt += "Constraints:\n" + "\n".join(f"- {c}" for c in constraints) + "\n"
-    
-    # Inject LTM into human prompt context if found
-    if recalled_memories:
-        human_prompt += "\n### Relevant User Preferences & Past Facts (Long-Term Memory):\n"
-        for m in recalled_memories:
-            human_prompt += f"- {m}\n"
+
+    if recall_context is not None:
+        if recall_context.l1_recent:
+            human_prompt += "\n### L1 — Recent Activity (last 7 days):\n"
+            for stamp in recall_context.l1_recent:
+                surface = getattr(stamp.surface, "value", stamp.surface)
+                human_prompt += (
+                    f"- [{surface}, {stamp.days_ago}d ago] {stamp.label}\n"
+                )
+        if recall_context.l2_project:
+            human_prompt += "\n### L2 — Project Memory:\n"
+            for m in recall_context.l2_project:
+                human_prompt += f"- {m}\n"
+        if explicit_preferences:
+            human_prompt += (
+                "\n### Explicit User Preferences (authoritative; "
+                "wins over inferred memory):\n"
+                + _render_preferences_block(explicit_preferences)
+                + "\n"
+            )
+        elif recall_context.explicit_preferences:
+            human_prompt += (
+                "\n### Explicit User Preferences (authoritative; "
+                "wins over inferred memory):\n"
+                + _render_preferences_block(recall_context.explicit_preferences)
+                + "\n"
+            )
+        if recall_context.l3_global:
+            human_prompt += "\n### L3 — User Profile (inferred):\n"
+            for m in recall_context.l3_global:
+                human_prompt += f"- {m}\n"
 
     # 5. Construct messages payload
     messages = [

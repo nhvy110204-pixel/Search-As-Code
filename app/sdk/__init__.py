@@ -18,6 +18,7 @@ else:
         document_outline, fanout, fanout_detailed, list_document_summaries, retrieve,
     )
     from app.sdk.low_level.processing import rank, dedupe, embed
+    from app.sdk.low_level.spill import read_spill
     from app.sdk.low_level.transform import cluster, chunk, parse_field
     from app.sdk.utils import (
         check_facets, join_result_fields, flatten, unique, summarize, infer_vendor,
@@ -64,5 +65,6 @@ else:
         summarize = staticmethod(summarize)
         infer_vendor = staticmethod(infer_vendor)
         official_vendor_advisory = staticmethod(official_vendor_advisory)
+        read_spill = staticmethod(read_spill)
 
     sdk = SDK()

@@ -4,9 +4,12 @@ from datetime import datetime
 import logging
 
 from app.config.settings import settings
+from app.core.database import SessionLocal
 from app.observability.metrics import track_step_duration
+from app.repositories.memory_event import MemoryEventRepository
+from app.services.agent.memory_stamps import sanitize_stamp_label
 from app.services.core.redis_service import redis_cache_service
-from app.shared.enums import DocumentStatus
+from app.shared.enums import DocumentStatus, MemorySurface
 from app.core.exceptions import ReconciliationError
 from app.core.qdrant import qdrant_manager
 from app.rag.ingestion.constants import PARTIAL_FAILURE_MAX_RATIO
@@ -174,7 +177,29 @@ async def finalize_handler(
         logger.info(f"Preserving pipeline state for document {document_id} (debugging)")
     
     uow.commit()
-    
+
+    # L1 stamp: only a full READY transition counts as user-visible activity
+    # (PARTIALLY_AVAILABLE uploads are not stamped). Own session post-commit,
+    # fully fail-safe.
+    if document.status == DocumentStatus.READY:
+        stamp_session = SessionLocal()
+        try:
+            MemoryEventRepository(stamp_session).create_stamp(
+                document.user_id,
+                MemorySurface.DOCUMENT,
+                sanitize_stamp_label(document.file_name or "document"),
+                project_id=document.project_id,
+            )
+            stamp_session.commit()
+        except Exception:
+            stamp_session.rollback()
+            logger.warning(
+                "Failed to record L1 document stamp document_id=%s",
+                document_id, exc_info=True,
+            )
+        finally:
+            stamp_session.close()
+
     # Invalidate project documents metadata cache
     try:
         if redis_cache_service.redis:

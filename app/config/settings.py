@@ -148,6 +148,36 @@ class Settings(BaseSettings):
     CHAT_STREAM_PING_SECONDS: int = 15
     CHAT_STREAM_SEND_TIMEOUT_SECONDS: int = 15
     CHAT_PROVIDER_CHUNK_TIMEOUT_SECONDS: int = 20
+    # --- Agent tools (AGENT_TOOLS_PROD_PLAN T0-T4) ---
+    # AGENT_TOOLS_ENABLED=True selects the registry-backed ToolHost; False
+    # restores the plain NodeHost unchanged (the documented rollback path).
+    AGENT_TOOLS_ENABLED: bool = True
+    AGENT_TOOL_CALLING_ENABLED: bool = False
+    AGENT_FACET_PIPELINE_ENABLED: bool = False
+    AGENT_MODES_ENABLED: list[str] = ["normal"]
+    AGENT_DEFAULT_MODE: str = "normal"
+    TOOL_MAX_PARALLEL_CALLS: int = 8
+    TOOL_CALLS_PER_STEP_MAX: int = 12
+    TOOL_CALL_BUDGET_PER_RUN: int = 12
+    TOOL_TIMEOUT_RETRIEVAL_S: float = 45.0
+    TOOL_TIMEOUT_OUTLINE_S: float = 20.0
+    TOOL_TIMEOUT_COMPOSE_S: float = 30.0
+    TOOL_TIMEOUT_VERIFY_S: float = 20.0
+    TOOL_TIMEOUT_FACET_PLAN_S: float = 20.0
+    TOOL_TIMEOUT_SANDBOX_S: float = 120.0
+    TOOL_OUTPUT_MAX_TOKENS: int = 4000
+    # Skill library root for the skill.read/skill.list tools: one directory
+    # per skill containing SKILL.md (<AGENT_SKILLS_DIR>/<name>/SKILL.md).
+    AGENT_SKILLS_DIR: str = "skills"
+    # Optional Tavily key enabling web.search; empty = web tools stay
+    # unmounted (readiness gate at mount time, handler also fail-safes).
+    TAVILY_API_KEY: str | None = None
+    # Optional Brave Search key (fallback provider when Tavily is absent).
+    BRAVE_API_KEY: str | None = None
+    # Web search provider preference: "auto" tries Tavily then Brave;
+    # a named value restricts selection to that provider only.
+    WEB_SEARCH_PROVIDER: str = "auto"
+
     # Phase 2: enforced by CancellationController as the total stream deadline.
     # 600s (was 120s, previously only a Redis active-set expiry): a legitimate
     # multi-turn SaC run (LLM + sandbox per turn) routinely exceeds 120s.
@@ -169,6 +199,29 @@ class Settings(BaseSettings):
     CHAT_STREAM_CONCURRENT_LIMIT: int = 3
     CHAT_STREAM_DAILY_LIMIT: int = 500
     RATE_LIMIT_REGISTRATION_PER_MINUTE: int = 5
+
+    # --- Memory upgrade (M0-M3) ---
+    # Working memory: spill large sandbox output to state_dir/spill/ and let
+    # the model re-read slices via sdk.read_spill(). Disabling restores the
+    # legacy fixed-char truncation in the executor observation.
+    MEMORY_SPILL_ENABLED: bool = True
+    MEMORY_SPILL_THRESHOLD_TOKENS: int = 1000
+    MEMORY_SPILL_MAX_BYTES_PER_RUN: int = 10 * 1024 * 1024  # 10MB per run
+    MEMORY_SPILL_READ_MAX_CHARS: int = 8000
+    # Hard token ceiling for build_working_memory() output (whole emit).
+    WORKING_MEMORY_MAX_TOKENS: int = 8000
+    # Above this, preparer compresses older history deterministically
+    # instead of dropping it (see ChatStreamPreparer.build_conversation_context).
+    HISTORY_SUMMARY_TRIGGER_TOKENS: int = 12000
+    # Per-layer recall budgets (PlanPhase injection).
+    MEMORY_L1_MAX_TOKENS: int = 800
+    MEMORY_L2_MAX_TOKENS: int = 1200
+    MEMORY_L3_MAX_TOKENS: int = 1200
+    MEMORY_RECALL_ENABLED: bool = True
+    MEMORY_CONSOLIDATION_ENABLED: bool = True
+    # L1 stamps window / retention.
+    MEMORY_L1_WINDOW_DAYS: int = 7
+    MEMORY_EVENT_RETENTION_DAYS: int = 90
 
     # Qdrant Vector DB
     QDRANT_URL: str = "http://localhost:6333"
@@ -281,6 +334,22 @@ class Settings(BaseSettings):
 
                 return [str(item) for item in json.loads(text)]
             return [item.strip() for item in text.split(",") if item.strip()]
+        return value
+
+    @field_validator("AGENT_MODES_ENABLED", mode="before")
+    @classmethod
+    def _parse_agent_modes_enabled(cls, value):
+        """Accept ``normal`` / ``normal,plan`` / JSON list from env."""
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return ["normal"]
+            if text.startswith("["):
+                import json
+
+                parsed = json.loads(text)
+                return [str(item).strip().lower() for item in parsed if str(item).strip()]
+            return [item.strip().lower() for item in text.split(",") if item.strip()]
         return value
 
     @field_validator("PLATFORM_FALLBACK_ROUTES", mode="before")

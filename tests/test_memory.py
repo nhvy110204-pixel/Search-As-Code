@@ -58,12 +58,24 @@ def test_user(db_session):
     db_session.commit()
 
 
+def _fake_gateway_with_embed(vector_value):
+    gateway = MagicMock()
+
+    async def _embed(texts, **_kwargs):
+        return [list(vector_value) for _ in texts]
+
+    gateway.embed = AsyncMock(side_effect=_embed)
+    return gateway
+
+
+# M1: embeddings moved from app.sdk.low_level.processing.embed to
+# LLMGateway.embed(), so tests now patch the gateway factory imported into
+# memory_service instead of the removed module-level ``embed``.
 @pytest.mark.anyio
-@patch("app.services.agent.memory_service.embed")
+@patch("app.services.agent.memory_service.get_llm_gateway")
 @patch("app.core.qdrant.qdrant_manager.upsert_vector")
-async def test_save_and_recall_memory(mock_upsert, mock_embed, db_session, test_user):
-    # Mock SDK embedding provider
-    mock_embed.return_value = [[0.1] * 1536]
+async def test_save_and_recall_memory(mock_upsert, mock_get_gateway, db_session, test_user):
+    mock_get_gateway.return_value = _fake_gateway_with_embed([0.1] * 1536)
     
     user_id = test_user.id
     content = "User prefers using pure urllib for simple HTTP requests."
@@ -103,20 +115,27 @@ async def test_save_and_recall_memory(mock_upsert, mock_embed, db_session, test_
     db_session.commit()
 
 
+# M1: the extractor now enqueues the consolidator; patch delay to raise so
+# the documented inline fallback runs, and patch the consolidator's gateway
+# preparation + the memory embed gateway.
 @pytest.mark.anyio
-@patch("app.services.llm.gateway.get_llm_gateway")
-@patch("app.services.agent.memory_service.embed")
-async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db_session, test_user):
-    # Mock SDK embedding
-    mock_embed.return_value = [[0.2] * 1536]
+@patch("app.core.qdrant.qdrant_manager.upsert_vector")
+@patch("app.tasks.memory_tasks.consolidate_user_memory_task.delay", side_effect=RuntimeError("broker down"))
+@patch("app.services.agent.memory_consolidator.prepare_gateway_call")
+@patch("app.services.agent.memory_service.get_llm_gateway")
+async def test_extractor_node_saves_memories(mock_get_gateway, mock_prepare, _delay, _upsert, db_session, test_user):
+    mock_get_gateway.return_value = _fake_gateway_with_embed([0.2] * 1536)
 
-    # Mock gateway complete() to return a JSON array of extracted facts
     mock_llm_instance = MagicMock()
-    mock_get_llm_client.return_value = mock_llm_instance
-
     mock_response = MagicMock()
     mock_response.content = '["User prefers pure python standard libraries.", "The database port is 5432."]'
     mock_llm_instance.complete = AsyncMock(return_value=mock_response)
+
+    async def _embed_two(texts, **_kwargs):
+        return [[0.2] * 1536 for _ in texts]
+
+    mock_llm_instance.embed = AsyncMock(side_effect=_embed_two)
+    mock_prepare.return_value = (mock_llm_instance, MagicMock())
     
     user_id = test_user.id
     state = {
@@ -148,11 +167,12 @@ async def test_extractor_node_saves_memories(mock_embed, mock_get_llm_client, db
 
 
 @pytest.mark.anyio
+@patch("app.core.qdrant.qdrant_manager.upsert_vector")
+@patch("app.tasks.memory_tasks.consolidate_user_memory_task.delay", side_effect=RuntimeError("broker down"))
+@patch("app.services.agent.memory_service.get_llm_gateway")
 @patch("app.services.llm.gateway.get_llm_gateway")
-@patch("app.services.agent.memory_service.embed")
-async def test_agent_graph_full_memory_loop(mock_embed, mock_gateway, db_session, test_user):
-    # Mock embeddings
-    mock_embed.return_value = [[0.3] * 1536]
+async def test_agent_graph_full_memory_loop(mock_gateway, mock_memory_gateway, _delay, _upsert, db_session, test_user):
+    mock_memory_gateway.return_value = _fake_gateway_with_embed([0.3] * 1536)
 
     # One fake gateway serves both steps: stream() for the reasoner,
     # complete() for the memory extractor.
@@ -185,6 +205,11 @@ print("Port written!")
     resp_extractor = MagicMock()
     resp_extractor.content = '["User uses local development port 8080."]'
     mock_reasoner_instance.complete = AsyncMock(return_value=resp_extractor)
+
+    async def _embed_reasoner(texts, **_kwargs):
+        return [[0.3] * 1536 for _ in texts]
+
+    mock_reasoner_instance.embed = AsyncMock(side_effect=_embed_reasoner)
     
     user_id = test_user.id
     initial_state = {

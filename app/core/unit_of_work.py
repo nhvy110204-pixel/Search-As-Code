@@ -19,6 +19,9 @@ from app.repositories.sac_task import SACTaskRepository
 from app.repositories.sdk_operation import SDKOperationRepository
 from app.repositories.task_artifact import TaskArtifactRepository
 from app.repositories.user_llm_key import UserLLMKeyRepository
+from app.repositories.agent_tool_call import AgentToolCallRepository
+from app.repositories.user_memory import UserMemoryRepository
+from app.repositories.memory_event import MemoryEventRepository
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +50,9 @@ class UnitOfWork(AbstractContextManager):
         self.sdk_operations = SDKOperationRepository(self.db)
         self.task_artifacts = TaskArtifactRepository(self.db)
         self.user_llm_keys = UserLLMKeyRepository(self.db)
+        self.agent_tool_calls = AgentToolCallRepository(self.db)
+        self.user_memories = UserMemoryRepository(self.db)
+        self.memory_events = MemoryEventRepository(self.db)
 
     def __call__(self):
         return self

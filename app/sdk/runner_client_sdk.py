@@ -12,6 +12,7 @@ from app.sdk.utils import (
     check_facets, flatten, infer_vendor, join_result_fields, official_vendor_advisory,
     summarize, unique,
 )
+from app.sdk.low_level.spill import READ_MAX_CHARS, validate_locator
 from app.sdk.low_level.transform import chunk, cluster, parse_field
 
 
@@ -129,6 +130,24 @@ async def embed(texts: list[str], model: str = "default") -> list[list[float]]:
     return await _RPC.call("POST", "/embed", {"texts": texts, "model": model})
 
 
+def read_spill(
+    locator: str,
+    offset_chars: int = 0,
+    limit_chars: int = READ_MAX_CHARS,
+) -> dict[str, Any]:
+    """Runner-mode ``sdk.read_spill``: the spill file lives on the backend
+    side (written by the executor into the run's state_dir), so the slice is
+    fetched from the internal SDK endpoint, which resolves the locator
+    strictly inside the current run's spill directory."""
+    validate_locator(locator)
+    limit = max(1, min(int(limit_chars or READ_MAX_CHARS), READ_MAX_CHARS))
+    return _RPC.call_sync("POST", "/read-spill", {
+        "locator": locator,
+        "offset_chars": max(0, int(offset_chars or 0)),
+        "limit_chars": limit,
+    })
+
+
 class _LLM:
     async def query_llm(self, prompt: str) -> str:
         result = await _RPC.call("POST", "/llm/query", {"prompt": prompt})
@@ -201,6 +220,7 @@ class SDK:
     summarize = staticmethod(summarize)
     infer_vendor = staticmethod(infer_vendor)
     official_vendor_advisory = staticmethod(official_vendor_advisory)
+    read_spill = staticmethod(read_spill)
 
 
 sdk = SDK()

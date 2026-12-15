@@ -6,6 +6,7 @@ from .user_llm_key import UserLLMKey
 from .auth_refresh_token import AuthRefreshToken
 from .user_preference import UserPreference
 from .user_memory import UserMemory, MemoryType
+from .memory_event import MemoryEvent
 from .project import Project
 from .session_input import SessionInput
 from .document import Document, DocumentChunk, DocumentStatus
@@ -21,6 +22,7 @@ from .task_artifact import TaskArtifact
 from .ingestion_task import IngestionTask
 from .trace import Trace
 from .span import Span
+from .agent_tool_call import AgentToolCall
 
 __all__ = [
     "Base",
@@ -32,6 +34,7 @@ __all__ = [
     "UserPreference",
     "UserMemory",
     "MemoryType",
+    "MemoryEvent",
     "Project",
     "SessionInput",
     "Document",
@@ -53,4 +56,5 @@ __all__ = [
     "IngestionTask",
     "Trace",
     "Span",
+    "AgentToolCall",
 ]

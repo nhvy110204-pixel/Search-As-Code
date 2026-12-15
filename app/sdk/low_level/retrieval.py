@@ -48,15 +48,23 @@ _fanout_query_vector: ContextVar[list[float] | None] = ContextVar(
 
 
 @contextmanager
-def sdk_task_context(*, task_id: str, user_id: str, project_id: str, turn_number: int, evidence_dir: str | None = None):
+def sdk_task_context(*, task_id: str, user_id: str, project_id: str, turn_number: int, evidence_dir: str | None = None, state_dir: str | None = None):
+    # ``state_dir`` (optional, backward-compatible) lets the local
+    # sdk.read_spill() resolve this run's spill directory in-process.
+    from app.sdk.low_level.spill import reset_state_dir_context, set_state_dir_context
+
     token = _sdk_task_context.set({
         "task_id": task_id, "user_id": user_id, "project_id": project_id,
         "turn_number": turn_number, "evidence_dir": evidence_dir,
+        "state_dir": state_dir,
     })
+    spill_token = set_state_dir_context(state_dir) if state_dir else None
     try:
         yield
     finally:
         _sdk_task_context.reset(token)
+        if spill_token is not None:
+            reset_state_dir_context(spill_token)
 
 MAX_RETRIEVAL_LIMIT = 100
 
