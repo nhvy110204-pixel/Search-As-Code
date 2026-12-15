@@ -279,6 +279,29 @@ def _build_exhaustive_hit(
     return hit
 
 
+_MULTI_DOC_MARKERS = (
+    "ca hai",
+    "hai tai lieu",
+    "hai van ban",
+    "moi tai lieu",
+    "tung tai lieu",
+)
+
+
+def _strip_diacritics(value: str) -> str:
+    import unicodedata as _ud
+
+    lowered = (value or "").replace("đ", "d").replace("Đ", "D").casefold()
+    return "".join(
+        ch for ch in _ud.normalize("NFD", lowered) if _ud.category(ch) != "Mn"
+    )
+
+
+def _is_multi_doc_facet(facet_text: str) -> bool:
+    normalized = _strip_diacritics(facet_text)
+    return any(marker in normalized for marker in _MULTI_DOC_MARKERS)
+
+
 class FacetPipeline:
     """Per-facet compose/verify orchestration over the tool registry."""
 
@@ -554,20 +577,7 @@ class FacetPipeline:
             """
             if not records or len(records) >= 4 or len(tracker.facets) == 1:
                 return records
-            import unicodedata as _ud
-
-            def _strip(value: str) -> str:
-                lowered = (value or "").replace("đ", "d").replace("Đ", "D").casefold()
-                return "".join(
-                    ch for ch in _ud.normalize("NFD", lowered)
-                    if _ud.category(ch) != "Mn"
-                )
-
-            norm = _strip(facet_text)
-            if not any(
-                marker in norm
-                for marker in ("ca hai", "hai tai lieu", "hai van ban", "moi tai lieu", "tung tai lieu")
-            ):
+            if not _is_multi_doc_facet(facet_text):
                 return records
             doc_ids = {str(r.document_id) for r in records}
             if len(doc_ids) >= 2:
@@ -585,6 +595,35 @@ class FacetPipeline:
                 if score > best_score:
                     best, best_score = record, score
             return [*records, best] if best is not None else records
+
+        def _coverage_weak(facet_text: str, records: list[Any]) -> bool:
+            """True when assigned records exist but do not adequately cover
+            the facet: a multi-document facet served from a single document
+            (when other documents are available), or the best record's term
+            overlap with the facet is weak. Weak coverage triggers one
+            supplement fanout even though records are non-empty — the live
+            misses were facets answered from the wrong document's chunks
+            while the right chunks existed in `verified` but unassigned.
+            """
+            if not records:
+                return True
+            if _is_multi_doc_facet(facet_text):
+                doc_ids = {str(r.document_id) for r in records}
+                if len(doc_ids) < 2:
+                    all_doc_ids = {str(r.document_id) for r in verified}
+                    if len(all_doc_ids) >= 2:
+                        return True
+            from app.sdk.utils import _facet_tokens
+
+            facet_terms = set(_facet_tokens(facet_text))
+            if not facet_terms:
+                return False
+            best = 0.0
+            for record in records:
+                terms = set(_facet_tokens(str(contents.get(record.evidence_id) or "")))
+                if terms:
+                    best = max(best, len(facet_terms & terms) / len(facet_terms))
+            return best < 0.5
 
         def _supporting_records(facet_text: str) -> list[Any]:
             if len(tracker.facets) == 1:
@@ -620,11 +659,13 @@ class FacetPipeline:
                 [record for score, record in scored[:3] if score >= 0.3], facet_text
             )
 
-        # Supplement missing facets once each, within the run tool budget.
+        # Supplement missing or weakly covered facets once each, within the
+        # run tool budget.
         for facet in tracker.facets:
             if ctx.is_cancelled():
                 ctx.throw_if_cancelled()
-            if _supporting_records(facet.text):
+            records = _supporting_records(facet.text)
+            if records and not _coverage_weak(facet.text, records):
                 facet.covered = True
                 continue
             if ctx.budget_limit is not None and ctx.budget_used >= ctx.budget_limit:

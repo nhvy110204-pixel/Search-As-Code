@@ -487,6 +487,7 @@ async def test_simple_rag_branch_honours_cancellation(monkeypatch, tmp_path):
         return fake_fallback_events()
 
     service.direct_rag_fallback.stream_events = fake_stream_events
+    monkeypatch.setattr(settings, "SIMPLE_RAG_ENABLED", True)
     monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
 
     with patch(

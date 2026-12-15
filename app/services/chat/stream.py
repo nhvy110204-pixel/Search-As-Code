@@ -1038,12 +1038,19 @@ class ChatStreamService:
                 )
         finally:
             try:
-                await persist_usage_records(
-                    [dict(vars(record)) for record in _collector.records],
-                    run_id=prepared.run_id,
-                    session_id=prepared.session_id,
-                    user_id=prepared.user_id,
-                    project_id=prepared.project_id,
+                # Shielded: when the producer itself is cancelled (client
+                # drop), an unshielded await here would re-raise
+                # CancelledError and skip finished.set() below, wedging the
+                # grace watchdog. The ledger insert still lands in its
+                # worker thread; the outer cancellation proceeds.
+                await asyncio.shield(
+                    persist_usage_records(
+                        [dict(vars(record)) for record in _collector.records],
+                        run_id=prepared.run_id,
+                        session_id=prepared.session_id,
+                        user_id=prepared.user_id,
+                        project_id=prepared.project_id,
+                    )
                 )
             finally:
                 _scope_cm.__exit__(None, None, None)
@@ -1744,7 +1751,9 @@ class ChatStreamService:
         try:
             history_for_route = prepared.conversation_history or []
             route_started = time.perf_counter()
-            use_simple_rag = should_use_simple_rag(directive_text, history_for_route)
+            use_simple_rag = bool(
+                getattr(settings, "SIMPLE_RAG_ENABLED", False)
+            ) and should_use_simple_rag(directive_text, history_for_route)
             timings.record("intent_route", route_started)
             if use_simple_rag:
                 timings.set_execution_mode("simple_rag")
@@ -2161,10 +2170,13 @@ class ChatStreamService:
             # The adapter counter is authoritative for the next id (the
             # local event_id lags it after adapted yields).
             fallback_start_id = _next_sse_id()
-            fallback_memory_text = await self._recall_memory_context_text(
-                prepared, directive_text
-            )
             try:
+                # Inside the try on purpose: a cancellation landing during
+                # this recall must settle disconnected via the handler
+                # below instead of stranding the run in STREAMING.
+                fallback_memory_text = await self._recall_memory_context_text(
+                    prepared, directive_text
+                )
                 fallback_events = await self.direct_rag_fallback.stream_events(
                     prepared=prepared,
                     project_id=project_uuid,

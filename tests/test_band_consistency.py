@@ -23,6 +23,7 @@ import pytest
 
 from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.tools.catalog import build_default_registry
+from app.services.agent.tools.contract import ToolResult
 from app.services.agent.tools.facet_pipeline import FacetPipeline
 from app.services.agent.tools.numeric_consistency import (
     BandViolation,
@@ -443,6 +444,51 @@ async def test_pipeline_premise_violation_repairs_once(monkeypatch):
     assert gateway.compose_repairing == [False, True]
     assert CORRECT_DRAFT in update["final_answer"]
     assert not update.get("numeric_consistency_warnings")
+
+
+@pytest.mark.anyio
+async def test_weak_coverage_facet_triggers_supplement_fanout(monkeypatch):
+    # Facet 2 has supporting records, but their term overlap with the facet
+    # is weak (0.3-0.5 band): coverage counts as weak and must trigger one
+    # supplement fanout even though records are non-empty. Facet 1 is
+    # strongly covered and must not fan out.
+    hit1 = _evidence_hit("phụ cấp ăn trưa tính thế nào theo quy chế", "a")
+    hit2 = _evidence_hit("phụ cấp đi lại theo quy chế", "b")
+
+    def handler(*, facet, repairing):
+        return "Trả lời dựa trên bằng chứng [1]."
+
+    gateway = _FakeGateway(
+        plan_payload={
+            "facets": [
+                "phụ cấp ăn trưa tính thế nào theo quy chế",
+                "điều kiện hưởng phụ cấp đi lại theo quy chế lương năm 2026 đối với nhân viên",
+            ]
+        },
+        compose_handler=handler,
+    )
+
+    from app.services.agent.tools.registry import AgentToolRegistry
+
+    fanout_facets: list[str] = []
+    original_execute = AgentToolRegistry.execute
+
+    async def counting_execute(self, name, ctx, args=None, **kwargs):
+        if name == "retrieval.fanout":
+            variants = (args or {}).get("variants") or []
+            fanout_facets.extend(str(v) for v in variants)
+            return ToolResult(content="", sources=[])
+        return await original_execute(self, name, ctx, args, **kwargs)
+
+    monkeypatch.setattr(AgentToolRegistry, "execute", counting_execute)
+    update = await _run_pipeline(
+        monkeypatch, gateway, [hit1, hit2],
+        directive="Phụ cấp ăn trưa tính thế nào và điều kiện hưởng phụ cấp đi lại theo quy chế lương năm 2026 đối với nhân viên?",
+    )
+    assert len(fanout_facets) == 1
+    assert "điều kiện hưởng phụ cấp đi lại" in fanout_facets[0]
+    assert "phụ cấp ăn trưa" not in fanout_facets[0]
+    assert update["final_answer"]
 
 
 @pytest.mark.anyio
