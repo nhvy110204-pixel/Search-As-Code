@@ -74,6 +74,7 @@ from app.services.agent.budget_service import (
     record_platform_daily_usage_async,
     record_task_usage_async,
 )
+from app.services.agent.commands import resolve_command
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     CancellationReason,
@@ -95,22 +96,30 @@ from app.shared.language import detect_response_language
 logger = logging.getLogger(__name__)
 
 
-def _resolve_citation_mode(requested: str | None) -> str:
-    """Resolve one turn's citation mode (slice F).
+def _resolve_citation_mode(requested: str | None, command=None) -> str:
+    """Resolve one turn's citation mode (slices F + G).
 
     Priority, highest first: (1) the explicit per-turn request field,
-    (2) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
+    (2) the resolved command's ``citation_mode`` suggestion (slice G;
+    ``command`` may be a ``CommandDefinition`` or a command id string),
+    (3) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
     ``"verified"`` opts in, strange values count as ``"off"``).
-    Anything else (including None) falls back to that setting.
+    Anything else falls back to that setting.
 
     The backend never parses a ``/cite`` (or any) textual command prefix
     out of the user message — the frontend strips commands/toggles and
-    sends this structured field on every turn. Session stickiness is
-    therefore a frontend concern by design in this slice: there is no
-    backend session mode and no DB column for it.
+    sends the structured fields on every turn. Session stickiness is
+    therefore a frontend concern by design: there is no backend
+    session mode and no DB column for it.
     """
     if isinstance(requested, str):
         normalized = requested.strip().lower()
+        if normalized in {"off", "verified"}:
+            return normalized
+    definition = resolve_command(command) if isinstance(command, str) else command
+    suggestion = getattr(definition, "citation_mode", None)
+    if isinstance(suggestion, str):
+        normalized = suggestion.strip().lower()
         if normalized in {"off", "verified"}:
             return normalized
     default = str(getattr(settings, "CITATION_MODE_DEFAULT", "off") or "")
@@ -706,6 +715,13 @@ class ChatStreamService:
             payload.client_request_id,
         )
 
+        # Slice G: backend registry is the source of truth for commands.
+        # Unknown/unavailable ids (DTO already restricts to the available
+        # set) resolve to no command rather than failing the turn.
+        _command_definition = resolve_command(payload.command)
+        if _command_definition is not None and not _command_definition.available:
+            _command_definition = None
+
         return self._attach_prepare_timings(
             PreparedChatStream(
                 run_id=run.id,
@@ -722,7 +738,10 @@ class ChatStreamService:
                 response_language=response_language,
                 llm_key_id=effective_key_id,
                 reasoning_effort=payload.reasoning_effort,
-                citation_mode=_resolve_citation_mode(payload.citation_mode),
+                citation_mode=_resolve_citation_mode(
+                    payload.citation_mode, _command_definition
+                ),
+                command=_command_definition.id if _command_definition else None,
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -1648,15 +1667,30 @@ class ChatStreamService:
         # (no new SSE event schema). Direct Prepared constructions leave
         # it None; pipeline/loop treat that like a missing key (legacy
         # verified behaviour) for compat.
+        # Slice G: the command template travels as structured state
+        # (instruction text + exhaustive flag), never parsed from the
+        # message text. Unknown/unavailable ids resolve to no command.
+        _command_definition = resolve_command(prepared.command)
+        if _command_definition is not None and not _command_definition.available:
+            _command_definition = None
+        command_instruction = (
+            _command_definition.instruction if _command_definition else ""
+        )
+        command_exhaustive = (
+            bool(_command_definition.exhaustive) if _command_definition else False
+        )
         citation_mode = (
-            _resolve_citation_mode(prepared.citation_mode)
-            if prepared.citation_mode is not None
+            _resolve_citation_mode(prepared.citation_mode, _command_definition)
+            if prepared.citation_mode is not None or _command_definition is not None
             else None
         )
         initial_state = {
             "task_id": str(prepared.sac_task_id or prepared.run_id),
             "directive": directive_text,
             "citation_mode": citation_mode,
+            "command": _command_definition.id if _command_definition else None,
+            "command_instruction": command_instruction,
+            "command_exhaustive": command_exhaustive,
             "conversation_history": prepared.conversation_history or [],
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []

@@ -663,11 +663,34 @@ def _is_uncited_claim(piece: str) -> bool:
     return len(cleaned.split()) >= 4
 
 
+_SYNTHESIS_LEAD_INS = (
+    "su khac biet chinh",
+    "do do",
+    "vi vay",
+    "tom lai",
+    "dieu nay dan den",
+    "dieu nay co the",
+    "nhu vay",
+    "ket luan",
+)
+
+
+def _is_synthesis_lead_in(piece: str) -> bool:
+    """True for sentences that restate/synthesise already-cited claims
+    ("The main difference is...", "Therefore...") rather than introducing
+    new factual claims. Only exempted by the caller when an earlier part
+    of the same draft already carries a citation marker; the LLM verifier
+    still judges entailment of the whole draft."""
+    normalized = _normalized_evidence_text(piece.strip().lstrip("*#- "))
+    return any(normalized.startswith(lead) for lead in _SYNTHESIS_LEAD_INS)
+
+
 def _uncited_factual_sentences(answer: str) -> list[str]:
     uncited: list[str] = []
     lines = answer.splitlines()
     index = 0
     in_fence = False
+    seen_marker = False
     while index < len(lines):
         stripped = lines[index].strip()
         if stripped.startswith("```") or stripped.startswith("~~~"):
@@ -699,6 +722,7 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
             bullet_block = "\n".join(lines[index:end + 1])
             marker_count = len(list(_CITATION_PATTERN.finditer(bullet_block)))
             if marker_count >= 1:
+                seen_marker = True
                 index = end + 1
                 continue
             block_lines = lines[index:end + 1]
@@ -721,6 +745,7 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
                 # a marker anywhere in the paragraph covers its sentences
                 # for this deterministic pre-filter; the LLM verifier still
                 # judges entailment per claim.
+                seen_marker = True
                 index = end + 1
                 continue
         for line in block_lines:
@@ -737,9 +762,12 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
                     uncited.append(line.strip())
                 continue
             if _CITATION_PATTERN.search(line):
+                seen_marker = True
                 continue
             for piece in re.split(r"(?<!\d)(?<=[.!?])\s+", line):
                 piece = piece.strip()
+                if seen_marker and _is_synthesis_lead_in(piece):
+                    continue
                 if _is_uncited_claim(piece) and piece not in uncited:
                     uncited.append(piece)
         index = end + 1

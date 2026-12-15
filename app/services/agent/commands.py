@@ -1,0 +1,135 @@
+"""Command registry (SPEED_ACCURACY_PLAN slice G).
+
+The backend is the source of truth for the composer command list
+(DeepTutor capability-manifest / harness slash-command style): each
+available command is a registry entry carrying a formatting
+instruction template, an optional ``citation_mode`` suggestion and an
+``exhaustive`` flag. Commands that do not exist yet are registered
+with ``available=False`` so the frontend can render them disabled
+with a beta tooltip instead of inventing its own list.
+
+The backend never parses a command prefix out of the message text
+(that is the frozen slice-F rule for ``/cite``); the frontend strips
+the command and sends the structured ``command`` field per turn.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CommandDefinition:
+    id: str
+    label: str
+    detail: str
+    instruction: str = ""
+    citation_mode: str | None = None
+    exhaustive: bool = False
+    available: bool = True
+
+
+_BETA_DETAIL = "Sẽ có trong bản beta — chưa có lệnh này"
+
+COMMAND_REGISTRY: dict[str, CommandDefinition] = {
+    "explain": CommandDefinition(
+        id="explain",
+        label="Giải thích",
+        detail="Giải thích có cấu trúc và trích dẫn cho từng ý.",
+        instruction=(
+            "Trình bày theo cấu trúc: trích dẫn/định nghĩa gốc, giải thích "
+            "ý nghĩa, cách áp dụng thực tế, trường hợp ngoại lệ nếu có. "
+            "Mỗi ý một câu kèm trích dẫn."
+        ),
+        citation_mode="verified",
+    ),
+    "compare": CommandDefinition(
+        id="compare",
+        label="So sánh",
+        detail="So sánh theo bảng với trích dẫn trong từng hàng.",
+        instruction=(
+            "So sánh theo bảng markdown: mỗi hàng một tiêu chí, có trích "
+            "dẫn trong từng hàng; sau bảng kết luận khác biệt chính và ý "
+            "nghĩa thực tế, câu kết luận cũng phải kết thúc bằng marker "
+            "trích dẫn của cả hai văn bản đã nêu."
+        ),
+        citation_mode="verified",
+    ),
+    "find": CommandDefinition(
+        id="find",
+        label="Tìm điều khoản",
+        detail="Liệt kê mọi điều khoản liên quan, không bỏ sót.",
+        instruction=(
+            "Liệt kê mọi điều khoản liên quan đến chủ đề, mỗi điều khoản "
+            "một mục kèm trích dẫn; không bỏ sót điều khoản liên quan "
+            "trong tài liệu."
+        ),
+        citation_mode="verified",
+        exhaustive=True,
+    ),
+    "table": CommandDefinition(
+        id="table",
+        label="Bảng",
+        detail="Trả lời chủ yếu dạng bảng markdown.",
+        instruction=(
+            "Trả lời chủ yếu dạng bảng markdown: mỗi hàng một mục, cột "
+            "cuối 'Nguồn' chứa marker trích dẫn của hàng đó; hạn chế văn "
+            "xuôi ngoài bảng."
+        ),
+        citation_mode=None,
+    ),
+    "goal": CommandDefinition(
+        id="goal", label="Goal", detail=_BETA_DETAIL, available=False,
+    ),
+    "plan": CommandDefinition(
+        id="plan", label="Plan", detail=_BETA_DETAIL, available=False,
+    ),
+    "browser": CommandDefinition(
+        id="browser", label="Browser", detail=_BETA_DETAIL, available=False,
+    ),
+    "debug": CommandDefinition(
+        id="debug", label="Debug", detail=_BETA_DETAIL, available=False,
+    ),
+    "terminal": CommandDefinition(
+        id="terminal", label="Terminal", detail=_BETA_DETAIL, available=False,
+    ),
+}
+
+
+def resolve_command(command_id: str | None) -> CommandDefinition | None:
+    """Look a command up case-insensitively; unknown ids return None."""
+    if not isinstance(command_id, str):
+        return None
+    return COMMAND_REGISTRY.get(command_id.strip().lower())
+
+
+def _public_entry(definition: CommandDefinition) -> dict[str, object]:
+    return {
+        "id": definition.id,
+        "label": definition.label,
+        "detail": definition.detail,
+        "available": definition.available,
+    }
+
+
+def list_commands() -> dict:
+    """Frontend menu payload: usable commands plus beta placeholders."""
+    commands = [
+        _public_entry(definition)
+        for definition in COMMAND_REGISTRY.values()
+        if definition.available
+    ]
+    unavailable = [
+        _public_entry(definition)
+        for definition in COMMAND_REGISTRY.values()
+        if not definition.available
+    ]
+    return {"commands": commands, "unavailable": unavailable}
+
+
+__all__ = [
+    "COMMAND_REGISTRY",
+    "CommandDefinition",
+    "list_commands",
+    "resolve_command",
+]

@@ -30,6 +30,7 @@ class ComposeFacetArgs(BaseModel):
     evidence: list[EvidenceEntry] = Field(default_factory=list, description="Filtered evidence entries for this facet, each with its public citation index.")
     response_language: str = Field(default="vi", description="Language code for the segment (vi/en/...).")
     feedback: str = Field(default="", description="Previous verification feedback to address when recomposing a rejected segment.")
+    instruction: str = Field(default="", description="Optional formatting instruction from the user-selected command (slice G registry template); injected as its own prompt section without overriding citation rules.")
 
 
 _EVIDENCE_DISCIPLINE = (
@@ -85,6 +86,10 @@ async def compose_facet_handler(ctx: ToolContext, args: ComposeFacetArgs) -> Too
         + _EVIDENCE_DISCIPLINE
         + response_language_instruction(args.response_language or "vi")
     )
+    if args.instruction and args.instruction.strip():
+        system_prompt += (
+            f"\nYêu cầu định dạng từ lệnh người dùng: {args.instruction.strip()}\n"
+        )
     if args.feedback:
         system_prompt += f"\nPrevious attempt failed verification: {args.feedback}. Fix it."
     messages = [

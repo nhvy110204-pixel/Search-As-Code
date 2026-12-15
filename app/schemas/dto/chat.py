@@ -27,6 +27,11 @@ class ChatStreamRequest(BaseModel):
         pattern=r"^(off|verified)$",
         description="Chế độ trích dẫn cho lượt này: 'off' bỏ vòng kiểm chứng citation bằng LLM (vẫn giữ marker/panel nguồn và checker thuần code), 'verified' bật toàn bộ verify+retry; bỏ trống = mặc định cấu hình máy chủ (CITATION_MODE_DEFAULT). Frontend gửi trường cấu trúc này mỗi lượt (backend không parse tiền tố lệnh trong nội dung tin nhắn)",
     )
+    command: Optional[str] = Field(
+        None,
+        pattern=r"^(explain|compare|find|table)$",
+        description="Lệnh người dùng chọn cho lượt này (backend là nguồn sự thật qua GET /chat/commands); bỏ trống = trả lời thường. Frontend gửi trường cấu trúc này mỗi lượt (backend không parse tiền tố lệnh trong nội dung tin nhắn)",
+    )
     resume_after_event_id: Optional[int] = Field(
         None,
         ge=0,
@@ -76,6 +81,9 @@ class PreparedChatStream:
     # None only for direct/legacy constructors, which keep the pre-slice-F
     # behaviour (missing-key compat in pipeline/loop).
     citation_mode: str | None = None
+    # Resolved (available) command id for this turn (slice G), attached by
+    # prepare_stream; None for no command / legacy constructors.
+    command: str | None = None
     # Set only on the idempotent-resume path: the in-process attachment of
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None

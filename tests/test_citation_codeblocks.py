@@ -160,6 +160,24 @@ def test_uncited_paragraph_with_trailing_citation_passes():
     assert uncited
 
 
+def test_uncited_synthesis_sentence_after_cited_claims_passes():
+    # Regression (salary/KPI /compare test): a concluding synthesis
+    # sentence restating already-cited definitions was flagged uncited,
+    # rejecting the whole facet twice. Synthesis lead-ins are exempt only
+    # after an earlier marker exists in the draft.
+    answer = (
+        "## Định nghĩa trong từng tài liệu\n"
+        "- **Quy chế Lương**: \"Ngày làm việc\" là các ngày từ Thứ Hai đến Thứ Sáu [2].\n"
+        "- **Quy định KPI**: \"Ngày làm việc\" là mọi ngày trừ Chủ nhật [5].\n"
+        "Sự khác biệt chính giữa hai định nghĩa là quy chế Lương chỉ tính các ngày từ Thứ Hai đến Thứ Sáu.\n"
+        "Điều này dẫn đến ảnh hưởng khác nhau trong việc chấm công và tính lương của nhân viên."
+    )
+    assert _uncited_factual_sentences(answer) == []
+    # Without any earlier marker the same synthesis sentences stay flagged.
+    uncited = _uncited_factual_sentences(answer.replace(" [2]", "").replace(" [5]", ""))
+    assert uncited
+
+
 def test_uncited_factual_sentences_still_flags_uncited_claim_under_heading():
     answer = (
         "## Lương cơ bản tháng này\n"

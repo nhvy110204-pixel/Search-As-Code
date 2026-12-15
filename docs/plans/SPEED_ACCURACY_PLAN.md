@@ -273,6 +273,23 @@ trên composer) bật lại toàn bộ vòng kiểm chứng + retry cho lượt/
 - **Đã triển khai (2026-12-16)**: backend (DTO field + resolve qua settings mặc định `off`, pipeline/legacy gate, cache chỉ lưu khi verified) và frontend (`/cite` trong popup = toggle dính phiên kèm chip tắt, gõ `/cite` đầu tin nhắn = one-shot một lượt, luôn gửi `citation_mode` cấu trúc — backend không parse văn bản). Khuôn mẫu áp dụng: mode dính theo phiên + reference một lượt của DeepTutor; lệnh là registry entry có handler + chip mode trên composer của harness.
 - **Đo sống cùng câu QL1**: thường (off) 15,4s · 6.317 tokens, 0 lời gọi verify trong audit; `/cite` (verified) 27,8s · 8.707 tokens, 2 lời gọi verify — đúng đáp án 22/33/55 triệu ở cả hai chế độ, verified tốn thêm ~45% thời gian và ~38% token.
 
+## Lát G — Command registry + trạng thái beta cho lệnh/mode chưa có
+
+Bài học từ hai mẫu: lệnh/mode là registry entry có handler thật (DeepTutor capability
+manifest, harness plugin command), không phải nhãn tĩnh phía client. Hướng chuẩn hoá:
+
+- **Backend là nguồn sự thật**: `app/services/agent/commands.py` khai báo từng lệnh
+  {id, nhãn, mô tả, template chỉ thị, gợi ý citation_mode, cờ exhaustive}; endpoint
+  `GET /api/v1/chat/commands` trả danh sách dùng được + danh sách chưa có (`available=false`).
+- **Request theo lượt**: thêm trường cấu trúc `command` (explain/compare/find/table);
+  `/cite` giữ đường riêng qua `citation_mode` như lát F. Resolve mặc định:
+  trường tường minh của lượt > gợi ý của lệnh > settings default.
+- **Frontend**: menu lệnh hiển thị cả lệnh chưa có nhưng khóa (disabled) kèm tooltip
+  "Beta — chưa có lệnh này"; option mode chưa có (Plan/Deep Research) trong dropdown
+  mode cũng disabled kèm tooltip "Beta — chưa có mode này" thay vì chọn được rồi không có tác dụng.
+- Lệnh mới đợt này: `/explain`, `/compare`, `/find` (exhaustive khi khớp ngưỡng), `/table` —
+  đều là template chỉ thị bơm vào compose/finalizer qua tham số tường minh, không parse văn bản.
+
 ## Thứ tự thực hiện
 
 Đợt 1 (song song): A (đo token), B (kiểm tra khoảng/toàn văn), C (song song tiền xử lý + tách xác định).

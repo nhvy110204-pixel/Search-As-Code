@@ -453,7 +453,16 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
                 f"Question: {directive}\n\n"
                 f"Retrieved Evidence:\n{evidence_str}"
             )
-        
+
+        # Slice G: append the command formatting instruction (structured
+        # state from the registry template) at the end of the human
+        # prompt instructions; existing citation rules stay untouched.
+        _command_instruction = str(state.get("command_instruction") or "").strip()
+        if _command_instruction:
+            human_prompt += (
+                f"\n\nYêu cầu định dạng từ lệnh người dùng: {_command_instruction}"
+            )
+
         messages = [
             SystemMessage(content=system_prompt),
             HumanMessage(content=human_prompt)

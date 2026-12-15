@@ -318,11 +318,13 @@ class FacetPipeline:
         existing_hits: list[Any],
         *,
         reserve_calls: int,
+        max_chunks: int | float | None = None,
     ) -> tuple[list[Any] | None, int]:
         """Load every chunk of the project via document.list/document.read.
 
         Returns ``(hits, unique_chunk_count)`` only when the whole project
-        fits ``EXHAUSTIVE_MAX_CHUNKS`` and the loaded content fits
+        fits the effective chunk ceiling (``max_chunks`` when given, else
+        ``EXHAUSTIVE_MAX_CHUNKS``) and the loaded content fits
         ``EXHAUSTIVE_MAX_CHARS``; any other outcome returns ``(None, 0)``
         so the caller keeps the pre-exhaustive hits untouched. The real
         per-document chunk count is ``chunk_count`` inside each
@@ -375,7 +377,13 @@ class FacetPipeline:
                 return _skip("document.list entry missing chunk_count/document_id")
             total_chunks += chunk_count
             doc_specs.append((str(document_id), str(document.get("file_name") or ""), chunk_count))
-        if total_chunks == 0 or total_chunks > EXHAUSTIVE_MAX_CHUNKS:
+        # Effective chunk ceiling: the caller's value when given (slice G
+        # passes infinity for an exhaustive command), else the module
+        # canary constant. The char ceiling below is unchanged either way.
+        _effective_max_chunks = (
+            EXHAUSTIVE_MAX_CHUNKS if max_chunks is None else max_chunks
+        )
+        if total_chunks == 0 or total_chunks > _effective_max_chunks:
             return None, 0
 
         estimated_calls = 1 + sum(
@@ -462,6 +470,10 @@ class FacetPipeline:
         # Slice F: only an explicit "off" skips the LLM verifier; a missing
         # key (every non-stream caller) keeps the legacy verified behaviour.
         citation_off = state.get("citation_mode") == "off"
+        # Slice G: structured command template from the registry, carried
+        # in state by the chat stream (never parsed from message text).
+        command_instruction = str(state.get("command_instruction") or "")
+        command_exhaustive = bool(state.get("command_exhaustive"))
 
         if not tracker.facets:
             plan = await self._registry.execute("facet.plan", ctx, {"directive": directive})
@@ -487,13 +499,23 @@ class FacetPipeline:
         # falls back to the hits above, exactly as the supplement path
         # would have run without this block.
         exhaustive_evidence_chunks = 0
-        if EXHAUSTIVE_MAX_CHUNKS > 0 and (state.get("project_id") or ctx.project_id):
+        # Slice G: an exhaustive command (e.g. /find) runs exhaustive
+        # loading even when the canary constant is 0, with an unbounded
+        # chunk ceiling; the char ceiling inside _load_exhaustive_hits
+        # still applies unchanged.
+        _effective_max_chunks = (
+            float("inf") if command_exhaustive else EXHAUSTIVE_MAX_CHUNKS
+        )
+        if (
+            EXHAUSTIVE_MAX_CHUNKS > 0 or command_exhaustive
+        ) and (state.get("project_id") or ctx.project_id):
             try:
                 exhaustive_hits, loaded_count = await self._load_exhaustive_hits(
                     state,
                     ctx,
                     evidence_hits,
                     reserve_calls=2 * len(tracker.facets),
+                    max_chunks=_effective_max_chunks,
                 )
                 if exhaustive_hits:
                     candidate_hits = _dedupe_hits([*evidence_hits, *exhaustive_hits])
@@ -677,6 +699,7 @@ class FacetPipeline:
                 compose_calls.append(ToolCallRequest("answer.compose_facet", {
                     "facet": facet.text, "directive": directive,
                     "evidence": per_facet_entries[idx], "response_language": language,
+                    "instruction": command_instruction,
                 }))
         drafts: dict[int, str] = {}
         if compose_calls:
@@ -716,6 +739,7 @@ class FacetPipeline:
                     "answer.compose_facet", ctx,
                     {"facet": facet.text, "directive": directive,
                      "evidence": per_facet_entries[idx], "response_language": language,
+                     "instruction": command_instruction,
                      "feedback": "; ".join(reasons)[:500]},
                 )
                 if retry.content:
@@ -736,6 +760,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
+                         "instruction": command_instruction,
                          "feedback": violations[0].message[:500]},
                     )
                     if retry.content:
@@ -774,6 +799,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
+                         "instruction": command_instruction,
                          "feedback": premise_violations[0].message[:500]},
                     )
                     if retry.content:
@@ -816,6 +842,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
+                         "instruction": command_instruction,
                          "feedback": money_violations[0].message[:500]},
                     )
                     if retry.content:
@@ -1003,6 +1030,7 @@ class FacetPipeline:
                     "answer.compose_facet", ctx,
                     {"facet": tracker.facets[target_idx].text, "directive": directive,
                      "evidence": per_facet_entries[target_idx], "response_language": language,
+                     "instruction": command_instruction,
                      "feedback": violation.message[:500]},
                 )
                 if retry.content:
