@@ -37,9 +37,14 @@ class ToolHost:
         *,
         cancellation: Any = None,
         registry: AgentToolRegistry | None = None,
+        bus: Any = None,
     ) -> None:
         self._cancellation = cancellation
         self._registry = registry or build_default_registry()
+        # Lát J: the run's event bus, so a model-callable tool can open a
+        # public event (ask.user pauses the turn for a user question).
+        # None keeps every existing host (and its tests) unchanged.
+        self._bus = bus
 
     @property
     def registry(self) -> AgentToolRegistry:
@@ -51,7 +56,11 @@ class ToolHost:
     async def reasoner(self, state, config=None):
         if getattr(settings, "AGENT_TOOL_CALLING_ENABLED", False):
             return await run_tool_calling_turn(
-                state, config, registry=self._registry, cancellation=self._cancellation
+                state,
+                config,
+                registry=self._registry,
+                cancellation=self._cancellation,
+                emit=(self._bus.publish if self._bus is not None else None),
             )
         return await reasoner_node(state, config)
 

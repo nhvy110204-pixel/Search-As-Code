@@ -8,6 +8,14 @@ a single ``asyncio.Event`` plus a ``cancel_reason``:
 * the total stream deadline (``CHAT_STREAM_TOTAL_TIMEOUT_SECONDS``),
 * budget exhaustion (signalled by the stream loop, Phase 0.5 accounting).
 
+The total deadline is a *run* deadline, not a wall-clock one: while a turn
+is paused waiting for the user (plan review / ``ask.user``, Lát J) the run
+is not hanging, it is waiting for a human. ``pause_deadline()`` freezes
+the remaining budget for exactly that window, so a user who thinks for
+five minutes does not get their turn killed by a provider deadline. Every
+other source (user stop, client disconnect, budget) still fires during a
+pause.
+
 Rules:
 * ``cancel()`` is idempotent; when several sources fire, the surviving
   reason is the highest-priority one
@@ -90,6 +98,11 @@ class CancellationController:
         self._event = asyncio.Event()
         self._reason: CancellationReason | None = None
         self._started_at = time.perf_counter()
+        # Deadline clock: separate from ``_started_at`` (which feeds
+        # ``elapsed_s``) so pausing it never rewinds reported elapsed time.
+        self._deadline_started_at = self._started_at
+        self._deadline_paused = False
+        self._deadline_budget_s = self._total_timeout_s
         self._watcher_tasks: list[asyncio.Task] = []
         self._started = False
 
@@ -105,6 +118,54 @@ class CancellationController:
     @property
     def elapsed_s(self) -> float:
         return time.perf_counter() - self._started_at
+
+    # -- total-deadline pause (Lát J) ----------------------------------------
+    @property
+    def deadline_paused(self) -> bool:
+        return self._deadline_paused
+
+    def pause_deadline(self) -> None:
+        """Freeze the total deadline while the turn waits for the user.
+
+        Idempotent: nested pauses (a question inside a plan review) keep
+        the *first* frozen budget, so the wait window cannot be extended
+        by pausing twice.
+        """
+        if self._deadline_paused or self._total_timeout_s <= 0:
+            return
+        self._deadline_budget_s = max(0.0, self._deadline_budget())
+        self._deadline_paused = True
+        logger.info(
+            "Total deadline paused while waiting for the user run_id=%s "
+            "elapsed_s=%.1f remaining_s=%.1f",
+            self.run_id,
+            self.elapsed_s,
+            self._deadline_budget_s,
+        )
+
+    def resume_deadline(self) -> None:
+        """Resume the total deadline with the budget left before the pause."""
+        if not self._deadline_paused:
+            return
+        remaining = self._deadline_budget_s
+        self._deadline_paused = False
+        self._deadline_started_at = time.perf_counter()
+        # The frozen budget becomes the new total from here on.
+        self._total_timeout_s = remaining
+        self._deadline_budget_s = remaining
+        logger.info(
+            "Total deadline resumed run_id=%s remaining_s=%.1f",
+            self.run_id,
+            remaining,
+        )
+
+    def _deadline_budget(self) -> float:
+        """Remaining total-deadline budget in seconds (0 = expired)."""
+        if self._deadline_paused:
+            return self._deadline_budget_s
+        return self._total_timeout_s - (
+            time.perf_counter() - self._deadline_started_at
+        )
 
     def cancel(self, reason: CancellationReason | str) -> bool:
         """Signal cancellation. Idempotent; returns True if newly cancelled.
@@ -154,11 +215,9 @@ class CancellationController:
         """Check the external sources once. Returns True if now cancelled."""
         if self._event.is_set():
             return True
-        # Total deadline first: cheap and deterministic.
-        if (
-            self._total_timeout_s > 0
-            and self.elapsed_s >= self._total_timeout_s
-        ):
+        # Total deadline first: cheap and deterministic. While the turn is
+        # paused for the user the budget is frozen, so this no-ops.
+        if self._total_timeout_s > 0 and self._deadline_budget() <= 0:
             self.cancel(CancellationReason.TOTAL_TIMEOUT)
             return True
         try:
@@ -196,12 +255,21 @@ class CancellationController:
     async def _watch_deadline(self) -> None:
         if self._total_timeout_s <= 0:
             return
-        try:
-            await asyncio.wait_for(
-                self._event.wait(), timeout=self._total_timeout_s
-            )
-        except asyncio.TimeoutError:
-            self.cancel(CancellationReason.TOTAL_TIMEOUT)
+        while not self._event.is_set():
+            budget = self._deadline_budget()
+            if budget <= 0:
+                self.cancel(CancellationReason.TOTAL_TIMEOUT)
+                return
+            try:
+                await asyncio.wait_for(
+                    self._event.wait(),
+                    timeout=min(budget, max(self._poll_interval_s, 0.25)),
+                )
+                return
+            except asyncio.TimeoutError:
+                # Paused or still running: re-read the (possibly frozen)
+                # budget instead of firing on a stale deadline.
+                continue
 
     # -- lifecycle -------------------------------------------------------------
     async def start(self) -> "CancellationController":

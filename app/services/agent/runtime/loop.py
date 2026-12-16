@@ -33,6 +33,8 @@ from app.core.llm.usage_tracking import (
     token_usage_scope,
 )
 from app.core.logger import service_boundary
+from app.services.agent.modes.contract import LoopStrategy
+from app.services.agent.modes.plan import build_plan_document
 from app.services.agent.modes.router import ModeRouter
 from app.services.agent.steps.citation_validator import citation_validator_node
 from app.services.agent.steps.execution_validator import execution_validator_node
@@ -46,6 +48,12 @@ from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     StreamCancelled,
+)
+from app.services.agent.runtime.interaction import (
+    InteractionKind,
+    get_interaction_broker,
+    pause_turn_deadline,
+    resume_turn_deadline,
 )
 from app.services.agent.runtime.sse_payloads import (
     hit_matches_evidence as _hit_matches_evidence,
@@ -288,6 +296,21 @@ class AgentLoopRunner:
                     run_state.values["mode_snapshot"] = snapshot.to_dict()
                     run_state.values["agent_mode"] = snapshot.mode_id
             await self._search_loop(run_state, config)
+            if run_state.values.get("plan_review_decision") not in (None, "", "approved"):
+                # The plan was rejected or the review wait timed out: the
+                # turn stops before any retrieval happens and answers with
+                # the notice the gate already wrote into ``final_answer``.
+                # No synthesis, no memory extraction - nothing was learned.
+                notice = str(run_state.values.get("final_answer") or "")
+                run_state.synthesis.final_answer = notice
+                run_state.synthesis.validated_final_answer = notice
+                if notice:
+                    self._emit("message.delta", {"content": notice})
+                self._emit(
+                    "run.completed",
+                    {"status": "completed", "validated": False},
+                )
+                return run_state
             await self._synthesis_loop(run_state, config)
             await self._memory_extraction_step(run_state, config)
             run_state.sync_from_values()
@@ -307,6 +330,129 @@ class AgentLoopRunner:
                 dict(vars(record)) for record in collector.records
             ]
             self._bus.mark_closed()
+
+    def _is_plan_gated(self, run_state: AgentRunState) -> bool:
+        """True when this run's frozen mode snapshot is plan-gated."""
+        snapshot = run_state.mode_snapshot
+        if snapshot is None:
+            return False
+        strategy = getattr(snapshot, "loop_strategy", "")
+        return str(strategy) == LoopStrategy.PLAN_GATED_LOOP.value
+
+    async def _plan_review_gate(
+        self, run_state: AgentRunState, config: Any
+    ) -> bool:
+        """Hold the turn until the user reviews the plan.
+
+        Returns True when the plan was approved (the turn continues) and
+        False when it was rejected or the wait timed out (the turn stops
+        before any retrieval happens).
+
+        The turn pauses *in place*: the SSE connection stays open, the run
+        keeps its state, and the answer arrives on the interaction answer
+        endpoint. The same pattern as the DeepTutor ``ask_user`` flow.
+        """
+        identity = run_state.identity
+        language = identity.response_language or "en"
+        plan_content = build_plan_document(run_state.values, language=language)
+        broker = get_interaction_broker()
+        request = broker.create(
+            kind=InteractionKind.PLAN_REVIEW,
+            run_id=str(identity.run_id),
+            session_id=str(identity.session_id or ""),
+            user_id=str(identity.user_id or ""),
+            question=(
+                "Kế hoạch đã sẵn sàng. Bạn muốn tôi thực thi theo kế hoạch này?"
+                if language != "en"
+                else "The plan is ready. Should I execute it?"
+            ),
+            options=("approve", "reject"),
+            plan_content=plan_content,
+            ttl_s=int(getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900),
+        )
+        self._emit(
+            "plan.review",
+            {
+                "interaction_id": request.id,
+                "kind": InteractionKind.PLAN_REVIEW,
+                "status": "pending",
+                "question": request.question,
+                "options": list(request.options),
+                "plan_content": plan_content,
+                "run_id": str(identity.run_id),
+            },
+        )
+        timeout_s = float(
+            getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900
+        )
+        # The user's review time is human time, not run time: freeze the
+        # total stream deadline while the plan waits for an answer.
+        if self._cancellation is not None:
+            pauser = getattr(self._cancellation, "pause_deadline", None)
+            if callable(pauser):
+                pauser()
+        # The user's review time is human time, not run time: freeze the
+        # total stream deadline while the plan waits for an answer.
+        pause_turn_deadline(self._cancellation)
+        try:
+            answer = await broker.wait(
+                request,
+                timeout_s,
+                (self._cancellation.is_cancelled if self._cancellation is not None else None),
+            )
+        finally:
+            broker.release(request.id)
+            resume_turn_deadline(self._cancellation)
+        if answer is None:
+            logger.info(
+                "Plan review timed out run_id=%s interaction_id=%s",
+                identity.run_id,
+                request.id,
+            )
+            run_state.values["plan_review_decision"] = "timeout"
+            run_state.values["final_answer"] = (
+                "Mình đã chờ duyệt kế hoạch quá lâu nên dừng lượt này. Hãy gửi lại yêu cầu khi bạn sẵn sàng."
+                if language != "en"
+                else "I waited too long for the plan review, so I stopped this turn. Send the request again when you are ready."
+            )
+            run_state.values["is_complete"] = True
+            return False
+        decision = (answer.decision or "").strip().lower()
+        approved = decision == "approved" or (
+            not decision and answer.answer.strip().lower() in {"approve", "approved", "yes"}
+        )
+        run_state.values["plan_review_decision"] = "approved" if approved else "rejected"
+        run_state.values["plan_review_feedback"] = answer.answer
+        if approved:
+            self._emit(
+                "plan.review",
+                {
+                    "interaction_id": request.id,
+                    "kind": InteractionKind.PLAN_REVIEW,
+                    "status": "approved",
+                    "question": request.question,
+                    "run_id": str(identity.run_id),
+                },
+            )
+            return True
+        self._emit(
+            "plan.review",
+            {
+                "interaction_id": request.id,
+                "kind": InteractionKind.PLAN_REVIEW,
+                "status": "rejected",
+                "question": request.question,
+                "feedback": answer.answer,
+                "run_id": str(identity.run_id),
+            },
+        )
+        run_state.values["final_answer"] = (
+            "Kế hoạch đã bị từ chối nên mình không thực thi. Bạn có thể sửa yêu cầu rồi gửi lại."
+            if language != "en"
+            else "The plan was rejected, so I did not execute it. Adjust the request and send it again."
+        )
+        run_state.values["is_complete"] = True
+        return False
 
     def _emit_retrieval_previews(
         self, run_state: AgentRunState, emitted: set[str]
@@ -348,6 +494,24 @@ class AgentLoopRunner:
         self._emit("agent.plan", {"status": "started"})
         plan_started = time.perf_counter()
         await self._step("planner", run_state, config)
+
+        # Lát J: in Plan mode the turn waits for the user to approve the
+        # plan before anything is retrieved or executed. The gate sits
+        # between the planner and the search phase, so the "searching"
+        # progress text is only sent once the plan was approved.
+        if self._is_plan_gated(run_state):
+            approved = await self._plan_review_gate(run_state, config)
+            if not approved:
+                self._emit(
+                    "agent.plan",
+                    {
+                        "status": "completed",
+                        "content": "Kế hoạch đã dừng ở bước duyệt của bạn.",
+                        "duration_ms": int((time.perf_counter() - plan_started) * 1000),
+                    },
+                )
+                return
+
         self._emit(
             "agent.plan",
             {

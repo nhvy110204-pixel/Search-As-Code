@@ -51,9 +51,11 @@ class ModeSnapshot:
     mode_id: str
     loop_strategy: str
     stages: tuple[str, ...] = ()
+    tools_used: tuple[str, ...] = ()
     budget_profile: BudgetProfile = field(default_factory=BudgetProfile)
     approval_gates: tuple[str, ...] = ()
     memory_profile: str = "default"
+    fallback_route: str | None = None
     source: str = "settings"
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,8 +63,10 @@ class ModeSnapshot:
             "mode_id": self.mode_id,
             "loop_strategy": self.loop_strategy,
             "stages": list(self.stages),
+            "tools_used": list(self.tools_used),
             "approval_gates": list(self.approval_gates),
             "memory_profile": self.memory_profile,
+            "fallback_route": self.fallback_route,
             "source": self.source,
             "budget_profile": {
                 "max_turns": self.budget_profile.max_turns,
@@ -83,9 +87,11 @@ class ModeSnapshot:
                 else definition.loop_strategy
             ),
             stages=tuple(definition.stages),
+            tools_used=tuple(definition.tools_used),
             budget_profile=definition.budget_profile,
             approval_gates=tuple(definition.approval_gates),
             memory_profile=definition.memory_profile,
+            fallback_route=definition.fallback_route,
             source=source,
         )
 

@@ -1,0 +1,839 @@
+"""Lát J2/J3: a real Plan mode (registry + review gate) and ask_user pause.
+
+Covers the two behaviours that make "mode" more than a label:
+
+- ``ModeRegistry`` really registers ``plan`` with a plan-gated loop strategy
+  and a ``plan_review`` approval gate, and the run freezes a snapshot that
+  carries enough data (``tools_used``, ``fallback_route``) to steer the run;
+- a plan-gated turn *pauses in place*: it emits ``plan.review``, waits for
+  the user, and either continues (approved) or stops with a notice and no
+  retrieval (rejected / timed out);
+- ``ask.user`` is a model-callable tool that pauses the same way and hands
+  the user's answer back to the model, mounted only when the interaction
+  feature flag is on;
+- the interaction broker settles the first answer once, survives an answer
+  arriving in another process (Redis), and the answer endpoint rejects a
+  foreign / duplicate / unknown answer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+from app.api.controllers.chat import answer_chat_interaction, router as chat_router
+from app.config.settings import settings
+from app.services.agent.modes.contract import (
+    AgentMode,
+    BudgetProfile,
+    LoopStrategy,
+    ModeDefinition,
+    ModeSnapshot,
+)
+from app.services.agent.modes.plan import build_plan_document
+from app.services.agent.modes.registry import (
+    ModeRegistry,
+    build_default_mode_registry,
+)
+from app.services.agent.modes.router import ModeRouter
+from app.services.agent.runtime.cancellation import (
+    CancellationController,
+    CancellationReason,
+)
+from app.services.agent.runtime.interaction import (
+    InteractionAnswer,
+    InteractionBroker,
+    InteractionKind,
+    InteractionRequest,
+    get_interaction_broker,
+)
+from app.services.agent.runtime.loop import AgentLoopRunner
+from app.services.agent.runtime.state import AgentRunState, RunIdentity
+from app.services.agent.runtime.stream_bus import StreamBus
+from app.services.agent.tools.catalog import build_default_registry
+from app.services.agent.tools.catalog.ask_user import AskUserArgs, register_ask_user_tools
+from app.services.agent.tools.contract import ToolContext, ToolResult
+from app.services.agent.tools.mount import (
+    ToolMountFlags,
+    compose_enabled_tools,
+    model_visible_tools,
+)
+
+
+class _MockRedis:
+    """Minimal Redis stand-in (get/set/setex) honouring ``nx``."""
+
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
+
+    def setex(self, key, ttl, value):
+        self.store[key] = value
+        return True
+
+
+# --------------------------------------------------------------------------
+# Mode registry / snapshot
+# --------------------------------------------------------------------------
+
+
+def test_default_registry_registers_plan():
+    registry = build_default_mode_registry()
+    assert "plan" in registry
+    definition = registry.get("plan")
+    assert definition.id is AgentMode.PLAN
+    assert definition.loop_strategy is LoopStrategy.PLAN_GATED_LOOP
+    assert definition.approval_gates == ("plan_review",)
+    assert "sandbox.exec" in definition.tools_used
+
+
+def test_plan_is_not_registered_when_disabled_by_env(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_MODES_ENABLED", ["normal"], raising=False)
+    registry = build_default_mode_registry(["normal"])
+    assert "plan" not in registry
+    # Lookup still fails closed to NORMAL, never to plan.
+    assert registry.get("plan").id is AgentMode.NORMAL
+    router = ModeRouter(registry=registry)
+    assert router.resolve_requested("plan") is None
+
+
+def test_mode_snapshot_carries_dispatch_data():
+    definition = ModeDefinition(
+        id=AgentMode.PLAN,
+        display_name="Plan",
+        description="x",
+        stages=("planner", "plan_gate"),
+        tools_used=("retrieval.query", "sandbox.exec"),
+        loop_strategy=LoopStrategy.PLAN_GATED_LOOP,
+        budget_profile=BudgetProfile(max_turns=3),
+        approval_gates=("plan_review",),
+        fallback_route="normal",
+    )
+    snapshot = ModeSnapshot.from_definition(definition, source="state")
+    payload = snapshot.to_dict()
+    assert payload["tools_used"] == ["retrieval.query", "sandbox.exec"]
+    assert payload["fallback_route"] == "normal"
+    assert payload["budget_profile"]["max_turns"] == 3
+    assert payload["approval_gates"] == ["plan_review"]
+
+
+def test_plan_resolves_from_router():
+    snapshot = ModeRouter().resolve_for_state({"agent_mode": "plan"})
+    assert snapshot.mode_id == "plan"
+    assert snapshot.loop_strategy == LoopStrategy.PLAN_GATED_LOOP.value
+    assert snapshot.approval_gates == ("plan_review",)
+
+
+# --------------------------------------------------------------------------
+# Plan document (pure renderer)
+# --------------------------------------------------------------------------
+
+
+def test_build_plan_document_renders_facets_and_steps():
+    state = {"directive": "So sánh SSE và WebSocket", "facets": ["SSE", "WebSocket"]}
+    document = build_plan_document(state, language="vi")
+    assert "Kế hoạch thực thi" in document
+    assert "SSE" in document and "WebSocket" in document
+    assert "Truy xuất" in document and "Soạn câu trả lời" in document
+
+
+def test_build_plan_document_uses_tracker_snapshot_when_plain_facets_absent():
+    state = {
+        "facet_tracker_state": {"facets": [{"text": "Chi phí vận hành"}]},
+    }
+    document = build_plan_document(state, language="en")
+    assert "Chi phí vận hành" in document
+    assert "Execution plan" in document
+
+
+def test_build_plan_document_handles_a_question_without_facets():
+    document = build_plan_document({"directive": "Xin chào"}, language="vi")
+    assert "không tách được" in document
+
+
+# --------------------------------------------------------------------------
+# Interaction broker
+# --------------------------------------------------------------------------
+
+
+def _broker() -> InteractionBroker:
+    return InteractionBroker()
+
+
+def _request(broker: InteractionBroker, **kwargs) -> InteractionRequest:
+    kwargs.setdefault("kind", InteractionKind.QUESTION)
+    kwargs.setdefault("run_id", "run-1")
+    kwargs.setdefault("session_id", "sess-1")
+    kwargs.setdefault("user_id", "user-1")
+    kwargs.setdefault("question", "Which one?")
+    return broker.create(**kwargs)
+
+
+def test_broker_returns_request_by_id():
+    broker = _broker()
+    request = _request(broker)
+    assert broker.get(request.id) == request
+    assert broker.get("nope") is None
+
+
+@pytest.mark.anyio
+async def test_broker_wakes_a_same_process_waiter_immediately():
+    broker = _broker()
+    request = _request(broker)
+    waiter = asyncio.create_task(broker.wait(request, 5.0))
+    await asyncio.sleep(0.05)
+    assert broker.answer(request.id, InteractionAnswer(answer="Option A"))
+
+    answer = await asyncio.wait_for(waiter, timeout=1.0)
+    assert answer is not None and answer.answer == "Option A"
+    broker.release(request.id)
+
+
+@pytest.mark.anyio
+async def test_broker_first_answer_wins():
+    broker = _broker()
+    request = _request(broker)
+    assert broker.answer(request.id, InteractionAnswer(answer="first")) is True
+    assert broker.answer(request.id, InteractionAnswer(answer="second")) is False
+    assert (await broker.wait(request, 0.05)).answer == "first"
+
+
+@pytest.mark.anyio
+async def test_broker_wait_times_out_without_an_answer():
+    broker = _broker()
+    request = _request(broker)
+    assert await broker.wait(request, 0.05) is None
+
+
+@pytest.mark.anyio
+async def test_broker_wait_stops_when_the_turn_is_cancelled():
+    broker = _broker()
+    request = _request(broker)
+    cancelled = {"value": False}
+
+    def probe() -> bool:
+        return cancelled["value"]
+
+    waiter = asyncio.create_task(broker.wait(request, 30.0, probe))
+    await asyncio.sleep(0.05)
+    cancelled["value"] = True
+    assert await asyncio.wait_for(waiter, timeout=1.0) is None
+
+
+@pytest.mark.anyio
+async def test_broker_picks_up_an_answer_written_by_another_worker(monkeypatch):
+    broker = _broker()
+    request = _request(broker)
+    mock_redis = _MockRedis()
+    monkeypatch.setattr(
+        "app.services.core.redis_service.redis_cache_service.redis", mock_redis
+    )
+    # No in-process waiter here: the "other worker" answer only exists in
+    # Redis, which the waiting side polls.
+    waiter = asyncio.create_task(broker.wait(request, 5.0))
+    await asyncio.sleep(0.05)
+    mock_redis.store["ragflash:interaction:%s:answer" % request.id] = (
+        '{"answer": "from another worker", "decision": null, '
+        '"answered_by": "user-9", "answered_at": 0.0}'
+    )
+    answer = await asyncio.wait_for(waiter, timeout=1.0)
+    assert answer is not None and answer.answer == "from another worker"
+
+
+@pytest.mark.anyio
+async def test_broker_answer_rejects_duplicate_in_another_worker(monkeypatch):
+    broker = _broker()
+    request = _request(broker)
+    mock_redis = _MockRedis()
+    monkeypatch.setattr(
+        "app.services.core.redis_service.redis_cache_service.redis", mock_redis
+    )
+    # First answer writes the Redis key (nx).
+    assert broker.answer(request.id, InteractionAnswer(answer="one")) is True
+    # A second submit cannot overwrite it.
+    assert broker.answer(request.id, InteractionAnswer(answer="two")) is False
+
+
+# --------------------------------------------------------------------------
+# Plan review gate through the real loop
+# --------------------------------------------------------------------------
+
+
+class _PlanGateHost:
+    """Minimal host: the planner seeds the facets, nothing else runs.
+
+    ``planner`` marks the run complete so that, once the plan is approved,
+    the search loop exits immediately and the turn stops at synthesis - the
+    test observes the gate, not the retrieval engine.
+    """
+
+    def __init__(self, facets: list[str] | None = None) -> None:
+        self.facets = facets if facets is not None else ["SSE", "WebSocket"]
+        self.calls: dict[str, int] = {}
+
+    def _count(self, name: str) -> int:
+        self.calls[name] = self.calls.get(name, 0) + 1
+        return self.calls[name]
+
+    async def planner(self, state, config=None):
+        self._count("planner")
+        return {"facets": list(self.facets), "is_complete": True, "stop_reason": "completed"}
+
+    async def reasoner(self, state, config=None):
+        self._count("reasoner")
+        return {"messages": []}
+
+    async def executor(self, state, config=None):
+        self._count("executor")
+        return {}
+
+    async def execution_validator(self, state, config=None):
+        self._count("execution_validator")
+        return {}
+
+    async def observer(self, state, config=None):
+        self._count("observer")
+        return {"is_complete": True}
+
+    async def finalizer(self, state, config=None):
+        self._count("finalizer")
+        return {"final_answer": "synthesised"}
+
+    async def citation_validator(self, state, config=None):
+        self._count("citation_validator")
+        return {"unverified_claims": None, "validated_evidence": []}
+
+    async def memory_extractor(self, state, config=None):
+        self._count("memory_extractor")
+        return {}
+
+
+def _plan_run_state(host: _PlanGateHost, *, language: str = "vi") -> AgentRunState:
+    run_id = uuid.uuid4()
+    identity = RunIdentity(
+        run_id=run_id,
+        task_id=run_id,
+        session_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        response_language=language,
+        directive="So sánh SSE và WebSocket",
+    )
+    values = {
+        "task_id": str(run_id),
+        "user_id": str(identity.user_id),
+        "project_id": str(identity.project_id),
+        "directive": identity.directive,
+        "messages": [],
+        "conversation_history": [],
+        "current_turn": 0,
+        "max_turns": 6,
+        "is_complete": False,
+        "total_tokens": 0,
+    }
+    run_state = AgentRunState.from_initial_values(identity, values)
+    # Freeze the snapshot exactly like a plan-mode turn would.
+    run_state.mode_snapshot = ModeSnapshot(
+        mode_id="plan",
+        loop_strategy=LoopStrategy.PLAN_GATED_LOOP.value,
+        stages=("planner", "plan_gate"),
+        approval_gates=("plan_review",),
+    )
+    run_state.values["mode_snapshot"] = run_state.mode_snapshot.to_dict()
+    run_state.values["agent_mode"] = "plan"
+    return run_state
+
+
+async def _run_plan_turn(
+    monkeypatch,
+    host: _PlanGateHost,
+    answer: InteractionAnswer | None,
+    *,
+    language: str = "vi",
+    timeout_s: float = 5.0,
+):
+    monkeypatch.setattr(settings, "AGENT_TOOLS_ENABLED", False, raising=False)
+    monkeypatch.setattr(
+        settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", timeout_s, raising=False
+    )
+    broker = get_interaction_broker()
+    created: list[InteractionRequest] = []
+    original_create = broker.create
+
+    def spy_create(**kwargs):
+        request = original_create(**kwargs)
+        created.append(request)
+        return request
+
+    monkeypatch.setattr(broker, "create", spy_create)
+
+    run_state = _plan_run_state(host, language=language)
+    bus = StreamBus(run_id=str(run_state.identity.run_id))
+    runner = AgentLoopRunner(host=host, bus=bus)
+
+    async def answer_when_asked() -> None:
+        for _ in range(200):
+            if created:
+                break
+            await asyncio.sleep(0.01)
+        if created and answer is not None:
+            broker.answer(created[0].id, answer)
+
+    task = asyncio.create_task(runner.run(run_state, {"configurable": {}}))
+    await answer_when_asked()
+    result = await asyncio.wait_for(task, timeout=10.0)
+    events = [event async for event in bus.subscribe(from_seq=0)]
+    return result, events, created
+
+
+@pytest.mark.anyio
+async def test_plan_gate_waits_then_continues_on_approval(monkeypatch):
+    host = _PlanGateHost()
+    _result, events, created = await _run_plan_turn(
+        monkeypatch, host, InteractionAnswer(answer="", decision="approved")
+    )
+
+    review_events = [e for e in events if e.type == "plan.review"]
+    assert [e.payload["status"] for e in review_events] == ["pending", "approved"]
+    pending = review_events[0].payload
+    assert pending["kind"] == InteractionKind.PLAN_REVIEW
+    assert set(pending["options"]) == {"approve", "reject"}
+    # The plan document renders the planner's facets for the user.
+    assert "SSE" in pending["plan_content"] and "WebSocket" in pending["plan_content"]
+    # Approved => the run continued through synthesis and answered.
+    assert host.calls["finalizer"] == 1
+    assert any(e.type == "message.delta" for e in events)
+    assert created and created[0].kind == InteractionKind.PLAN_REVIEW
+
+
+@pytest.mark.anyio
+async def test_plan_gate_stops_the_turn_on_rejection(monkeypatch):
+    host = _PlanGateHost()
+    result, events, _created = await _run_plan_turn(
+        monkeypatch,
+        host,
+        InteractionAnswer(answer="Chưa cần thiết", decision="rejected"),
+    )
+
+    assert run_state_decision(result) == "rejected"
+    # Rejected => no retrieval, no synthesis, nothing learned.
+    assert "reasoner" not in host.calls
+    assert "finalizer" not in host.calls
+    assert "memory_extractor" not in host.calls
+    assert [e.payload["status"] for e in events if e.type == "plan.review"][-1] == "rejected"
+    deltas = [e.payload["content"] for e in events if e.type == "message.delta"]
+    assert deltas and "không thực thi" in deltas[0]
+
+
+@pytest.mark.anyio
+async def test_plan_gate_stops_the_turn_when_the_review_times_out(monkeypatch):
+    host = _PlanGateHost()
+    result, _events, _created = await _run_plan_turn(
+        monkeypatch, host, None, timeout_s=0.05
+    )
+    assert run_state_decision(result) == "timeout"
+    assert "reasoner" not in host.calls
+    assert "chờ duyệt" in result.values["final_answer"]
+
+
+@pytest.mark.anyio
+async def test_plan_gate_accepts_a_free_form_approval(monkeypatch):
+    host = _PlanGateHost()
+    result, _events, _created = await _run_plan_turn(
+        monkeypatch, host, InteractionAnswer(answer="approve")
+    )
+    assert run_state_decision(result) == "approved"
+    assert host.calls["finalizer"] == 1
+
+
+@pytest.mark.anyio
+async def test_plan_gate_treats_an_unrecognised_free_form_answer_as_rejection(monkeypatch):
+    """Fail closed: without an explicit decision the turn only continues on
+    an unambiguous approval word, so a typed note never authorises work."""
+    host = _PlanGateHost()
+    result, _events, _created = await _run_plan_turn(
+        monkeypatch, host, InteractionAnswer(answer="để xem lại đã")
+    )
+    assert run_state_decision(result) == "rejected"
+    assert result.values.get("plan_review_feedback") == "để xem lại đã"
+    assert "reasoner" not in host.calls
+
+
+@pytest.mark.anyio
+async def test_normal_mode_never_opens_a_plan_gate(monkeypatch):
+    host = _PlanGateHost()
+    monkeypatch.setattr(settings, "AGENT_TOOLS_ENABLED", False, raising=False)
+    run_state = _plan_run_state(host)
+    run_state.mode_snapshot = ModeSnapshot(
+        mode_id="normal", loop_strategy=LoopStrategy.AGENT_LOOP.value
+    )
+    bus = StreamBus(run_id=str(run_state.identity.run_id))
+    runner = AgentLoopRunner(host=host, bus=bus)
+    await asyncio.wait_for(runner.run(run_state, {"configurable": {}}), timeout=10.0)
+    events = [event async for event in bus.subscribe(from_seq=0)]
+    assert not [e for e in events if e.type == "plan.review"]
+
+
+def run_state_decision(run_state: AgentRunState) -> str | None:
+    return run_state.values.get("plan_review_decision")
+
+
+# --------------------------------------------------------------------------
+# ask.user tool
+# --------------------------------------------------------------------------
+
+
+def test_ask_user_is_registered_in_the_default_registry():
+    registry = build_default_registry()
+    definition = registry.get("ask.user")
+    assert definition is not None
+    assert definition.mode.value == "model_callable"
+    assert definition.read_only is True
+
+
+def test_ask_user_mount_follows_the_interaction_flag():
+    flags = ToolMountFlags(tool_calling_enabled=True, interaction_enabled=True)
+    assert "ask.user" in compose_enabled_tools(flags)
+    assert "ask.user" in model_visible_tools(flags)
+
+    off = ToolMountFlags(tool_calling_enabled=True, interaction_enabled=False)
+    assert "ask.user" not in compose_enabled_tools(off)
+    assert "ask.user" not in model_visible_tools(off)
+
+
+def test_ask_user_can_be_disabled_by_the_user():
+    flags = ToolMountFlags(
+        tool_calling_enabled=True,
+        interaction_enabled=True,
+        disabled_tools=frozenset({"ask.user"}),
+    )
+    assert "ask.user" in compose_enabled_tools(flags)
+    assert "ask.user" not in model_visible_tools(flags)
+
+
+def _tool_ctx(**kwargs) -> ToolContext:
+    ctx = ToolContext(
+        run_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        **kwargs,
+    )
+    return ctx
+
+
+@pytest.mark.anyio
+async def test_ask_user_returns_the_answer_and_emits_events(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_ENABLED", True, raising=False)
+    broker = get_interaction_broker()
+    created: list[InteractionRequest] = []
+    original_create = broker.create
+
+    def spy_create(**kwargs):
+        request = original_create(**kwargs)
+        created.append(request)
+        return request
+
+    monkeypatch.setattr(broker, "create", spy_create)
+
+    emitted: list[tuple[str, dict]] = []
+    ctx = _tool_ctx()
+    ctx.extras["emit_event"] = lambda event_type, payload: emitted.append(
+        (event_type, payload)
+    )
+
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    task = asyncio.create_task(
+        _ask_user_handler(
+            ctx,
+            AskUserArgs(question="Bạn muốn tóm tắt hay so sánh đầy đủ?", options=["Tóm tắt"]),
+        )
+    )
+    for _ in range(200):
+        if created:
+            break
+        await asyncio.sleep(0.01)
+    broker.answer(created[0].id, InteractionAnswer(answer="So sánh đầy đủ"))
+
+    result = await asyncio.wait_for(task, timeout=5.0)
+    assert isinstance(result, ToolResult)
+    assert "So sánh đầy đủ" in str(result.content)
+    assert result.metadata["interaction_id"] == created[0].id
+    statuses = [payload.get("status") for event_type, payload in emitted]
+    assert statuses == ["pending", "answered"]
+    assert all(event_type == "agent.question" for event_type, _ in emitted)
+    assert emitted[0][1]["options"] == ["Tóm tắt"]
+
+
+@pytest.mark.anyio
+async def test_ask_user_without_an_emit_channel_fails_closed(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    result = await _ask_user_handler(_tool_ctx(), AskUserArgs(question="Which one?"))
+    assert result.success is False
+    assert result.metadata["error_type"] == "NoInteractionChannel"
+
+
+@pytest.mark.anyio
+async def test_ask_user_times_out_without_an_answer(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05, raising=False)
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    ctx = _tool_ctx()
+    ctx.extras["emit_event"] = lambda event_type, payload: None
+    result = await _ask_user_handler(ctx, AskUserArgs(question="Which one?"))
+    assert result.success is True
+    assert result.metadata["error_type"] == "AnswerTimeout"
+
+
+@pytest.mark.anyio
+async def test_ask_user_aborts_when_the_run_is_cancelled(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+
+    class _Cancelled:
+        def is_cancelled(self) -> bool:
+            return True
+
+        def throw_if_cancelled(self) -> None:
+            raise RuntimeError("cancelled")
+
+    from app.services.agent.tools.contract import ToolError
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    ctx = _tool_ctx(cancellation=_Cancelled())
+    ctx.extras["emit_event"] = lambda event_type, payload: None
+    with pytest.raises(ToolError):
+        await _ask_user_handler(ctx, AskUserArgs(question="Which one?"))
+
+
+def test_ask_user_tool_is_mounted_by_mode_independent_of_catalog_flags():
+    """Mount is a pure function of flags, so the tool never leaks into a
+    run that cannot answer a question."""
+    registry = build_default_registry()
+    register_ask_user_tools(registry.register)
+    definition = registry.get("ask.user")
+    assert definition is not None
+    assert definition.wire_name == "ask_user"
+
+
+@pytest.mark.anyio
+async def test_ask_user_reaches_the_bus_from_a_tool_calling_turn(monkeypatch):
+    """End-to-end wiring: the host's emit hook must reach the tool through
+    the tool-calling turn, so the model's question becomes a public SSE
+    event the client can render as a takeover panel."""
+    from types import SimpleNamespace as NS
+
+    from app.services.agent.tools.tool_calling import run_tool_calling_turn
+
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+
+    broker = get_interaction_broker()
+    created: list[InteractionRequest] = []
+    original_create = broker.create
+
+    def spy_create(**kwargs):
+        request = original_create(**kwargs)
+        created.append(request)
+        return request
+
+    monkeypatch.setattr(broker, "create", spy_create)
+
+    emitted: list[tuple[str, dict]] = []
+    gateway = _AskUserGateway()
+
+    async def answer_when_asked() -> None:
+        for _ in range(400):
+            if created:
+                break
+            await asyncio.sleep(0.01)
+        if created:
+            broker.answer(created[0].id, InteractionAnswer(answer="Tóm tắt ngắn gọn"))
+
+    update = await asyncio.wait_for(
+        _gather_turn(
+            run_tool_calling_turn(
+                _tc_state(),
+                {"configurable": {}},
+                registry=build_default_registry(),
+                gateway_resolver=lambda cfg, caller: (
+                    gateway,
+                    NS(provider="fake", model="fake"),
+                ),
+                emit=lambda event_type, payload: emitted.append((event_type, payload)),
+            ),
+            answer_when_asked(),
+        ),
+        timeout=10.0,
+    )
+    contents = [str(item.get("content", "")) for item in update["_tool_results"]]
+    assert any("Tóm tắt ngắn gọn" in c for c in contents), contents
+    statuses = [payload.get("status") for event_type, payload in emitted]
+    assert statuses == ["pending", "answered"]
+    assert all(event_type == "agent.question" for event_type, _ in emitted)
+
+
+async def _gather_turn(*coros):
+    results = await asyncio.gather(*coros)
+    return results[0]
+
+
+class _AskUserGateway:
+    """Fake gateway whose only native call is ``ask.user``."""
+
+    async def stream(self, prepared, messages):
+        from types import SimpleNamespace as _NS
+
+        yield _NS(
+            delta_text="",
+            tool_calls=(
+                {
+                    "index": 0,
+                    "id": "call-ask-1",
+                    "name": "ask_user",
+                    "arguments": '{"question": "Bạn muốn tóm tắt hay so sánh đầy đủ?", '
+                    '"options": ["Tóm tắt", "So sánh đầy đủ"]}',
+                },
+            ),
+        )
+
+
+def _tc_state():
+    from langchain_core.messages import SystemMessage
+
+    return {
+        "messages": [SystemMessage(content="sys")],
+        "directive": "So sánh giúp tôi",
+        "project_id": str(uuid.uuid4()),
+        "user_id": str(uuid.uuid4()),
+        "task_id": str(uuid.uuid4()),
+        "current_turn": 0,
+        "turns": [],
+        "selected_evidence": [],
+        "history_evidence": [],
+    }
+
+
+# --------------------------------------------------------------------------
+# Answer endpoint
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_answer_endpoint_settles_a_pending_interaction():
+    broker = get_interaction_broker()
+    owner = uuid.UUID("00000000-0000-0000-0000-000000000042")
+    request = _request(broker, user_id=str(owner))
+    result = await answer_chat_interaction(
+        request.id,
+        SimpleNamespace(answer="chạy đi", decision=None),
+        SimpleNamespace(id=owner),
+    )
+    assert result["status"] == "answered"
+    assert (await broker.wait(request, 0.05)).answer == "chạy đi"
+
+
+@pytest.mark.anyio
+async def test_answer_endpoint_rejects_a_second_answer():
+    broker = get_interaction_broker()
+    owner = uuid.UUID("00000000-0000-0000-0000-000000000042")
+    request = _request(broker, user_id=str(owner))
+    user = SimpleNamespace(id=owner)
+    await answer_chat_interaction(request.id, SimpleNamespace(answer="a", decision=None), user)
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as excinfo:
+        await answer_chat_interaction(
+            request.id, SimpleNamespace(answer="b", decision=None), user
+        )
+    assert excinfo.value.status_code == 409
+
+
+@pytest.mark.anyio
+async def test_answer_endpoint_rejects_an_unknown_interaction():
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as excinfo:
+        await answer_chat_interaction(
+            "does-not-exist",
+            SimpleNamespace(answer="a", decision=None),
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+    assert excinfo.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_answer_endpoint_rejects_another_users_interaction():
+    broker = get_interaction_broker()
+    request = _request(broker, user_id=str(uuid.UUID("00000000-0000-0000-0000-000000000042")))
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as excinfo:
+        await answer_chat_interaction(
+            request.id,
+            SimpleNamespace(answer="a", decision=None),
+            SimpleNamespace(id=uuid.uuid4()),
+        )
+    assert excinfo.value.status_code == 403
+
+
+def test_answer_endpoint_is_routed_under_chat():
+    routes = {
+        (route.path, frozenset(route.methods or ())) for route in chat_router.routes
+    }
+    assert (
+        "/chat/interactions/{interaction_id}/answer",
+        frozenset({"POST"}),
+    ) in routes
+
+
+# --------------------------------------------------------------------------
+# Total-deadline pause
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_total_deadline_survives_a_user_pause():
+    controller = CancellationController(
+        run_id=uuid.uuid4(), total_timeout_s=0.2
+    )
+    await controller.start()
+    try:
+        controller.pause_deadline()
+        await asyncio.sleep(0.4)
+        assert controller.is_cancelled is False
+        controller.resume_deadline()
+        await asyncio.sleep(0.35)
+        assert controller.is_cancelled is True
+        assert controller.reason is CancellationReason.TOTAL_TIMEOUT
+    finally:
+        await controller.aclose()
+
+
+@pytest.mark.anyio
+async def test_user_stop_still_cancels_during_a_pause():
+    controller = CancellationController(
+        run_id=uuid.uuid4(), total_timeout_s=30.0
+    )
+    await controller.start()
+    try:
+        controller.pause_deadline()
+        controller.cancel(CancellationReason.USER_CANCELLED)
+        assert controller.is_cancelled is True
+        controller.resume_deadline()
+        assert controller.reason is CancellationReason.USER_CANCELLED
+    finally:
+        await controller.aclose()

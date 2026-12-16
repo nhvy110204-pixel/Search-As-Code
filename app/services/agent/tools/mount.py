@@ -36,6 +36,9 @@ MODEL_CALLABLE = (
     "todo.write",
     "web.search",
     "web.fetch",
+    # Lát J: pausing the turn for the user is only useful when a live
+    # session can answer it, so it is a feature flag (off = no interaction).
+    "ask.user",
 )
 
 
@@ -51,6 +54,10 @@ class ToolMountFlags:
     sandbox_enabled: bool = True
     facet_pipeline_enabled: bool = False
     agent_tools_enabled: bool = True
+    # Lát J: interactive turn-pause (ask.user). Off keeps the tool out of
+    # the model-visible surface, so a run that cannot answer a question
+    # never asks one.
+    interaction_enabled: bool = False
     #: Slice H: canonical model-callable tool names the user disabled in
     #: settings. Only the model-visible surface honours this;
     #: ``compose_enabled_tools`` (the internal pipeline mount) ignores it.
@@ -127,6 +134,8 @@ def compose_enabled_tools(flags: ToolMountFlags) -> list[str]:
             if name.startswith("web.") and not flags.has_web:
                 continue
             if name == "memory.remember" and not flags.memory_enabled:
+                continue
+            if name == "ask.user" and not flags.interaction_enabled:
                 continue
             if name in ("document.list", "document.read") and not flags.has_documents:
                 continue

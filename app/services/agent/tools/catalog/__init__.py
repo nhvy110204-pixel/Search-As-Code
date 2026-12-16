@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from app.services.agent.tools.catalog.ask_user import register_ask_user_tools
 from app.services.agent.tools.catalog.document import register_document_tools
 from app.services.agent.tools.catalog.document_read import register_document_read_tools
 from app.services.agent.tools.catalog.facets import register_facets_tools
@@ -27,6 +28,7 @@ def build_default_registry(
     """Registry with the full first-wave catalog registered."""
     registry = AgentToolRegistry()
     register_memory_tools(registry.register, recall_fn=recall_fn, preferences_fn=preferences_fn)
+    register_ask_user_tools(registry.register)
     register_retrieval_tools(registry.register)
     register_document_tools(registry.register)
     register_document_read_tools(registry.register)

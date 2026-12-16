@@ -174,8 +174,16 @@ class Settings(BaseSettings):
     # so evidence assignment, supplement retrieval and command directives
     # apply uniformly. The direct path remains as the error fallback.
     SIMPLE_RAG_ENABLED: bool = False
-    AGENT_MODES_ENABLED: list[str] = ["normal"]
+    AGENT_MODES_ENABLED: list[str] = ["normal", "plan"]
     AGENT_DEFAULT_MODE: str = "normal"
+    # Lát J: how long a turn waits for the user before it gives up on the
+    # pending interaction. Plan review = the plan must be approved before
+    # execution continues; ask_user = the model asked a question mid-run.
+    AGENT_PLAN_REVIEW_TIMEOUT_SECONDS: float = 900.0
+    AGENT_ASK_USER_TIMEOUT_SECONDS: float = 600.0
+    # Lát J: model-callable ask.user. Off removes the tool from the
+    # model-visible surface, so a run cannot pause for a question.
+    AGENT_ASK_USER_ENABLED: bool = True
     TOOL_MAX_PARALLEL_CALLS: int = 8
     TOOL_CALLS_PER_STEP_MAX: int = 12
     TOOL_CALL_BUDGET_PER_RUN: int = 12

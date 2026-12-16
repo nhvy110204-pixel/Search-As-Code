@@ -364,8 +364,15 @@ async def run_tool_calling_turn(
     registry: AgentToolRegistry,
     cancellation: Any = None,
     gateway_resolver: Any = None,
+    emit: Any = None,
 ) -> dict[str, Any]:
-    """One reasoner turn in tool-calling mode (flag-gated by the host)."""
+    """One reasoner turn in tool-calling mode (flag-gated by the host).
+
+    ``emit`` (optional) is the host's ``(event_type, payload)`` publishing
+    hook (the run's StreamBus). It travels to the handlers through
+    ``ToolContext.extras["emit_event"]`` so a model-callable tool can open a
+    public event (``ask.user`` pausing the turn for a user question).
+    """
     system_message = None
     for msg in state.get("messages", []) or []:
         if isinstance(msg, SystemMessage):
@@ -382,6 +389,7 @@ async def run_tool_calling_turn(
         sandbox_enabled=True,
         facet_pipeline_enabled=bool(settings.AGENT_FACET_PIPELINE_ENABLED),
         agent_tools_enabled=True,
+        interaction_enabled=bool(getattr(settings, "AGENT_ASK_USER_ENABLED", True)),
         # Slice H: user-disabled tools leave the model-visible surface.
         disabled_tools=frozenset(str(n) for n in (state.get("disabled_tools") or [])),
         **readiness_flags(),
@@ -480,6 +488,10 @@ async def run_tool_calling_turn(
         budget_limit=settings.TOOL_CALL_BUDGET_PER_RUN,
     )
     ctx.turn_number = int(state.get("current_turn", 0) or 0) + 1
+    if emit is not None:
+        # Host-side hook for tools that must open a public event (ask.user).
+        # Never taken from model args or from serialized state.
+        ctx.extras["emit_event"] = emit
 
     async def _run_segment(indices: list[int]) -> dict[int, ToolResult]:
         """Execute mounted non-sandbox calls of ``indices`` via the batch

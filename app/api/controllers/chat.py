@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import uuid
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
@@ -11,11 +14,69 @@ from app.core.database import SessionLocal, get_db
 from app.models.user import User
 from app.schemas.dto.chat import ChatStreamRequest
 from app.services.agent.commands import list_commands
+from app.services.agent.runtime.interaction import (
+    InteractionAnswer,
+    InteractionRequest,
+    get_interaction_broker,
+)
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
 from app.services.chat.stream import ChatStreamService
 from app.services.chat.stream_state import stream_state_manager
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
+
+
+class InteractionAnswerPayload(BaseModel):
+    """Body of ``POST /chat/interactions/{id}/answer``.
+
+    ``decision`` is the structured choice of the takeover panels
+    (``approved`` / ``rejected`` for a plan review); ``answer`` is the
+    free-form text the model receives back for its question.
+    """
+
+    answer: str = ""
+    decision: Literal["approved", "rejected"] | None = None
+
+
+@router.post("/interactions/{interaction_id}/answer")
+async def answer_chat_interaction(
+    interaction_id: str,
+    payload: InteractionAnswerPayload,
+    current_user: User = Depends(get_current_user),
+):
+    """Lát J: the only way a paused turn continues.
+
+    The waiting turn holds the SSE connection open; this endpoint delivers
+    the user's answer to the pending interaction, which wakes the run
+    without re-running anything.
+    """
+    broker = get_interaction_broker()
+    request: InteractionRequest | None = broker.get(interaction_id)
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interaction not found or already answered",
+        )
+    if request.user_id and request.user_id != str(current_user.id):
+        # Never let one user answer another user's turn.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Interaction belongs to another user",
+        )
+    accepted = broker.answer(
+        interaction_id,
+        InteractionAnswer(
+            answer=(payload.answer or "").strip(),
+            decision=payload.decision,
+            answered_by=str(current_user.id),
+        ),
+    )
+    if not accepted:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interaction already answered",
+        )
+    return {"status": "answered", "interaction_id": interaction_id}
 
 
 def get_chat_completion_provider() -> ChatCompletionProvider:

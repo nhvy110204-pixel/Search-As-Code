@@ -25,6 +25,10 @@ _PASSTHROUGH_TYPES = {
     "agent.thinking",
     "agent.validating_citations",
     "agent.retrieval",
+    # Lát J: the turn pauses for the user (plan review / ask_user); the
+    # client renders a takeover from these events and answers them.
+    "plan.review",
+    "agent.question",
     "message.delta",
     "message.done",
     "error",

@@ -270,7 +270,7 @@ def _create_native_runner(bus: StreamBus, cancellation: CancellationController) 
     same nodes and only the flag-gated paths differ.
     """
     host = (
-        ToolHost(cancellation=cancellation)
+        ToolHost(cancellation=cancellation, bus=bus)
         if getattr(settings, "AGENT_TOOLS_ENABLED", False)
         else NodeHost()
     )

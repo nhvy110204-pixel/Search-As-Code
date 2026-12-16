@@ -111,10 +111,11 @@ def test_get_preferences_shape_and_gates():
     assert commands["goal"]["available"] is False
     assert commands["goal"]["enabled"] is False
 
-    # Modes: exactly the three AgentMode rows; only Normal usable.
+    # Modes: exactly the three AgentMode rows; Normal and Plan usable
+    # (Plan ships with its review gate), Deep Research still beta.
     assert payload["modes"] == [
         {"id": "normal", "label": "Normal", "available": True, "enabled": True},
-        {"id": "plan", "label": "Plan", "available": False, "enabled": False},
+        {"id": "plan", "label": "Plan", "available": True, "enabled": True},
         {
             "id": "deep_research",
             "label": "Deep Research",

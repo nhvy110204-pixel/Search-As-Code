@@ -50,6 +50,54 @@ def _normal_definition() -> ModeDefinition:
     )
 
 
+def _plan_definition() -> ModeDefinition:
+    """Plan mode: plan first, wait for the user's approval, then execute.
+
+    Same agent loop as NORMAL plus two things: the plan guidance in the
+    planner/reasoner prompt, and a pre-execution approval gate
+    (``approval_gates``) that holds the turn until the user reviews the
+    plan (Lát J of ``docs/plans/SPEED_ACCURACY_PLAN.md``).
+    """
+    return ModeDefinition(
+        id=AgentMode.PLAN,
+        display_name="Plan",
+        description="Lập kế hoạch trước, chờ bạn duyệt rồi mới thực thi.",
+        stages=(
+            "planner",
+            "plan_gate",
+            "reasoner",
+            "executor",
+            "execution_validator",
+            "observer",
+            "finalizer",
+            "citation_validator",
+            "memory_extractor",
+        ),
+        tools_used=(
+            "memory.recall_context",
+            "facet.plan",
+            "retrieval.query",
+            "retrieval.fanout",
+            "document.outline",
+            "document.summaries",
+            "facets.check",
+            "spill.read",
+            "answer.compose_facet",
+            "citation.verify_facet",
+            "sandbox.exec",
+        ),
+        loop_strategy=LoopStrategy.PLAN_GATED_LOOP,
+        budget_profile=BudgetProfile(
+            max_turns=12,
+            tool_call_budget_per_run=16,
+            max_parallel_calls=8,
+            calls_per_step_max=12,
+        ),
+        approval_gates=("plan_review",),
+        memory_profile="default",
+    )
+
+
 class ModeRegistry:
     """Registry of mode factories; unknown ids fail closed to NORMAL."""
 
@@ -86,6 +134,7 @@ class ModeRegistry:
 def build_default_mode_registry(enabled_modes: Iterable[str] | None = None) -> ModeRegistry:
     registry = ModeRegistry(enabled_modes)
     registry.register("normal", _normal_definition)
+    registry.register("plan", _plan_definition)
     return registry
 
 

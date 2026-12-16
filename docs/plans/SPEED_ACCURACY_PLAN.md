@@ -402,10 +402,21 @@ Ba tầng đang thiếu (khảo sát 2026-12-16): request chat **không có** tr
 
 ### J3 — `ask_user` pause/resume
 
-- Tool `ask.user` (model-callable) dừng chính lượt: phát event công khai, chờ câu trả lời
-  (có trần thời gian), rồi trả chính câu trả lời đó về cho model như một `ToolResult`.
-- Broker tương tác dùng Redis (đọc được từ worker khác) + fallback in-process; endpoint
-  `POST /api/v1/chat/interactions/{id}/answer` là đường trả lời duy nhất.
+- Tool `ask.user` (model-callable, mount theo `AGENT_ASK_USER_ENABLED`) dừng chính lượt:
+  phát event công khai `agent.question`, chờ câu trả lời (có trần thời gian), rồi trả
+  chính câu trả lời đó về cho model như một `ToolResult`. Hook phát event đi theo
+  `ToolContext.extras["emit_event"]` (host-side, cùng bẩm với bus) — không có channel
+  tương tác thì tool fail-closed thay vì treo lượt.
+- Broker tương tác (`runtime/interaction.py`): Redis giữ request + answer nên worker khác
+  vẫn trả lời được (waiter poll key answer), fallback in-process `asyncio.Event` để cùng
+  worker thì tỉnh ngay; **câu trả lời đầu tiên thắng**, gửi hai lần bị từ chối.
+- `POST /api/v1/chat/interactions/{id}/answer` là đường trả lời duy nhất, kiểm tra chủ
+  sở hữu (403), tồn tại (404) và đã trả lời (409).
+- Thời gian chờ người dùng là *thời gian của người*, không phải của run:
+  `CancellationController.pause_deadline()` đóng băng `CHAT_STREAM_TOTAL_TIMEOUT_SECONDS`
+  trong lúc chờ; các nguồn hủy khác (người dùng dừng, mất kết nối, hết budget) vẫn chạy.
+- Giới hạn đã biết: chưa durable qua restart (cần bảng checkpoint) — nếu server chết lúc
+  đang chờ, lượt dừng ở đó và người dùng gửi lại.
 
 ## Thứ tự thực hiện
 
