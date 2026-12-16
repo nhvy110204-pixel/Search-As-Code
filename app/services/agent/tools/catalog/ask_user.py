@@ -79,6 +79,32 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
     if not question:
         raise ToolError("ask.user requires a non-empty question")
 
+    broker = get_interaction_broker()
+    if ctx.run_id is not None:
+        previous = broker.find_answered_question(str(ctx.run_id), question)
+        if previous is not None:
+            # The model re-asked a question it already got answered (seen
+            # live: same question every turn). Hand the earlier answer back
+            # instead of reopening the panel and trapping the user in a loop.
+            logger.info(
+                "ask.user duplicate question run_id=%s question=%r",
+                ctx.run_id,
+                question[:120],
+            )
+            return ToolResult(
+                content=(
+                    f"User answer (already given to this exact question earlier "
+                    f"in this run): {previous}. Do not ask again - continue with "
+                    "this answer now."
+                ),
+                success=True,
+                metadata={
+                    "tool": "ask.user",
+                    "duplicate_question": True,
+                    "answer": previous,
+                },
+            )
+
     emit_hook = (ctx.extras or {}).get("emit_event")
     if not callable(emit_hook) or ctx.run_id is None:
         # No host bus / no run identity: pausing would hang the turn with
@@ -94,7 +120,6 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             metadata={"error_type": "NoInteractionChannel", "tool": "ask.user"},
         )
 
-    broker = get_interaction_broker()
     request = broker.create(
         kind=InteractionKind.QUESTION,
         run_id=str(ctx.run_id),
@@ -156,6 +181,9 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             success=True,
             metadata={"error_type": "AnswerTimeout", "tool": "ask.user"},
         )
+    # Record even when the answer arrived via Redis from another worker
+    # (``answer()`` only sees the pending request in its own process).
+    broker.record_answered_question(str(ctx.run_id), question, answer.answer)
     _emit(
         ctx,
         {
@@ -212,7 +240,9 @@ def register_ask_user_tools(register) -> None:
             note=(
                 "The turn resumes with your answer when the user replies, or with "
                 "an 'answer timeout' notice if they stay silent - assume a "
-                "reasonable default and say that you did."
+                "reasonable default and say that you did. Asking the exact same "
+                "question again in this run returns the earlier answer instead of "
+                "reopening the panel - act on it."
             ),
             phase="interaction",
         )

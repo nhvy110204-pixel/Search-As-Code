@@ -50,6 +50,16 @@ _ANSWER_KEY = "ragflash:interaction:{interaction_id}:answer"
 #: hammer Redis on a long wait.
 _POLL_INTERVAL_S = 0.2
 
+#: Upper bound of per-run answered-question records kept for duplicate
+#: detection (oldest run evicted first; a run only needs its record while
+#: it is still alive, which is minutes, not the process lifetime).
+_MAX_ANSWERED_RUNS = 512
+
+
+def _normalize_question(question: str) -> str:
+    """Canonical form for duplicate detection: case/whitespace-insensitive."""
+    return " ".join(str(question or "").strip().lower().split())
+
 
 class InteractionKind:
     """Kinds of pending interaction the broker can carry."""
@@ -146,6 +156,33 @@ class InteractionBroker:
 
     def __init__(self) -> None:
         self._pending: dict[str, _Pending] = {}
+        # run_id -> {normalized question: answer}. A model that re-asks the
+        # exact question it already got answered must not reopen the panel
+        # (observed live: gpt-4o-mini re-asked the same question turn after
+        # turn, trapping the user in an answer loop).
+        self._answered_questions: dict[str, dict[str, str]] = {}
+
+    # -- duplicate-question guard -------------------------------------------
+    def find_answered_question(self, run_id: str, question: str) -> str | None:
+        """The earlier answer when this run already asked ``question``."""
+        per_run = self._answered_questions.get(str(run_id or ""))
+        if not per_run:
+            return None
+        return per_run.get(_normalize_question(question))
+
+    def record_answered_question(self, run_id: str, question: str, answer: str) -> None:
+        """Remember one answered question for duplicate detection."""
+        run_key = str(run_id or "")
+        normalized = _normalize_question(question)
+        if not run_key or not normalized:
+            return
+        per_run = self._answered_questions.get(run_key)
+        if per_run is None:
+            if len(self._answered_questions) >= _MAX_ANSWERED_RUNS:
+                self._answered_questions.pop(next(iter(self._answered_questions)), None)
+            per_run = {}
+            self._answered_questions[run_key] = per_run
+        per_run[normalized] = str(answer or "")
 
     # -- creation ------------------------------------------------------------
     def create(
@@ -242,6 +279,10 @@ class InteractionBroker:
                 return False
             pending.answer = answer
             pending.answered.set()
+            if pending.request.kind == InteractionKind.QUESTION:
+                self.record_answered_question(
+                    pending.request.run_id, pending.request.question, answer.answer
+                )
         # Redis is written first: a waiter in another worker polls this key.
         redis = redis_cache_service.redis
         if redis is not None:

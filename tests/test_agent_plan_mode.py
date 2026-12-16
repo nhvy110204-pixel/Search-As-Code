@@ -619,6 +619,107 @@ async def test_ask_user_aborts_when_the_run_is_cancelled(monkeypatch):
         await _ask_user_handler(ctx, AskUserArgs(question="Which one?"))
 
 
+@pytest.mark.anyio
+async def test_ask_user_duplicate_question_returns_previous_answer(monkeypatch):
+    """Live bug: gpt-4o-mini re-asked the same question every turn.
+
+    The second identical call must hand the earlier answer back instead of
+    opening a new interaction (which traps the user in an answer loop).
+    """
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+    broker = get_interaction_broker()
+    created: list[InteractionRequest] = []
+    original_create = broker.create
+
+    def spy_create(**kwargs):
+        request = original_create(**kwargs)
+        created.append(request)
+        return request
+
+    monkeypatch.setattr(broker, "create", spy_create)
+
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    ctx = _tool_ctx()
+    emitted: list[tuple[str, dict]] = []
+    ctx.extras["emit_event"] = lambda event_type, payload: emitted.append(
+        (event_type, payload)
+    )
+    args = AskUserArgs(
+        question="Bạn muốn tóm tắt ngắn gọn hay so sánh đầy đủ?",
+        options=["Tóm tắt ngắn gọn", "So sánh đầy đủ"],
+    )
+
+    task = asyncio.create_task(_ask_user_handler(ctx, args))
+    for _ in range(200):
+        if created:
+            break
+        await asyncio.sleep(0.01)
+    broker.answer(created[0].id, InteractionAnswer(answer="So sánh đầy đủ"))
+    first = await asyncio.wait_for(task, timeout=5.0)
+    assert "So sánh đầy đủ" in str(first.content)
+    assert len(created) == 1
+
+    # Same question again (even reworded in case/whitespace): no new panel.
+    again = AskUserArgs(
+        question="  bạn muốn TÓM TẮT ngắn gọn hay so   sánh đầy đủ? ",
+        options=["Tóm tắt ngắn gọn", "So sánh đầy đủ"],
+    )
+    second = await _ask_user_handler(ctx, again)
+    assert second.success is True
+    assert second.metadata["duplicate_question"] is True
+    assert "So sánh đầy đủ" in str(second.content)
+    assert len(created) == 1, "duplicate question must not open a new interaction"
+    pending_emits = [p for _, p in emitted if p.get("status") == "pending"]
+    assert len(pending_emits) == 1
+
+
+@pytest.mark.anyio
+async def test_ask_user_different_follow_up_question_still_asks(monkeypatch):
+    """The guard is per exact question, not a blanket one-question limit."""
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+    broker = get_interaction_broker()
+    created: list[InteractionRequest] = []
+    original_create = broker.create
+
+    def spy_create(**kwargs):
+        request = original_create(**kwargs)
+        created.append(request)
+        return request
+
+    monkeypatch.setattr(broker, "create", spy_create)
+
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    ctx = _tool_ctx()
+    ctx.extras["emit_event"] = lambda event_type, payload: None
+
+    async def ask_and_answer(question: str, answer_text: str):
+        before = len(created)
+        task = asyncio.create_task(_ask_user_handler(ctx, AskUserArgs(question=question)))
+        for _ in range(200):
+            if len(created) > before:
+                break
+            await asyncio.sleep(0.01)
+        broker.answer(created[-1].id, InteractionAnswer(answer=answer_text))
+        return await asyncio.wait_for(task, timeout=5.0)
+
+    first = await ask_and_answer("Bạn muốn phạm vi nào?", "Trong nước")
+    assert "Trong nước" in str(first.content)
+    second = await ask_and_answer("Bạn muốn độ dài bao nhiêu?", "Ngắn gọn")
+    assert "Ngắn gọn" in str(second.content)
+    assert len(created) == 2
+
+
+def test_broker_duplicate_question_registry_is_normalized():
+    broker = InteractionBroker()
+    assert broker.find_answered_question("run-1", "Which format?") is None
+    broker.record_answered_question("run-1", "Which format?", "PDF")
+    assert broker.find_answered_question("run-1", "  which   FORMAT? ") == "PDF"
+    assert broker.find_answered_question("run-2", "Which format?") is None
+    assert broker.find_answered_question("run-1", "Which language?") is None
+
+
 def test_ask_user_tool_is_mounted_by_mode_independent_of_catalog_flags():
     """Mount is a pure function of flags, so the tool never leaks into a
     run that cannot answer a question."""
