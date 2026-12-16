@@ -45,6 +45,7 @@ from app.core.llm.adapters.openai_compat import (
     normalize_messages,
 )
 from app.core.llm.catalog import supported_reasoning_efforts
+from app.core.llm.client_pool import timeout_for_profile
 from app.core.llm.types import (
     LLMError,
     LLMFailureCode,
@@ -328,12 +329,18 @@ class GoogleAdapter:
             if inspect.isawaitable(client):
                 client = await client
             return client
-        cache_key = (key_fingerprint(route.api_key), route.base_url)
+        cache_key = (key_fingerprint(route.api_key), route.base_url, route.timeout_profile)
         client = self._clients.get(cache_key)
         if client is None:
             from google.genai import Client as GenAIClient
+            from google.genai import types as genai_types
 
-            client = GenAIClient(api_key=route.api_key)
+            client = GenAIClient(
+                api_key=route.api_key,
+                http_options=genai_types.HttpOptions(
+                    timeout=int(timeout_for_profile(route.timeout_profile) * 1000)
+                ),
+            )
             self._clients[cache_key] = client
         return client
 

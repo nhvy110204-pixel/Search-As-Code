@@ -405,15 +405,17 @@ class DirectRAGFallbackService:
                 usage_input_tokens = 0
                 usage_output_tokens = 0
                 # The pre-gateway path streamed via a raw LangChain client
-                # with no idle watchdog; idle_timeout_s=0.0 keeps that
-                # behaviour (watchdog treats <= 0 as "no timeout").
+                # with no idle watchdog. The gateway now owns both timers
+                # (idle per chunk + total per attempt), so the fallback
+                # inherits the default idle watchdog instead of disabling
+                # it — otherwise a stalled provider could keep this branch
+                # alive until the attempt deadline.
                 gateway = get_llm_gateway()
                 prepared_call = gateway.prepare_call(
                     user_llm_config=personal_llm_config,
                     legacy_api_keys=decrypted_keys,
                     stream=True,
                     reasoning_effort=(personal_llm_config or {}).get("reasoning_effort"),
-                    idle_timeout_s=0.0,
                     caller="chat.direct_rag",
                 )
                 synth_messages = [

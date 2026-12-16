@@ -148,6 +148,14 @@ class Settings(BaseSettings):
     CHAT_STREAM_PING_SECONDS: int = 15
     CHAT_STREAM_SEND_TIMEOUT_SECONDS: int = 15
     CHAT_PROVIDER_CHUNK_TIMEOUT_SECONDS: int = 20
+    # Overall budget for one gateway.complete() call, route attempts and
+    # backoff included; the per-attempt bound keeps one stalled provider
+    # call from consuming the whole budget. The per-attempt total bound for
+    # gateway streams (the per-chunk idle watchdog above still applies
+    # within an attempt) protects against slow-dripping responses.
+    LLM_COMPLETE_TIMEOUT_SECONDS: float = 120.0
+    LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS: float = 90.0
+    LLM_STREAM_ATTEMPT_TIMEOUT_SECONDS: float = 300.0
     # --- Agent tools (AGENT_TOOLS_PROD_PLAN T0-T4) ---
     # AGENT_TOOLS_ENABLED=True selects the registry-backed ToolHost; False
     # restores the plain NodeHost unchanged (the documented rollback path).

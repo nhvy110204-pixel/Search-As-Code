@@ -260,7 +260,10 @@ def test_synthesis_streams_through_gateway_and_forwards_effort(monkeypatch):
     assert prepare_kwargs["legacy_api_keys"] is decrypted_keys
     assert prepare_kwargs["stream"] is True
     assert prepare_kwargs["reasoning_effort"] == "high"
-    assert prepare_kwargs["idle_timeout_s"] == 0.0
+    # The fallback no longer disables the gateway idle watchdog: it inherits
+    # the default per-chunk timer so a stalled provider cannot keep this
+    # branch alive until the attempt deadline.
+    assert "idle_timeout_s" not in prepare_kwargs
     assert prepare_kwargs["caller"] == "chat.direct_rag"
 
     assert fake_gateway.stream_args is not None

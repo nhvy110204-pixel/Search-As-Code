@@ -13,6 +13,11 @@ Guarantees:
 * step-boundary retry with backoff honouring ``Retry-After``, and route
   fallback to ``PLATFORM_FALLBACK_ROUTES`` for platform calls only;
 * idle watchdog (per-chunk timeout + usage-trailer grace) on streams;
+* overall time budgets: one ``complete()`` call (attempts + backoff
+  included) is bounded by ``LLM_COMPLETE_TIMEOUT_SECONDS``, each
+  ``complete()`` attempt by ``LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS`` and each
+  stream attempt by ``LLM_STREAM_ATTEMPT_TIMEOUT_SECONDS``, so a stalled or
+  slow-dripping provider fails fast instead of hanging the turn;
 * per-route circuit breaker (``core.llm.circuit_breaker``): counted
   provider-health failures fast-fail the route for a cool-down instead of
   hammering a sick provider; auth/config failures never trip it;
@@ -75,6 +80,20 @@ logger = logging.getLogger(__name__)
 def _provider_safe_name(value: Any) -> str:
     """Provider tool/function names must match ``^[A-Za-z0-9_-]+$``."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(value or ""))
+
+
+def _bounded_timeout(value: Any, default: float) -> float:
+    """Positive finite timeout budget; invalid/non-positive falls back.
+
+    Mirrors the harness ``clampTimeout`` discipline (supplied values must be
+    positive) without failing the process on a misconfigured env value:
+    the gateway falls back to the documented default instead.
+    """
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def _normalize_tools(tools: Sequence[Mapping[str, Any]] | None) -> tuple[dict[str, Any], ...]:
@@ -395,6 +414,49 @@ class LLMGateway:
         reasoning_effort: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResult:
+        # Overall budget for the whole call — every route attempt and every
+        # backoff sleep included — so a provider that stalls mid-answer or
+        # trickles slowly cannot stretch one complete() without bound
+        # (attempts multiplied by SDK read timeouts did exactly that).
+        budget = _bounded_timeout(settings.LLM_COMPLETE_TIMEOUT_SECONDS, 120.0)
+        try:
+            return await asyncio.wait_for(
+                self._complete_with_retries(
+                    prepared,
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                    token=token,
+                    reasoning_effort=reasoning_effort,
+                    tools=tools,
+                ),
+                timeout=budget,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            error = LLMError(
+                LLMFailureCode.TIMEOUT,
+                f"LLM complete exceeded overall budget of {budget:g}s "
+                "(attempts and backoff included)",
+                provider=prepared.provider,
+                model=prepared.route.model,
+                is_retryable=False,
+            )
+            self._record("complete", prepared.provider, False, error)
+            raise error
+
+    async def _complete_with_retries(
+        self,
+        prepared: PreparedLLMCall,
+        messages: Any = None,
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
+        token: CancellationToken | None = None,
+        reasoning_effort: str | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+    ) -> LLMResult:
         started = time.perf_counter()
         effective_messages = self._effective_messages(prepared, messages)
         eff_temperature = prepared.temperature if temperature is None else temperature
@@ -436,14 +498,23 @@ class LLMGateway:
                             is_retryable=False,
                         )
                     attempt_tools = self._route_tools(eff_tools, route)
-                    result = await adapter.complete(
-                        route,
-                        effective_messages,
-                        temperature=eff_temperature,
-                        max_tokens=eff_max_tokens,
-                        response_format=eff_format,
-                        reasoning_effort=eff_effort,
-                        tools=attempt_tools,
+                    # Per-attempt bound: even if an SDK ignores its own
+                    # request timeout, one stalled provider call cannot
+                    # consume the whole overall budget (attempts + backoff).
+                    attempt_budget = _bounded_timeout(
+                        settings.LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS, 90.0
+                    )
+                    result = await asyncio.wait_for(
+                        adapter.complete(
+                            route,
+                            effective_messages,
+                            temperature=eff_temperature,
+                            max_tokens=eff_max_tokens,
+                            response_format=eff_format,
+                            reasoning_effort=eff_effort,
+                            tools=attempt_tools,
+                        ),
+                        timeout=attempt_budget,
                     )
                     if not (result.content or result.reasoning or result.tool_calls):
                         raise LLMError(
@@ -621,6 +692,9 @@ class LLMGateway:
                         grace_after_finish_s=prepared.usage_grace_s,
                         provider=route.provider,
                         model=route.model,
+                        total_timeout_s=_bounded_timeout(
+                            settings.LLM_STREAM_ATTEMPT_TIMEOUT_SECONDS, 300.0
+                        ),
                     )
                     async for chunk in iterator:
                         emitted_any = True

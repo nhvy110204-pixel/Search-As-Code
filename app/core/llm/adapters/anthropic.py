@@ -41,12 +41,15 @@ import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
+import httpx
+
 from app.core.llm.adapters.openai_compat import (
     _content_to_text,
     _finalize_arguments,
     normalize_messages,
 )
 from app.core.llm.catalog import supported_reasoning_efforts
+from app.core.llm.client_pool import timeout_for_profile
 from app.core.llm.types import (
     LLMError,
     LLMFailureCode,
@@ -310,7 +313,7 @@ class AnthropicAdapter:
             if inspect.isawaitable(client):
                 client = await client
             return client
-        cache_key = (key_fingerprint(route.api_key), route.base_url)
+        cache_key = (key_fingerprint(route.api_key), route.base_url, route.timeout_profile)
         client = self._clients.get(cache_key)
         if client is None:
             from anthropic import AsyncAnthropic
@@ -319,6 +322,9 @@ class AnthropicAdapter:
                 api_key=route.api_key,
                 base_url=route.base_url or None,
                 max_retries=0,
+                timeout=httpx.Timeout(
+                    timeout_for_profile(route.timeout_profile), connect=10.0
+                ),
             )
             self._clients[cache_key] = client
         return client

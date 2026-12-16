@@ -310,7 +310,55 @@ thực thi ở backend — lát này biến ba tab thành điều khiển thật
 - **MCP**: chưa có adapter — mục MCP trong tab Tools khóa toàn bộ kèm nhãn beta,
   không làm tab riêng cho tới khi có MCP engine.
 
+## Lát I — Timeout hardening: không còn lượt chat treo vô hạn
+
+> Đối chiếu từ DeepTutor + deepseek-harness (đọc code thật trước khi làm):
+> - **DeepTutor** chặn ở tầng *lượt chat*: FE có idle timeout mặc định 180s (min 30/max 1800),
+>   heartbeat 15s, và `asyncio.wait_for` cục bộ quanh các tool dài.
+> - **harness** dùng `AbortSignal`/deadline per-request + `streamIdleTimeoutMs` (mặc định 300s),
+>   `llm-retry` gộp *lifetime signal* để cả vòng retry/backoff nằm trong một ngân sách.
+
+Sự cố gốc (phiên `session-094ba65f-...`, lượt 2 chết sau **282s**): một lời gọi
+`gateway.complete()` treo, không có trần nào ở tầng gateway; SDK Google/Anthropic còn được
+dựng **không có timeout** (mặc định 300–600s của SDK), nên attempt × read-timeout × backoff
+cộng dồn vô hạn.
+
+Thiết kế (4 lớp, tất cả ở backend):
+
+1. **Ngân sách tổng cho `complete()`** — `asyncio.wait_for` bọc cả vòng route + attempt +
+   backoff: `LLM_COMPLETE_TIMEOUT_SECONDS` (mặc định 120s). Hết ngân sách ⇒ `LLMError`
+   code `timeout`, không retry (ngân sách đã cạn).
+2. **Trần mỗi attempt `complete()`** — `LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS` (mặc định 90s)
+   bọc từng lời gọi provider, kể cả khi SDK bỏ qua timeout của chính nó. Timeout ở tầng
+   attempt map qua `map_provider_error` ⇒ code `timeout` ⇒ **retryable** theo `RetryPolicy`
+   (giữ đúng cấu trúc retry/backoff của gateway).
+3. **Deadline tổng cho mỗi attempt stream** — `watch_stream` nay có thêm `total_timeout_s`
+   (`LLM_STREAM_ATTEMPT_TIMEOUT_SECONDS`, mặc định 300s) bên cạnh idle watchdog 20s/chunk:
+   provider "rỉ" chunk cứ dưới ngưỡng idle cũng không kéo dài attempt vô hạn.
+   Grace usage-trailer sau `finish_reason` (1s) được miễn trần, đúng ngữ nghĩa cuối stream.
+4. **Timeout xuống SDK** — `AsyncAnthropic(timeout=httpx.Timeout(profile, connect=10s))` và
+   `google.genai.Client(http_options=HttpOptions(timeout=<ms>))`, dùng chung profile với
+   `AsyncOpenAI` pool (`timeout_for_profile`: default 120s / short 10s / long 300s / stream 120s).
+   Khóa cache client của hai adapter nay kèm `timeout_profile` để không dùng lại client dựng
+   với profile cũ.
+
+Phạm vi: mọi đường đi qua `LLMGateway` đều được bảo vệ — kể cả `direct_rag_fallback`
+(dịch truy vấn qua `complete_once` → cùng ngân sách tổng; synthesis qua `stream` → deadline
+attempt). Ngoài ra lớp lượt đã có sẵn `CancellationController` với
+`CHAT_STREAM_TOTAL_TIMEOUT_SECONDS=600` nên một lượt chat không thể vượt trần lượt.
+
+- **Đã triển khai (2026-12-16)**: `app/config/settings.py` (3 setting mới),
+  `app/services/llm/gateway.py` (ngân sách tổng + trần attempt),
+  `app/core/llm/watchdog.py` (deadline tổng theo attempt),
+  `app/core/llm/adapters/{anthropic,google}.py` (timeout SDK + cache key),
+  `tests/test_llm_timeout_budgets.py` (10 test: attempt treo, backoff bị cắt, stream attempt,
+  fallback, timeout SDK).
+- **Kiểm chứng**: 108 test gateway/watchdog/native + 100 test lân cận (agent tools, chat
+  stream, citation, token tracking, chaos, capability gate) đều pass; test sống trên API
+  8000: lượt chat treo trước đây 282s nay settle có trần và trả thông báo lỗi rõ ràng.
+
 ## Thứ tự thực hiện
 
 Đợt 1 (song song): A (đo token), B (kiểm tra khoảng/toàn văn), C (song song tiền xử lý + tách xác định).
 Đợt 2 (song song): D (kho nhỏ đọc hết, sau B), E (loop đa lượt + fast-path, sau C).
+Đợt 3: F (citation theo lệnh), G (command registry), H (settings tabs thật), I (timeout hardening).
