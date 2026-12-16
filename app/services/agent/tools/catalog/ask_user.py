@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config.settings import settings
 from app.services.agent.runtime.interaction import (
@@ -41,6 +41,19 @@ logger = logging.getLogger(__name__)
 _MAX_OPTIONS = 6
 
 
+class AskUserOption(BaseModel):
+    """One suggested answer (harness ``AskUserQuestionOption`` shape)."""
+
+    label: str = Field(..., description="The answer text shown to the user.")
+    description: str = Field(
+        default="",
+        description=(
+            "Optional one-line context shown under the label, explaining what "
+            "picking this answer implies. Keep it short."
+        ),
+    )
+
+
 class AskUserArgs(BaseModel):
     """Arguments of ``ask.user`` (model-facing)."""
 
@@ -51,13 +64,25 @@ class AskUserArgs(BaseModel):
             "continue. Written in the language of the conversation."
         ),
     )
-    options: list[str] = Field(
+    options: list[AskUserOption] = Field(
         default_factory=list,
         description=(
-            "Optional 2-5 suggested answers, shown as buttons. Leave empty to "
-            "let the user type a free-form answer."
+            "Optional 2-5 suggested answers, each {\"label\": ..., \"description\": ...} "
+            "(a plain string is also accepted). Leave empty to let the user type "
+            "a free-form answer. To recommend one, end its label with "
+            "\"(recommended)\" - the UI badges it and pre-selects it."
         ),
     )
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def _coerce_string_options(cls, value: Any) -> Any:
+        """Plain-string options (what most models emit) become label-only."""
+        if not isinstance(value, list):
+            return value
+        return [
+            {"label": item} if isinstance(item, str) else item for item in value
+        ]
     context: str = Field(
         default="",
         description="One short sentence explaining why the answer is needed.",
@@ -81,26 +106,39 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
 
     broker = get_interaction_broker()
     if ctx.run_id is not None:
-        previous = broker.find_answered_question(str(ctx.run_id), question)
-        if previous is not None:
-            # The model re-asked a question it already got answered (seen
-            # live: same question every turn). Hand the earlier answer back
-            # instead of reopening the panel and trapping the user in a loop.
+        last = broker.last_answered_question(str(ctx.run_id))
+        if last is not None:
+            # One question per run. The model re-asks after getting an answer
+            # (seen live, turn after turn, sometimes reworded), so hand the
+            # earlier answer back instead of reopening the panel and trapping
+            # the user in a loop.
+            _prev_question, previous = last
+            exact = broker.find_answered_question(str(ctx.run_id), question) is not None
             logger.info(
-                "ask.user duplicate question run_id=%s question=%r",
+                "ask.user second question blocked run_id=%s exact_duplicate=%s question=%r",
                 ctx.run_id,
+                exact,
                 question[:120],
             )
+            if previous:
+                content = (
+                    f"User answer (already given earlier in this run): {previous}. "
+                    "You may ask the user at most one question per turn - do not "
+                    "ask again, continue with this answer now."
+                )
+            else:
+                content = (
+                    "The user did not answer your earlier question this run. "
+                    "You may ask at most one question per turn - do not ask "
+                    "again; continue with the best assumption and state it."
+                )
             return ToolResult(
-                content=(
-                    f"User answer (already given to this exact question earlier "
-                    f"in this run): {previous}. Do not ask again - continue with "
-                    "this answer now."
-                ),
+                content=content,
                 success=True,
                 metadata={
                     "tool": "ask.user",
-                    "duplicate_question": True,
+                    "already_asked": True,
+                    "duplicate_question": exact,
                     "answer": previous,
                 },
             )
@@ -126,9 +164,14 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
         session_id=str(ctx.session_id or ""),
         user_id=str(ctx.user_id or ""),
         question=question,
-        options=tuple(str(o).strip() for o in (args.options or []) if str(o).strip())[
-            :_MAX_OPTIONS
-        ],
+        options=tuple(
+            {
+                "label": option.label.strip(),
+                "description": (option.description or "").strip(),
+            }
+            for option in (args.options or [])
+            if option.label and option.label.strip()
+        )[:_MAX_OPTIONS],
         plan_content=str(args.context or ""),
         ttl_s=int(getattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 600) or 600),
     )
@@ -163,6 +206,9 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
         if ctx.is_cancelled():
             # The turn is being cancelled; the model never sees this result.
             raise ToolError("ask.user aborted: the run was cancelled")
+        # A timed-out question still counts as this run's one question: a
+        # second ask returns this same notice instead of reopening the panel.
+        broker.record_answered_question(str(ctx.run_id), question, "")
         _emit(
             ctx,
             {
@@ -230,23 +276,25 @@ def register_ask_user_tools(register) -> None:
                 "conversation or the documents."
             ),
             input_format=(
-                '{"question": "<one question>", "options": ["<suggested answer>"], '
-                '"context": "<why you need it>"}'
+                '{"question": "<one question>", "options": [{"label": "<suggested answer>", '
+                '"description": "<what it implies>"}], "context": "<why you need it>"}'
             ),
             guideline=(
-                "Ask at most one question per call; the user sees it as a takeover "
-                "panel instead of the composer, so keep it short and answerable."
+                "Ask at most one question per run in total - put every decision "
+                "you need into that single question; a second ask returns the "
+                "first answer instead of reaching the user again. The user sees "
+                "it as a takeover panel instead of the composer, so keep it short."
             ),
             note=(
                 "The turn resumes with your answer when the user replies, or with "
                 "an 'answer timeout' notice if they stay silent - assume a "
-                "reasonable default and say that you did. Asking the exact same "
-                "question again in this run returns the earlier answer instead of "
-                "reopening the panel - act on it."
+                "reasonable default and say that you did. Asking anything again "
+                "in this run returns the earlier outcome instead of reopening "
+                "the panel - act on it."
             ),
             phase="interaction",
         )
     )
 
 
-__all__ = ["AskUserArgs", "register_ask_user_tools"]
+__all__ = ["AskUserArgs", "AskUserOption", "register_ask_user_tools"]

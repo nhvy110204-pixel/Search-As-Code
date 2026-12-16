@@ -408,7 +408,7 @@ async def test_plan_gate_waits_then_continues_on_approval(monkeypatch):
     assert [e.payload["status"] for e in review_events] == ["pending", "approved"]
     pending = review_events[0].payload
     assert pending["kind"] == InteractionKind.PLAN_REVIEW
-    assert set(pending["options"]) == {"approve", "reject"}
+    assert {option["label"] for option in pending["options"]} == {"approve", "reject"}
     # The plan document renders the planner's facets for the user.
     assert "SSE" in pending["plan_content"] and "WebSocket" in pending["plan_content"]
     # Approved => the run continued through synthesis and answered.
@@ -574,7 +574,61 @@ async def test_ask_user_returns_the_answer_and_emits_events(monkeypatch):
     statuses = [payload.get("status") for event_type, payload in emitted]
     assert statuses == ["pending", "answered"]
     assert all(event_type == "agent.question" for event_type, _ in emitted)
-    assert emitted[0][1]["options"] == ["Tóm tắt"]
+    assert emitted[0][1]["options"] == [{"label": "Tóm tắt", "description": ""}]
+
+
+@pytest.mark.anyio
+async def test_ask_user_option_descriptions_reach_the_event(monkeypatch):
+    """Harness shape: an option is {label, description}; plain strings from
+    the model are coerced to label-only options."""
+    from app.services.agent.tools.catalog.ask_user import (
+        AskUserArgs as _Args,
+        _ask_user_handler,
+    )
+
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05, raising=False)
+    ctx = _tool_ctx()
+    emitted: list[tuple[str, dict]] = []
+    ctx.extras["emit_event"] = lambda event_type, payload: emitted.append(
+        (event_type, payload)
+    )
+    result = await _ask_user_handler(
+        ctx,
+        _Args(
+            question="Chọn định dạng?",
+            options=[
+                {"label": "PDF", "description": "Định dạng chia sẻ"},
+                "Bản in",
+            ],
+        ),
+    )
+    assert result.metadata["error_type"] == "AnswerTimeout"
+    assert emitted[0][1]["options"] == [
+        {"label": "PDF", "description": "Định dạng chia sẻ"},
+        {"label": "Bản in", "description": ""},
+    ]
+
+
+def test_broker_options_round_trip_objects_and_legacy_strings():
+    broker = InteractionBroker()
+    request = broker.create(
+        kind=InteractionKind.QUESTION,
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        question="Which?",
+        options=[{"label": "A", "description": "first"}, "B"],
+    )
+    restored = InteractionRequest.from_dict(request.to_dict())
+    assert restored.options == (
+        {"label": "A", "description": "first"},
+        {"label": "B", "description": ""},
+    )
+    legacy = InteractionRequest.from_dict({**request.to_dict(), "options": ["approve", "reject"]})
+    assert legacy.options == (
+        {"label": "approve", "description": ""},
+        {"label": "reject", "description": ""},
+    )
 
 
 @pytest.mark.anyio
@@ -597,6 +651,21 @@ async def test_ask_user_times_out_without_an_answer(monkeypatch):
     result = await _ask_user_handler(ctx, AskUserArgs(question="Which one?"))
     assert result.success is True
     assert result.metadata["error_type"] == "AnswerTimeout"
+
+
+@pytest.mark.anyio
+async def test_ask_user_after_timeout_does_not_reopen_the_panel(monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05, raising=False)
+    from app.services.agent.tools.catalog.ask_user import _ask_user_handler
+
+    ctx = _tool_ctx()
+    ctx.extras["emit_event"] = lambda event_type, payload: None
+    first = await _ask_user_handler(ctx, AskUserArgs(question="Which format?"))
+    assert first.metadata["error_type"] == "AnswerTimeout"
+
+    second = await _ask_user_handler(ctx, AskUserArgs(question="Which format?"))
+    assert second.metadata["already_asked"] is True
+    assert "did not answer" in str(second.content)
 
 
 @pytest.mark.anyio
@@ -675,8 +744,9 @@ async def test_ask_user_duplicate_question_returns_previous_answer(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_ask_user_different_follow_up_question_still_asks(monkeypatch):
-    """The guard is per exact question, not a blanket one-question limit."""
+async def test_ask_user_second_question_in_same_run_returns_first_answer(monkeypatch):
+    """One question per run, even reworded (seen live: the model re-asked
+    with different wording after the answer and looped)."""
     monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
     broker = get_interaction_broker()
     created: list[InteractionRequest] = []
@@ -694,21 +764,25 @@ async def test_ask_user_different_follow_up_question_still_asks(monkeypatch):
     ctx = _tool_ctx()
     ctx.extras["emit_event"] = lambda event_type, payload: None
 
-    async def ask_and_answer(question: str, answer_text: str):
-        before = len(created)
-        task = asyncio.create_task(_ask_user_handler(ctx, AskUserArgs(question=question)))
-        for _ in range(200):
-            if len(created) > before:
-                break
-            await asyncio.sleep(0.01)
-        broker.answer(created[-1].id, InteractionAnswer(answer=answer_text))
-        return await asyncio.wait_for(task, timeout=5.0)
-
-    first = await ask_and_answer("Bạn muốn phạm vi nào?", "Trong nước")
+    task = asyncio.create_task(
+        _ask_user_handler(ctx, AskUserArgs(question="Bạn muốn phạm vi nào?"))
+    )
+    for _ in range(200):
+        if created:
+            break
+        await asyncio.sleep(0.01)
+    broker.answer(created[-1].id, InteractionAnswer(answer="Trong nước"))
+    first = await asyncio.wait_for(task, timeout=5.0)
     assert "Trong nước" in str(first.content)
-    second = await ask_and_answer("Bạn muốn độ dài bao nhiêu?", "Ngắn gọn")
-    assert "Ngắn gọn" in str(second.content)
-    assert len(created) == 2
+
+    second = await _ask_user_handler(
+        ctx, AskUserArgs(question="Bạn muốn độ dài bao nhiêu?")
+    )
+    assert second.success is True
+    assert second.metadata["already_asked"] is True
+    assert second.metadata["duplicate_question"] is False
+    assert "Trong nước" in str(second.content)
+    assert len(created) == 1, "second ask must not open a new interaction"
 
 
 def test_broker_duplicate_question_registry_is_normalized():

@@ -61,6 +61,27 @@ def _normalize_question(question: str) -> str:
     return " ".join(str(question or "").strip().lower().split())
 
 
+def _normalize_options(options: Any) -> tuple[dict[str, str], ...]:
+    """Canonical option shape: ``{"label": ..., "description": ...}``.
+
+    Mirrors the harness ``AskUserQuestionOption`` (and DeepTutor's v3 card):
+    a suggestion is a label plus optional context the UI shows under it.
+    Plain strings (older callers, the plan gate's approve/reject) become
+    label-only options.
+    """
+    normalized: list[dict[str, str]] = []
+    for item in options or ():
+        if isinstance(item, dict):
+            label = str(item.get("label") or "").strip()
+            description = str(item.get("description") or "").strip()
+        else:
+            label = str(item or "").strip()
+            description = ""
+        if label:
+            normalized.append({"label": label, "description": description})
+    return tuple(normalized)
+
+
 class InteractionKind:
     """Kinds of pending interaction the broker can carry."""
 
@@ -78,7 +99,7 @@ class InteractionRequest:
     session_id: str
     user_id: str
     question: str
-    options: tuple[str, ...] = ()
+    options: tuple[dict[str, str], ...] = ()
     plan_content: str = ""
     created_at: float = field(default_factory=time.time)
 
@@ -104,7 +125,7 @@ class InteractionRequest:
             session_id=str(data.get("session_id") or ""),
             user_id=str(data.get("user_id") or ""),
             question=str(data.get("question") or ""),
-            options=tuple(str(item) for item in (data.get("options") or ())),
+            options=_normalize_options(data.get("options")),
             plan_content=str(data.get("plan_content") or ""),
             created_at=float(data.get("created_at") or 0.0),
         )
@@ -170,6 +191,20 @@ class InteractionBroker:
             return None
         return per_run.get(_normalize_question(question))
 
+    def last_answered_question(self, run_id: str) -> tuple[str, str] | None:
+        """Most recent ``(normalized question, answer)`` of this run.
+
+        The live loop showed models re-ask with *reworded* text, so exact
+        matching alone does not stop the loop. Production policy therefore
+        allows at most one answered question per run: a second ask (any
+        wording) returns the first answer instead of reopening the panel.
+        """
+        per_run = self._answered_questions.get(str(run_id or ""))
+        if not per_run:
+            return None
+        question, answer = next(reversed(per_run.items()))
+        return question, answer
+
     def record_answered_question(self, run_id: str, question: str, answer: str) -> None:
         """Remember one answered question for duplicate detection."""
         run_key = str(run_id or "")
@@ -193,7 +228,7 @@ class InteractionBroker:
         session_id: str,
         user_id: str,
         question: str,
-        options: tuple[str, ...] = (),
+        options: Any = (),
         plan_content: str = "",
         ttl_s: int = 900,
     ) -> InteractionRequest:
@@ -204,7 +239,7 @@ class InteractionBroker:
             session_id=str(session_id),
             user_id=str(user_id),
             question=question,
-            options=tuple(options),
+            options=_normalize_options(options),
             plan_content=plan_content,
         )
         self._pending[request.id] = _Pending(request=request)
