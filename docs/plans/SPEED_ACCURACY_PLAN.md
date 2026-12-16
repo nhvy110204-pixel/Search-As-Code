@@ -306,7 +306,8 @@ thực thi ở backend — lát này biến ba tab thành điều khiển thật
   bị tắt khỏi bề mặt model thấy theo lượt (tool pipeline nội bộ không bị ảnh hưởng).
   Tool chưa đủ điều kiện sẵn sàng (web chưa có key, chưa có skill) khóa kèm lý do.
 - **Commands**: toggle ghi vào `disabled_commands`; backend từ chối lệnh bị tắt khi resolve.
-- **Modes**: chỉ Normal dùng được; Plan/Deep Research khóa beta cho tới khi có mode thật.
+- **Modes**: chỉ Normal dùng được; Plan/Deep Research khóa beta cho tới khi có mode thật
+  (xem Lát J — J2 đăng ký Plan trong `ModeRegistry` kèm cổng duyệt).
 - **MCP**: chưa có adapter — mục MCP trong tab Tools khóa toàn bộ kèm nhãn beta,
   không làm tab riêng cho tới khi có MCP engine.
 
@@ -357,8 +358,58 @@ attempt). Ngoài ra lớp lượt đã có sẵn `CancellationController` với
   stream, citation, token tracking, chaos, capability gate) đều pass; test sống trên API
   8000: lượt chat treo trước đây 282s nay settle có trần và trả thông báo lỗi rõ ràng.
 
+## Lát J — Mode thật end-to-end (mode field + ModeRegistry + pause/resume)
+
+> Đối chiếu từ DeepTutor + deepseek-harness (đọc code thật trước khi làm):
+> - **DeepTutor** tách "user mode" (mode người dùng chọn → `TurnCapability` có stages riêng)
+>   khỏi "tool mode" (PIPELINE / MODEL_CALLABLE); `ask_user` là tool **dừng chính lượt**
+>   (`ToolResult.pause_for_user`) cho tới khi người dùng trả lời.
+> - **harness** coi plan mode là *trạng thái ghi vết theo phiên* + `exit_plan_mode` để trình
+>   bày kế hoạch, và `ask_user_question` là tool có timeout với kết quả pending.
+
+Ba tầng đang thiếu (khảo sát 2026-12-16): request chat **không có** trường `mode`;
+`ModeRegistry` chỉ đăng ký `normal` nên mọi lượt luôn chạy Normal; và `ask_user` chưa tồn tại
+(`ToolResult` không có trạng thái pause, không có event, không có API trả lời).
+
+### J1 — `mode` đi từ request tới snapshot (đã triển khai)
+
+- `ChatStreamRequest.mode` + `PreparedChatStream.mode`; `ModeRouter.resolve_requested()`
+  trả về id canonical **hoặc `None`** (mode lạ/không khả dụng bị *bỏ qua*, không đổi mode
+  của lượt) — router chỉ fail-closed về NORMAL khi buộc phải resolve một mode.
+- `prepare_stream` resolve mode **trước** mọi thứ khác, vì mode nằm trong hai chỗ dễ
+  lẫn lượt: fingerprint của idempotency và scope của semantic cache.
+- `initial_state["agent_mode"]` → `ModeRouter.resolve_for_state()` đóng băng
+  `ModeSnapshot` cho lượt (state → session → settings).
+- **Semantic cache scope theo mode**: hash + khoá Redis gồm mode (`v2:pid:lang:mode:hash`),
+  nên cùng một câu hỏi ở Normal và Plan không dùng chung entry (Plan trả lời sau khi duyệt
+  kế hoạch, không phải cùng một câu trả lời).
+- **Idempotency**: mode nằm trong `metadata_` của run; đổi mode mà giữ nguyên
+  `client_request_id` ⇒ 409.
+- Frontend: `mode` là **mode id thật** (`selectedModeId` trong store, lưu theo phiên),
+  thay cho cờ boolean `isPlanMode` cũ; dropdown mode (hero + composer) dùng chung builder
+  `modeDropdown.tsx` và gửi kèm mỗi lượt.
+
+### J2 — Plan mode thật (ModeRegistry + cổng duyệt)
+
+- `_plan_definition()` trong `ModeRegistry`: `loop_strategy=PLAN_GATED_LOOP`,
+  `approval_gates=("plan_review",)`, budget profile riêng; đăng ký trong
+  `build_default_mode_registry` và bật qua `AGENT_MODES_ENABLED`.
+- `ModeSnapshot` giữ thêm `tools_used` + `fallback_route` (snapshot phải đủ dữ liệu để
+  điều phối, không chỉ để hiển thị).
+- Vòng lặp không viết mới: Plan dùng cùng `AGENT_LOOP` + (a) hướng dẫn plan trong prompt
+  planner/reasoner, (b) cổng duyệt tiền-thực-thể — `sandbox.exec` và tool ghi bị chặn tới
+  khi người dùng duyệt, (c) tool `plan.exit` trình bày kế hoạch để duyệt.
+
+### J3 — `ask_user` pause/resume
+
+- Tool `ask.user` (model-callable) dừng chính lượt: phát event công khai, chờ câu trả lời
+  (có trần thời gian), rồi trả chính câu trả lời đó về cho model như một `ToolResult`.
+- Broker tương tác dùng Redis (đọc được từ worker khác) + fallback in-process; endpoint
+  `POST /api/v1/chat/interactions/{id}/answer` là đường trả lời duy nhất.
+
 ## Thứ tự thực hiện
 
 Đợt 1 (song song): A (đo token), B (kiểm tra khoảng/toàn văn), C (song song tiền xử lý + tách xác định).
 Đợt 2 (song song): D (kho nhỏ đọc hết, sau B), E (loop đa lượt + fast-path, sau C).
 Đợt 3: F (citation theo lệnh), G (command registry), H (settings tabs thật), I (timeout hardening).
+Đợt 4: J (mode thật end-to-end: J1 mode field → J2 Plan mode → J3 ask_user pause/resume).

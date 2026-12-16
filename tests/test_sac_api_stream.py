@@ -307,6 +307,8 @@ async def _run_cache_scenario(monkeypatch, tmp_path, *, query_hash="cache-hash-1
         ],
         conversation_history=[],
         query_hash=query_hash,
+        # Only a verified turn may enter the cache (Slice F).
+        citation_mode="verified",
     )
 
     mock_db = MagicMock()

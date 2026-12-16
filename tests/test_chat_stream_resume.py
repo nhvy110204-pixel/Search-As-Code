@@ -1,4 +1,4 @@
-"""Resume-after-disconnect for chat streams (pump + cursor replay).
+﻿"""Resume-after-disconnect for chat streams (pump + cursor replay).
 
 The public stream entry pumps the inner generator into a buffered
 attachment in a background task; when the SSE client drops, the producer
@@ -95,7 +95,7 @@ async def test_prepare_stream_resumes_streaming_run_in_registry():
     )
     service.idempotency = SimpleNamespace(
         get_idempotent_run=lambda uid, cid: running,
-        validate_idempotent_payload=lambda *args: None,
+        validate_idempotent_payload=lambda *args, **kwargs: None,
     )
     registry = get_stream_registry()
     registry.register(attachment)
@@ -162,7 +162,15 @@ async def test_pump_persists_events_to_journal():
         client_request_id="req-pump-1",
     )
 
-    await service._pump_events(attachment, SimpleNamespace(run_id=run_id))
+    await service._pump_events(
+        attachment,
+        SimpleNamespace(
+            run_id=run_id,
+            session_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            project_id=None,
+        ),
+    )
 
     assert attachment.finished.is_set()
     flat = [event for _rid, batch in persisted for event in batch]
@@ -194,7 +202,7 @@ async def test_prepare_stream_replays_failed_run_from_journal():
     )
     service.idempotency = SimpleNamespace(
         get_idempotent_run=lambda uid, cid: failed,
-        validate_idempotent_payload=lambda *args: None,
+        validate_idempotent_payload=lambda *args, **kwargs: None,
         prepare_idempotent_response=lambda run: (_ for _ in ()).throw(
             AssertionError("legacy 409 path must not run when journal exists")
         ),
@@ -234,7 +242,7 @@ async def test_prepare_stream_db_resume_for_live_run_elsewhere():
     )
     service.idempotency = SimpleNamespace(
         get_idempotent_run=lambda uid, cid: running,
-        validate_idempotent_payload=lambda *args: None,
+        validate_idempotent_payload=lambda *args, **kwargs: None,
     )
 
     prepared = await service.prepare_stream(
@@ -272,7 +280,7 @@ async def test_prepare_stream_reclaims_stale_run_then_replays_journal():
     )
     service.idempotency = SimpleNamespace(
         get_idempotent_run=lambda uid, cid: stale,
-        validate_idempotent_payload=lambda *args: None,
+        validate_idempotent_payload=lambda *args, **kwargs: None,
     )
     reclaimed: list = []
     service._reclaim_stale_run = lambda run: reclaimed.append(run.id)

@@ -31,13 +31,16 @@ class ChatStreamIdempotencyHandler:
         session_id: uuid.UUID,
         parent_id: uuid.UUID | None,
         content: str,
+        mode: str | None = None,
     ) -> None:
         metadata = run.metadata_ or {}
         expected_parent_id = str(parent_id) if parent_id else None
+        expected_mode = str(mode) if mode else None
         if (
             run.session_id != session_id
             or metadata.get("message_sha256") != self._hash_content(content)
             or metadata.get("parent_id") != expected_parent_id
+            or metadata.get("mode") != expected_mode
         ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -70,10 +73,14 @@ class ChatStreamIdempotencyHandler:
         self,
         content: str,
         parent_id: uuid.UUID | None,
+        mode: str | None = None,
     ) -> dict:
         return {
             "message_sha256": self._hash_content(content),
             "parent_id": str(parent_id) if parent_id else None,
+            # The mode is part of the request fingerprint: replaying an
+            # idempotency key with a different mode is a different request.
+            "mode": str(mode) if mode else None,
         }
 
     def _hash_content(self, content: str) -> str:

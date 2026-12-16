@@ -37,6 +37,11 @@ class ChatStreamRequest(BaseModel):
         max_length=3,
         description="Danh sách lệnh gộp cho lượt này (tối đa 3, khử trùng và sắp theo thứ tự registry ở backend); ưu tiên hơn 'command' đơn lẻ khi được gửi",
     )
+    mode: Optional[str] = Field(
+        None,
+        max_length=32,
+        description="Mode của lượt này (backend là nguồn sự thật qua GET /users/me/preferences; ví dụ 'normal', 'plan'). Mode lạ hoặc chưa khả dụng bị bỏ qua và lượt rơi về mode mặc định (fail-closed)",
+    )
     resume_after_event_id: Optional[int] = Field(
         None,
         ge=0,
@@ -100,6 +105,9 @@ class PreparedChatStream:
     disabled_tools: list[str] = field(default_factory=list)
     disabled_commands: list[str] = field(default_factory=list)
     citation_mode_default: str | None = None
+    # Canonical mode id requested for this turn (None = no explicit per-turn
+    # mode; the mode router falls back to the session/settings default).
+    mode: str | None = None
     # Set only on the idempotent-resume path: the in-process attachment of
     # the still-running native stream this connection reattaches to.
     resume_attachment: ResumableStreamAttachment | None = None

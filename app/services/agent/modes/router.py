@@ -52,6 +52,29 @@ class ModeRouter:
         resolved_id = str(definition.id.value if hasattr(definition.id, "value") else definition.id)
         return ModeSnapshot.from_definition(definition, source=source)
 
+    def resolve_requested(self, mode_id: str | None) -> str | None:
+        """Canonical id of an explicitly requested mode, or ``None``.
+
+        ``None`` means "no per-turn choice" (the caller keeps the session /
+        settings default). An unknown or disabled id is *ignored* with a
+        warning instead of silently switching the turn to another mode:
+        the registry fails closed to NORMAL only when it must resolve one.
+        """
+        if mode_id is None:
+            return None
+        key = str(mode_id).strip().lower()
+        if not key:
+            return None
+        if key not in self._registry:
+            logger.warning("Unknown requested agent mode %r; ignoring it", key)
+            return None
+        definition = self._registry.get(key)
+        return str(
+            definition.id.value
+            if hasattr(definition.id, "value")
+            else definition.id
+        )
+
     def resolve_for_state(self, state: dict[str, Any]) -> ModeSnapshot:
         snapshot = state.get("mode_snapshot") if isinstance(state, dict) else None
         if isinstance(snapshot, ModeSnapshot):

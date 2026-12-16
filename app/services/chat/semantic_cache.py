@@ -24,9 +24,18 @@ def _normalized_query(query: str) -> str:
     return " ".join((query or "").casefold().split())
 
 
-def semantic_query_hash(query: str, language: str | None = None) -> str:
+def semantic_query_hash(
+    query: str, language: str | None = None, mode: str | None = None
+) -> str:
+    """Hash of one cached answer.
+
+    The mode is part of the hash: the same question answered under a
+    different agent mode is a different answer (a Plan turn reviews a plan
+    before answering), so the two must never share a cache entry.
+    """
     language = language or detect_response_language(query)
-    value = f"{CACHE_VERSION}\0{language}\0{_normalized_query(query)}"
+    mode = (mode or "normal").strip().lower()
+    value = f"{CACHE_VERSION}\0{language}\0{mode}\0{_normalized_query(query)}"
     return blake3(value.encode("utf-8")).hexdigest()
 
 
@@ -70,13 +79,19 @@ class SemanticCacheManager:
         self.ttl = settings.SEMANTIC_CACHE_TTL
 
     @staticmethod
-    def _keys(query_hash: str, project_id: str | None, language: str) -> tuple[str, str]:
-        scope = f"{project_id}:{language}" if project_id else language
+    def _keys(
+        query_hash: str, project_id: str | None, language: str, mode: str = "normal"
+    ) -> tuple[str, str]:
+        mode = (mode or "normal").strip().lower()
+        scope = f"{project_id}:{language}:{mode}" if project_id else f"{language}:{mode}"
         suffix = f"{CACHE_VERSION}:{scope}:{query_hash}"
         return f"semantic_cache:{suffix}", f"semantic_lock:{suffix}"
 
     @staticmethod
-    def _usable_payload(payload: Any, query: str, language: str) -> bool:
+    def _usable_payload(
+        payload: Any, query: str, language: str, mode: str = "normal"
+    ) -> bool:
+        mode = (mode or "normal").strip().lower()
         if isinstance(payload, dict) and payload.get("citation_overall_status"):
             # Entries written before status tracking record no status and
             # stay usable; entries that recorded a weaker status never replay.
@@ -86,6 +101,7 @@ class SemanticCacheManager:
             isinstance(payload, dict)
             and payload.get("cache_version") == CACHE_VERSION
             and payload.get("language") == language
+            and str(payload.get("mode") or "normal") == mode
             and _normalized_query(str(payload.get("query") or "")) == _normalized_query(query)
             and isinstance(payload.get("content"), str)
             and payload["content"].strip()
@@ -100,29 +116,38 @@ class SemanticCacheManager:
         query: str,
         project_id: str | None = None,
         language: str | None = None,
+        mode: str = "normal",
     ) -> tuple[dict[str, Any] | None, bool]:
         if not settings.SEMANTIC_CACHE_ENABLED:
             return None, False
         language = language or detect_response_language(query)
-        return await asyncio.to_thread(self._get_or_lock_sync, query, project_id, language)
+        return await asyncio.to_thread(
+            self._get_or_lock_sync, query, project_id, language, mode
+        )
 
     def _get_or_lock_sync(
         self,
         query: str,
         project_id: str | None,
         language: str,
+        mode: str = "normal",
     ) -> tuple[dict[str, Any] | None, bool]:
         redis = redis_cache_service.redis
         if redis is None:
             return None, False
-        query_hash = semantic_query_hash(query, language)
-        redis_key, lock_key = self._keys(query_hash, project_id, language)
+        query_hash = semantic_query_hash(query, language, mode)
+        redis_key, lock_key = self._keys(query_hash, project_id, language, mode)
         try:
             cached_data = redis.get(redis_key)
             if cached_data:
                 payload = json.loads(cached_data)
-                if self._usable_payload(payload, query, language):
-                    logger.info("Exact RAG cache hit: project=%s language=%s", project_id, language)
+                if self._usable_payload(payload, query, language, mode):
+                    logger.info(
+                        "Exact RAG cache hit: project=%s language=%s mode=%s",
+                        project_id,
+                        language,
+                        mode,
+                    )
                     return payload, False
                 redis.delete(redis_key)
 
@@ -135,7 +160,7 @@ class SemanticCacheManager:
                 cached_data = redis.get(redis_key)
                 if cached_data:
                     payload = json.loads(cached_data)
-                    if self._usable_payload(payload, query, language):
+                    if self._usable_payload(payload, query, language, mode):
                         return payload, False
                 if not redis.exists(lock_key):
                     break
@@ -148,8 +173,11 @@ class SemanticCacheManager:
         query_hash: str,
         project_id: str | None = None,
         language: str = "en",
+        mode: str = "normal",
     ) -> None:
-        await asyncio.to_thread(self.release_lock, query_hash, project_id, language)
+        await asyncio.to_thread(
+            self.release_lock, query_hash, project_id, language, mode
+        )
 
     def save_sync(
         self,
@@ -164,11 +192,13 @@ class SemanticCacheManager:
         citation_evidence: list[dict[str, Any]] | None = None,
         user_id: str | None = None,
         citation_overall_status: Any = None,
+        mode: str = "normal",
     ) -> None:
         language = language or detect_response_language(query)
+        mode = (mode or "normal").strip().lower()
         citations = citations or []
         citation_evidence = citation_evidence or []
-        query_hash = query_hash or semantic_query_hash(query, language)
+        query_hash = query_hash or semantic_query_hash(query, language, mode)
         status_name = _status_name(citation_overall_status) or None
 
         try:
@@ -195,10 +225,11 @@ class SemanticCacheManager:
             ):
                 return
 
-            redis_key, _ = self._keys(query_hash, project_id, language)
+            redis_key, _ = self._keys(query_hash, project_id, language, mode)
             cache_payload = {
                 "cache_version": CACHE_VERSION,
                 "language": language,
+                "mode": mode,
                 "content": content,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -221,6 +252,7 @@ class SemanticCacheManager:
             qdrant_payload = {
                 "cache_version": CACHE_VERSION,
                 "language": language,
+                "mode": mode,
                 "query": query,
                 "redis_key": redis_key,
                 "project_id": str(project_id) if project_id else "",
@@ -236,18 +268,19 @@ class SemanticCacheManager:
         except Exception:
             logger.exception("Unable to save exact RAG cache")
         finally:
-            self.release_lock(query_hash, project_id, language)
+            self.release_lock(query_hash, project_id, language, mode)
 
     def release_lock(
         self,
         query_hash: str,
         project_id: str | None = None,
         language: str = "en",
+        mode: str = "normal",
     ) -> None:
         try:
             redis = redis_cache_service.redis
             if redis is not None:
-                _, lock_key = self._keys(query_hash, project_id, language)
+                _, lock_key = self._keys(query_hash, project_id, language, mode)
                 redis.delete(lock_key)
         except Exception:
             logger.exception("Unable to release exact RAG cache lock")

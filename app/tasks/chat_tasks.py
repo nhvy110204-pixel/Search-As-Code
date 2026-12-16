@@ -17,6 +17,7 @@ def save_semantic_cache(
     citation_evidence: list[dict] | None = None,
     user_id: str | None = None,
     citation_overall_status: str | None = None,
+    mode: str = "normal",
 ) -> None:
     """
     Tác vụ chạy dưới nền (Celery worker) để lưu câu trả lời vào Semantic Cache.
@@ -36,6 +37,7 @@ def save_semantic_cache(
             citation_evidence=citation_evidence,
             user_id=user_id,
             citation_overall_status=citation_overall_status,
+            mode=mode,
         )
     except Exception as e:
         logger.error(f"Lỗi xảy ra trong Celery task lưu semantic cache: {e}")

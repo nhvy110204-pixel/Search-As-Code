@@ -80,6 +80,7 @@ from app.services.agent.commands import (
     resolve_command,
     resolve_commands,
 )
+from app.services.agent.modes.router import ModeRouter
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     CancellationReason,
@@ -446,6 +447,12 @@ class ChatStreamService:
         content = payload.message.strip()
         self.validator.validate_message(content)
 
+        # Mode resolution happens first: the mode is part of the request
+        # fingerprint (idempotency) and of the answer cache scope, so both
+        # need the canonical id before anything else runs. An unknown or
+        # disabled mode is ignored (fail-closed to the configured default).
+        requested_mode = ModeRouter().resolve_requested(payload.mode)
+
         idempotent_run = self.idempotency.get_idempotent_run(user.id, payload.client_request_id)
         if idempotent_run:
             self.idempotency.validate_idempotent_payload(
@@ -453,6 +460,7 @@ class ChatStreamService:
                 payload.session_id,
                 payload.parent_id,
                 content,
+                mode=requested_mode,
             )
             # Still-running run in this process: reattach to its attachment
             # and replay whatever the reconnecting client missed (fast
@@ -583,13 +591,15 @@ class ChatStreamService:
         # Kiểm tra Semantic Cache (Lock và đọc cache)
 
         response_language = detect_response_language(content)
-        query_hash = semantic_query_hash(content, response_language)
+        cache_mode = requested_mode or "normal"
+        query_hash = semantic_query_hash(content, response_language, cache_mode)
         cache_lookup_started = time.perf_counter()
         try:
             cached_answer, lock_acquired = await semantic_cache.get_or_lock(
                 content,
                 project_id=str(project_id),
                 language=response_language,
+                mode=cache_mode,
             )
         finally:
             cache_lookup_duration = time.perf_counter() - cache_lookup_started
@@ -731,6 +741,7 @@ class ChatStreamService:
             assistant_message.id,
             content,
             payload.parent_id,
+            mode=requested_mode,
         )
 
         # Phase 0.5: the Redis rate limiter round trips are blocking - run them
@@ -803,6 +814,7 @@ class ChatStreamService:
                 disabled_tools=list(_turn_preferences["disabled_tools"]),
                 disabled_commands=list(_turn_preferences["disabled_commands"]),
                 citation_mode_default=_turn_preferences["citation_mode_default"],
+                mode=requested_mode,
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -1801,6 +1813,10 @@ class ChatStreamService:
             "cost_usd": 0.0,
             "is_complete": False
         }
+        # Per-turn mode selection: the mode router reads this key first
+        # (state -> session -> settings). Absent key = no explicit choice.
+        if getattr(prepared, "mode", None):
+            initial_state["agent_mode"] = prepared.mode
 
         # Initialize Langfuse callback handler
         langfuse_callback = get_langfuse_callback(
@@ -2160,6 +2176,7 @@ class ChatStreamService:
                         ],
                         str(prepared.user_id),
                         str(getattr(overall_status, "value", overall_status)),
+                        prepared.mode or "normal",
                     )
                     cache_saved_or_enqueued = True
                 except Exception as cache_error:
@@ -2396,6 +2413,7 @@ class ChatStreamService:
                         prepared.query_hash,
                         str(prepared.project_id) if prepared.project_id else None,
                         prepared.response_language,
+                        prepared.mode or "normal",
                     )
                 except Exception:
                     logger.exception("Unable to release semantic cache lock task_id=%s", prepared.run_id)
@@ -2507,6 +2525,7 @@ class ChatStreamService:
         assistant_message_id: uuid.UUID,
         content: str,
         parent_id: uuid.UUID | None,
+        mode: str | None = None,
     ) -> ChatStreamRun:
         run = ChatStreamRun(
             user_id=user_id,
@@ -2516,7 +2535,7 @@ class ChatStreamService:
             assistant_message_id=assistant_message_id,
             status=ChatStreamStatus.STREAMING,
             model_name=settings.CHAT_MODEL_NAME,
-            metadata_=self.idempotency.create_run_metadata(content, parent_id),
+            metadata_=self.idempotency.create_run_metadata(content, parent_id, mode),
         )
         self.db.add(run)
         self.db.flush()
