@@ -163,3 +163,70 @@ def test_production_custom_provider_url_rejects_loopback(monkeypatch):
     with pytest.raises(HTTPException) as error:
         UserLLMKeyService._validate_base_url("http://127.0.0.1:11434/v1")
     assert error.value.status_code == 400
+
+
+def test_resolve_user_llm_config_none_key_id_does_not_autopick_personal_key():
+    from app.core.encryption import encrypt_api_keys
+    from app.services.user.llm_key_resolver import resolve_user_llm_config
+
+    user_id = uuid4()
+    nim_key = SimpleNamespace(
+        id=uuid4(),
+        user_id=user_id,
+        provider="nvidia",
+        label="kimi-k3.1-pro",
+        base_url="https://integrate.api.nvidia.com/v1",
+        default_model="moonshotai/kimi-k3.1-pro",
+        encrypted_api_key=encrypt_api_keys({"api_key": "nvapi-secret-123"}),
+        is_active=True,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    uow = MagicMock()
+    uow.users.get.return_value = SimpleNamespace(id=user_id, encrypted_custom_api_keys=None)
+    uow.user_llm_keys.list_for_user.return_value = [nim_key]
+
+    # Free mode (key_id=None) must stay on platform key and not leak personal keys.
+    resolved_free = resolve_user_llm_config(uow, user_id, key_id=None)
+    assert resolved_free.uses_user_key is False
+    assert resolved_free.personal_config is None
+    assert resolved_free.api_keys == {}
+
+    # Explicit key_id selects that key.
+    resolved_selected = resolve_user_llm_config(uow, user_id, key_id=nim_key.id)
+    assert resolved_selected.uses_user_key is True
+    assert resolved_selected.personal_config["key_id"] == str(nim_key.id)
+    assert resolved_selected.personal_config["provider"] == "nvidia"
+
+    # Unknown or inactive key_id must not silently fall back to another personal key.
+    resolved_unknown = resolve_user_llm_config(uow, user_id, key_id=uuid4())
+    assert resolved_unknown.uses_user_key is False
+    assert resolved_unknown.personal_config is None
+
+
+def test_configure_utf8_stdio_handles_vietnamese_logging(monkeypatch):
+    import io
+    import logging
+    import sys
+    from app.core.logger import configure_utf8_stdio
+
+    raw_buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stderr", wrapper)
+
+    configure_utf8_stdio()
+    handler = logging.StreamHandler(sys.stderr)
+    record = logging.LogRecord(
+        name="test_utf8",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Lỗi tiếng Việt: Câu trả lời dự phòng · không bị nuốt traceback",
+        args=(),
+        exc_info=None,
+    )
+    handler.emit(record)
+    handler.flush()
+
+    written = raw_buf.getvalue().decode("utf-8")
+    assert "Lỗi tiếng Việt" in written

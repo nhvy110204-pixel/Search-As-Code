@@ -2,10 +2,22 @@ import asyncio
 import functools
 import inspect
 import logging
+import sys
 from typing import Any, Callable
 from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
+
+
+def configure_utf8_stdio() -> None:
+    """Ensure stdout/stderr use UTF-8 so Vietnamese logs never raise UnicodeEncodeError on Windows."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 def service_boundary(operation_name: str):
     def decorator(func: Callable[..., Any]):

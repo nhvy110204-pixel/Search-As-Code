@@ -21,6 +21,7 @@ _SECRET_PATTERNS = (
     re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"AIza[A-Za-z0-9_-]{10,}"),  # Google API keys
+    re.compile(r"nvapi-[A-Za-z0-9_-]{8,}"),  # NVIDIA NIM API keys
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{8,}"),
 )
 
@@ -124,7 +125,7 @@ class LLMError(RuntimeError):
 
 #: Providers served by the native OpenAI-compatible adapter (Phase 1).
 OPENAI_COMPAT_PROVIDERS = frozenset(
-    {"openai", "openai_compat", "azure", "openrouter", "deepseek", "vllm", "ollama", "custom"}
+    {"openai", "openai_compat", "azure", "openrouter", "deepseek", "nvidia", "vllm", "ollama", "custom"}
 )
 
 #: Official endpoints for compat providers whose wire host differs from
@@ -133,6 +134,7 @@ OPENAI_COMPAT_PROVIDERS = frozenset(
 #: (openai, azure, local runtimes) keep the SDK default / user-supplied URL.
 PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "deepseek": "https://api.deepseek.com",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
 }
 
@@ -149,6 +151,8 @@ def normalize_provider(provider: str | None) -> str:
         return "openai"
     if value in {"google_genai", "gemini", "google"}:
         return "google"
+    if value in {"nvidia_nim", "nvidia-nim", "nvidia"}:
+        return "nvidia"
     return value or "openai"
 
 

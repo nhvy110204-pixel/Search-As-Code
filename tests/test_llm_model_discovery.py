@@ -61,6 +61,16 @@ def test_deepseek_uses_provider_default_base_url():
     assert str(handler.requests[0].url) == "https://api.deepseek.com/models"
 
 
+def test_nvidia_uses_provider_default_base_url():
+    handler = RecordingHandler(
+        httpx.Response(200, json={"data": [{"id": "meta/llama-3.3-70b-instruct"}]})
+    )
+    result = _discover(_service(handler), provider="nvidia", api_key="nvapi-testSECRETvalue123456")
+    assert result.provider == "nvidia"
+    assert result.models == ["meta/llama-3.3-70b-instruct"]
+    assert str(handler.requests[0].url) == "https://integrate.api.nvidia.com/v1/models"
+
+
 def test_user_base_url_wins_and_trailing_slash_is_trimmed():
     handler = RecordingHandler(httpx.Response(200, json={"data": [{"id": "m1"}]}))
     result = _discover(

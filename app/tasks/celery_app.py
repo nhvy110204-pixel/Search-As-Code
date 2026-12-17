@@ -1,6 +1,9 @@
 from celery import Celery
 from celery.app.amqp import Queue
 from app.config.settings import settings
+from app.core.logger import configure_utf8_stdio
+
+configure_utf8_stdio()
 
 celery_app = Celery(
     "ragflash_backend",

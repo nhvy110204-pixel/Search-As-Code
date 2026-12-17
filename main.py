@@ -1,8 +1,24 @@
 import logging
 import os
+import sys
 import time
 import asyncio
 import urllib.request
+
+from app.core.logger import configure_utf8_stdio
+
+configure_utf8_stdio()
+
+# Root logging: without this, app loggers propagate to the lastResort handler
+# (WARNING+ only, legacy console encoding) and INFO diagnostics are lost.
+# Note: logging.basicConfig(encoding=...) only applies when filename is set, so
+# we reconfigure sys.stderr to UTF-8 above and attach a StreamHandler explicitly.
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stderr)],
+    force=True,
+)
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import ResponseValidationError
@@ -21,15 +37,6 @@ from app.services.chat.stream import ChatStreamService
 from app.services.rag.reranker import warmup_reranker
 
 logger = logging.getLogger(__name__)
-
-# Root logging: without this, app loggers propagate to the lastResort handler
-# (WARNING+ only, legacy console encoding) and INFO diagnostics are lost.
-logging.basicConfig(
-    level=os.environ.get("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    encoding="utf-8",
-    force=True,
-)
 
 app = FastAPI(debug=settings.APP_DEBUG)
 

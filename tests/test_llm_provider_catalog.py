@@ -64,3 +64,13 @@ def test_catalog_has_no_openai_compat_and_full_model_lists():
     assert len(_by_id(providers, "anthropic").models) >= 14
     assert len(_by_id(providers, "google").models) >= 16
     assert "deepseek-reasoner" in _by_id(providers, "deepseek").models
+
+
+def test_catalog_nvidia_requires_model_and_supports_base_url():
+    providers = LlmCatalogService().list_providers()
+    nvidia = _by_id(providers, "nvidia")
+    assert nvidia.label == "NVIDIA NIM"
+    assert nvidia.requires_model
+    assert nvidia.supports_base_url
+    assert nvidia.default_model == "meta/llama-3.3-70b-instruct"
+    assert "meta/llama-3.3-70b-instruct" in nvidia.models

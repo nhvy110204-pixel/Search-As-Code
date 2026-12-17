@@ -182,4 +182,21 @@ PROVIDER_CATALOG: tuple[ProviderCatalogEntry, ...] = (
         requires_model=True,
         api_keys_url="https://platform.deepseek.com/api_keys",
     ),
+    ProviderCatalogEntry(
+        id="nvidia",
+        label="NVIDIA NIM",
+        models=(
+            "meta/llama-3.3-70b-instruct",
+            "meta/llama-3.1-405b-instruct",
+            "meta/llama-3.1-8b-instruct",
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "deepseek-ai/deepseek-r1",
+            "qwen/qwen2.5-coder-32b-instruct",
+            "mistralai/mistral-large-2-instruct",
+        ),
+        default_model="meta/llama-3.3-70b-instruct",
+        requires_model=True,
+        api_keys_url="https://build.nvidia.com/settings/api-keys",
+        model_placeholder="meta/llama-3.3-70b-instruct",
+    ),
 )

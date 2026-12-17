@@ -37,8 +37,8 @@ from app.schemas.dto.llm_discovery import (
 
 logger = logging.getLogger(__name__)
 
-#: The four providers the settings UI may offer (see core.llm.catalog).
-DISCOVERY_PROVIDERS = frozenset({"openai", "anthropic", "google", "deepseek"})
+#: The providers the settings UI may offer (see core.llm.catalog).
+DISCOVERY_PROVIDERS = frozenset({"openai", "anthropic", "google", "deepseek", "nvidia"})
 
 _DEFAULT_BASE_URLS: dict[str, str] = {
     **PROVIDER_DEFAULT_BASE_URLS,

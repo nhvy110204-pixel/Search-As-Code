@@ -95,6 +95,7 @@ def _byok_route(personal: dict[str, Any], *, model_override: str | None) -> LLMR
         "azure",
         "openrouter",
         "deepseek",
+        "nvidia",
         "vllm",
         "ollama",
         "custom",

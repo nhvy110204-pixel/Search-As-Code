@@ -108,10 +108,10 @@ class UserLLMKeyService:
     @service_boundary("Create User LLM Key")
     def create(self, user_id: UUID, payload: UserLLMKeyCreate) -> UserLLMKey:
         provider = payload.provider.lower()
-        supported_providers = {"openai", "anthropic", "google", "deepseek"}
+        supported_providers = {"openai", "anthropic", "google", "deepseek", "nvidia"}
         if provider not in supported_providers:
             raise HTTPException(status_code=400, detail="Unsupported LLM provider")
-        if provider in {"anthropic", "google", "deepseek"} and not payload.default_model:
+        if provider in {"anthropic", "google", "deepseek", "nvidia"} and not payload.default_model:
             raise HTTPException(status_code=400, detail="Select a model for this provider")
         if provider in {"anthropic", "google"} and payload.base_url:
             raise HTTPException(status_code=400, detail="Custom base URLs require OpenAI-compatible provider")

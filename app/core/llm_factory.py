@@ -129,7 +129,7 @@ def get_llm_client(
             temperature=0.0, streaming=streaming,
             reasoning_effort=effort, **client_kwargs,
         )
-    if provider in {"openai", "azure", "openrouter", "deepseek", "vllm", "ollama", "custom"}:
+    if provider in {"openai", "azure", "openrouter", "deepseek", "nvidia", "vllm", "ollama", "custom"}:
         if route.is_platform:
             api_key = _rotate_platform_key(route)
             logger.info(

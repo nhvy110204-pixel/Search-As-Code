@@ -2,8 +2,8 @@
 
 Thứ tự ưu tiên:
 1. Khóa được chỉ định cho phiên (`llm_key_id`) nếu còn active và thuộc về người dùng.
-2. Khóa active mới nhất của người dùng.
-3. Khóa OpenAI legacy lưu trong `users.encrypted_custom_api_keys`.
+2. Khóa OpenAI legacy lưu trong `users.encrypted_custom_api_keys` (nếu có).
+3. Nếu `llm_key_id` là `None` (chế độ Free/mặc định) và không có khóa legacy, dùng khóa hệ thống.
 """
 
 from __future__ import annotations
@@ -41,23 +41,17 @@ def resolve_user_llm_config(uow, user_id: UUID, key_id: UUID | None = None) -> R
     user = uow.users.get(user_id)
     api_keys = dict(decrypt_api_keys(user.encrypted_custom_api_keys) or {}) if user else {}
 
-    stored = [item for item in uow.user_llm_keys.list_for_user(user_id) if item.is_active]
-    stored.sort(
-        key=lambda item: item.updated_at or item.created_at,
-        reverse=True,
-    )
-
-    decrypted: dict[str, tuple[object, str]] = {}
-    for item in stored:
-        raw = decrypt_api_keys(item.encrypted_api_key).get("api_key")
-        if not raw:
-            continue
-        decrypted[str(item.id)] = (item, raw)
-        api_keys.setdefault(item.provider, raw)
-
-    selected = next(iter(decrypted.values()), None)
+    selected: tuple[object, str] | None = None
     if key_id is not None:
-        selected = decrypted.get(str(key_id), selected)
+        target_id = str(key_id)
+        for item in uow.user_llm_keys.list_for_user(user_id):
+            if not item.is_active or str(item.id) != target_id:
+                continue
+            raw = decrypt_api_keys(item.encrypted_api_key).get("api_key")
+            if raw:
+                selected = (item, raw)
+                api_keys.setdefault(item.provider, raw)
+            break
 
     personal_config = None
     if selected is not None:
