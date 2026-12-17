@@ -22,6 +22,7 @@ from app.repositories.user_llm_key import UserLLMKeyRepository
 from app.repositories.agent_tool_call import AgentToolCallRepository
 from app.repositories.user_memory import UserMemoryRepository
 from app.repositories.memory_event import MemoryEventRepository
+from app.repositories.system_config import SystemConfigRepository
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class UnitOfWork(AbstractContextManager):
         self.agent_tool_calls = AgentToolCallRepository(self.db)
         self.user_memories = UserMemoryRepository(self.db)
         self.memory_events = MemoryEventRepository(self.db)
+        self.system_configs = SystemConfigRepository(self.db)
 
     def __call__(self):
         return self

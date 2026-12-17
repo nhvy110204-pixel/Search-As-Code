@@ -381,13 +381,14 @@ async def run_tool_calling_turn(
     if system_message is None:
         raise ValueError("SystemMessage missing; planner has not run")
 
+    from app.services.admin.runtime_config_service import get_runtime_bool
     flags = ToolMountFlags(
         has_documents=bool(state.get("project_id")),
         memory_enabled=bool(settings.MEMORY_RECALL_ENABLED),
         has_spill=bool(state.get("spill_locators")),
         tool_calling_enabled=True,
         sandbox_enabled=True,
-        facet_pipeline_enabled=bool(settings.AGENT_FACET_PIPELINE_ENABLED),
+        facet_pipeline_enabled=get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False),
         agent_tools_enabled=True,
         interaction_enabled=bool(getattr(settings, "AGENT_ASK_USER_ENABLED", True)),
         # Slice H: user-disabled tools leave the model-visible surface.

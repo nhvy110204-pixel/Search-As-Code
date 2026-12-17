@@ -284,7 +284,8 @@ class AgentLoopRunner:
         self, run_state: AgentRunState, config: Any, collector: TokenUsageCollector
     ) -> AgentRunState:
         try:
-            if getattr(settings, "AGENT_TOOLS_ENABLED", False):
+            from app.services.admin.runtime_config_service import get_runtime_bool
+            if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
                 # §3.6: freeze the mode snapshot for this run; later turns
                 # resolve their own snapshot, this one never mutates.
                 try:
@@ -528,10 +529,11 @@ class AgentLoopRunner:
         # pipeline can retrieve/supplement on its own — skip the whole
         # reasoner loop and go straight to synthesis. Flag off (or no
         # seeded facets) keeps the legacy search loop byte-identical.
+        from app.services.admin.runtime_config_service import get_runtime_bool
         if (
-            getattr(settings, "AGENT_FAST_PATH_ENABLED", False)
-            and getattr(settings, "AGENT_TOOLS_ENABLED", False)
-            and getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)
+            get_runtime_bool("AGENT_FAST_PATH_ENABLED", False)
+            and get_runtime_bool("AGENT_TOOLS_ENABLED", True)
+            and get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False)
             and callable(getattr(self._host, "finalize_facets", None))
             and _state_has_seeded_facets(values)
         ):
@@ -665,9 +667,10 @@ class AgentLoopRunner:
         # finalize_facets (ToolHost). Any pipeline failure falls back to the
         # legacy finalizer loop below, unchanged.
         finalize_facets = getattr(self._host, "finalize_facets", None)
+        from app.services.admin.runtime_config_service import get_runtime_bool
         if (
-            getattr(settings, "AGENT_TOOLS_ENABLED", False)
-            and getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)
+            get_runtime_bool("AGENT_TOOLS_ENABLED", True)
+            and get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False)
             and callable(finalize_facets)
         ):
             self._throw_if_cancelled()

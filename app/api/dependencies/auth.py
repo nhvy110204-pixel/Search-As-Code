@@ -10,6 +10,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.config.settings import settings
 from app.core.database import get_db
 from app.core.security import decode_access_token
 from app.models.user import User
@@ -136,3 +137,27 @@ def get_current_user(
         logger.warning("Failed to cache user session in Redis: %s", e)
 
     return user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Bắt buộc quyền Admin cho các endpoint quản trị hệ thống."""
+    allowlist = {
+        str(email).strip().lower()
+        for email in (getattr(settings, "ADMIN_EMAILS", None) or [])
+        if str(email).strip()
+    }
+    user_email = (current_user.email or "").strip().lower()
+    if allowlist:
+        if user_email not in allowlist:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin privileges required",
+            )
+        return current_user
+
+    if getattr(settings, "APP_ENV", "dev") == "prod":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin allowlist is not configured",
+        )
+    return current_user

@@ -98,9 +98,8 @@ async def planner_node(state: AgentState) -> dict:
     explicit_preferences = None
     seeded_facets: list[str] = []
     seeded_facet_groups: list[str] = []
-    facet_pipeline_enabled = bool(
-        getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)
-    )
+    from app.services.admin.runtime_config_service import get_runtime_bool
+    facet_pipeline_enabled = get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False)
     user_uuid = None
     if user_id:
         try:
@@ -130,7 +129,7 @@ async def planner_node(state: AgentState) -> dict:
             except Exception as pref_e:
                 logger.warning("Failed to load explicit preferences: %s", str(pref_e))
 
-    if getattr(settings, "AGENT_TOOLS_ENABLED", False):
+    if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
         deterministic_facets = (
             split_facets(directive) if facet_pipeline_enabled else []
         )

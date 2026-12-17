@@ -24,6 +24,7 @@ from .trace import Trace
 from .span import Span
 from .agent_tool_call import AgentToolCall
 from .llm_usage_call import LlmUsageCall
+from .system_config import SystemConfig
 
 __all__ = [
     "Base",
@@ -59,4 +60,5 @@ __all__ = [
     "Span",
     "AgentToolCall",
     "LlmUsageCall",
+    "SystemConfig",
 ]

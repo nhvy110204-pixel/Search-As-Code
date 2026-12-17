@@ -19,6 +19,7 @@ from app.api.controllers.usage import router as usage_router
 from app.api.controllers.internal_sdk import router as internal_sdk_router
 from app.api.controllers.task_artifacts import router as task_artifacts_router
 from app.api.controllers.memory import router as memory_router
+from app.api.controllers.admin_runtime_config import router as admin_runtime_config_router
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -43,5 +44,6 @@ api_router.include_router(usage_router)
 api_router.include_router(internal_sdk_router)
 api_router.include_router(task_artifacts_router)
 api_router.include_router(memory_router)
+api_router.include_router(admin_runtime_config_router)
 
 __all__ = ["api_router"]

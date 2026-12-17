@@ -168,7 +168,8 @@ def _resolve_citation_mode(requested: str | None, command=None, user_default=Non
         normalized = user_default.strip().lower()
         if normalized in {"off", "verified"}:
             return normalized
-    default = str(getattr(settings, "CITATION_MODE_DEFAULT", "off") or "")
+    from app.services.admin.runtime_config_service import get_runtime_str
+    default = get_runtime_str("CITATION_MODE_DEFAULT", "off")
     return "verified" if default.strip().lower() == "verified" else "off"
 
 
@@ -269,9 +270,10 @@ def _create_native_runner(bus: StreamBus, cancellation: CancellationController) 
     (the documented rollback path); otherwise ToolHost delegates to the
     same nodes and only the flag-gated paths differ.
     """
+    from app.services.admin.runtime_config_service import get_runtime_bool
     host = (
         ToolHost(cancellation=cancellation, bus=bus)
-        if getattr(settings, "AGENT_TOOLS_ENABLED", False)
+        if get_runtime_bool("AGENT_TOOLS_ENABLED", True)
         else NodeHost()
     )
     return AgentLoopRunner(
@@ -1841,8 +1843,9 @@ class ChatStreamService:
         try:
             history_for_route = prepared.conversation_history or []
             route_started = time.perf_counter()
-            use_simple_rag = bool(
-                getattr(settings, "SIMPLE_RAG_ENABLED", False)
+            from app.services.admin.runtime_config_service import get_runtime_bool
+            use_simple_rag = get_runtime_bool(
+                "SIMPLE_RAG_ENABLED", False
             ) and should_use_simple_rag(directive_text, history_for_route)
             timings.record("intent_route", route_started)
             if use_simple_rag:
@@ -2097,6 +2100,19 @@ class ChatStreamService:
             if total_tokens_done:
                 usage_accumulator.record(
                     "native-run", total_tokens_done, 0
+                )
+            # Flush pending usage while sac_tasks is still RUNNING; mark_completed
+            # settles sac_tasks to COMPLETED, which would cause the finalizer
+            # flush to fail with 429 "Task is no longer active".
+            try:
+                await asyncio.shield(_schedule_budget_flush(flush_budget_usage()))
+            except asyncio.CancelledError:
+                raise
+            except Exception as flush_error:
+                logger.warning(
+                    "Pre-settle budget flush failed run_id=%s error_type=%s",
+                    prepared.run_id,
+                    type(flush_error).__name__,
                 )
             settled = True
             elapsed_sec = time.perf_counter() - started_at

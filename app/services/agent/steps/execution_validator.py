@@ -372,8 +372,9 @@ async def execution_validator_node(state: AgentState) -> dict:
     # T3: sandbox-ingested hits pass through the single EvidenceRegistry
     # registration point (tracking/dedupe; public citation indexes remain
     # CitationEvidenceService-assigned and are not renumbered here).
+    from app.services.admin.runtime_config_service import get_runtime_bool
     evidence_registry_state = state.get("evidence_registry_state")
-    if getattr(settings, "AGENT_TOOLS_ENABLED", False) and artifact_result.status in {
+    if get_runtime_bool("AGENT_TOOLS_ENABLED", True) and artifact_result.status in {
         "completed", "partial"
     } and selected_evidence:
         try:

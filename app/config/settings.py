@@ -18,6 +18,7 @@ APP_ENV = os.getenv("APP_ENV", "dev").lower()
 class Settings(BaseSettings):
     APP_ENV: str = "dev"
     APP_DEBUG: bool = False
+    ADMIN_EMAILS: list[str] = []
 
     # Database
     DB_USER: str
