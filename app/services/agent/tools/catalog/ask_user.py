@@ -54,14 +54,53 @@ class AskUserOption(BaseModel):
     )
 
 
+class AskUserQuestionInput(BaseModel):
+    """One question of a batch ask (DeepTutor/harness multi-question card)."""
+
+    question: str = Field(
+        ...,
+        description="The question text, in the language of the conversation.",
+    )
+    options: list[AskUserOption] = Field(
+        default_factory=list,
+        description="Optional suggested answers for this question.",
+    )
+    context: str = Field(
+        default="",
+        description="One short sentence explaining why this answer is needed.",
+    )
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def _coerce_string_options(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        return [
+            {"label": item} if isinstance(item, str) else item for item in value
+        ]
+
+
+#: Max questions in one batch ask (kept pageable in the takeover card).
+_MAX_QUESTIONS = 4
+
+
 class AskUserArgs(BaseModel):
     """Arguments of ``ask.user`` (model-facing)."""
 
     question: str = Field(
-        ...,
+        default="",
         description=(
             "The single question you need the user to answer before you can "
-            "continue. Written in the language of the conversation."
+            "continue. Written in the language of the conversation. Omit when "
+            "using ``questions`` for a batch."
+        ),
+    )
+    questions: list[AskUserQuestionInput] = Field(
+        default_factory=list,
+        description=(
+            "Optional batch of up to 4 questions asked together in one panel "
+            "(paged, answered once). Prefer this over asking again later - "
+            "only ONE ask is allowed per run."
         ),
     )
     options: list[AskUserOption] = Field(
@@ -99,10 +138,52 @@ def _emit(ctx: ToolContext, payload: dict[str, Any]) -> None:
         logger.warning("ask.user: emit hook failed", exc_info=True)
 
 
+def _resolve_questions(args: AskUserArgs) -> list[dict[str, Any]]:
+    """Batch (``questions``) wins; otherwise the legacy single fields."""
+    resolved: list[dict[str, Any]] = []
+    for item in args.questions or []:
+        text = (item.question or "").strip()
+        if not text:
+            continue
+        resolved.append(
+            {
+                "question": text,
+                "options": [
+                    {
+                        "label": option.label.strip(),
+                        "description": (option.description or "").strip(),
+                    }
+                    for option in (item.options or [])
+                    if option.label and option.label.strip()
+                ][:_MAX_OPTIONS],
+                "context": (item.context or "").strip(),
+            }
+        )
+    if not resolved:
+        text = (args.question or "").strip()
+        if text:
+            resolved.append(
+                {
+                    "question": text,
+                    "options": [
+                        {
+                            "label": option.label.strip(),
+                            "description": (option.description or "").strip(),
+                        }
+                        for option in (args.options or [])
+                        if option.label and option.label.strip()
+                    ][:_MAX_OPTIONS],
+                    "context": (args.context or "").strip(),
+                }
+            )
+    return resolved[:_MAX_QUESTIONS]
+
+
 async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
-    question = (args.question or "").strip()
-    if not question:
+    resolved_questions = _resolve_questions(args)
+    if not resolved_questions:
         raise ToolError("ask.user requires a non-empty question")
+    question = resolved_questions[0]["question"]
 
     broker = get_interaction_broker()
     if ctx.run_id is not None:
@@ -158,21 +239,16 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             metadata={"error_type": "NoInteractionChannel", "tool": "ask.user"},
         )
 
+    first = resolved_questions[0]
     request = broker.create(
         kind=InteractionKind.QUESTION,
         run_id=str(ctx.run_id),
         session_id=str(ctx.session_id or ""),
         user_id=str(ctx.user_id or ""),
-        question=question,
-        options=tuple(
-            {
-                "label": option.label.strip(),
-                "description": (option.description or "").strip(),
-            }
-            for option in (args.options or [])
-            if option.label and option.label.strip()
-        )[:_MAX_OPTIONS],
-        plan_content=str(args.context or ""),
+        question=first["question"],
+        options=tuple(first["options"]),
+        plan_content=str(first["context"] or ""),
+        questions=tuple(resolved_questions),
         ttl_s=int(getattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 600) or 600),
     )
     _emit(
@@ -183,7 +259,9 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             "status": "pending",
             "question": request.question,
             "options": list(request.options),
-            "context": str(args.context or ""),
+            "questions": list(request.questions),
+            "expires_at": request.expires_at,
+            "context": str(first["context"] or ""),
             "run_id": str(ctx.run_id),
         },
     )
@@ -297,4 +375,9 @@ def register_ask_user_tools(register) -> None:
     )
 
 
-__all__ = ["AskUserArgs", "AskUserOption", "register_ask_user_tools"]
+__all__ = [
+    "AskUserArgs",
+    "AskUserOption",
+    "AskUserQuestionInput",
+    "register_ask_user_tools",
+]

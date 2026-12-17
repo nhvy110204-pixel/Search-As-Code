@@ -61,6 +61,29 @@ def _normalize_question(question: str) -> str:
     return " ".join(str(question or "").strip().lower().split())
 
 
+def _normalize_questions(questions: Any) -> tuple[dict[str, Any], ...]:
+    """Canonical question batch: each item ``{question, options, context}``.
+
+    Mirrors the harness/DeepTutor batch shape (several questions asked in
+    one pause, answered together). Items may be dicts or plain strings.
+    """
+    normalized: list[dict[str, Any]] = []
+    for item in questions or ():
+        if isinstance(item, dict):
+            text = str(item.get("question") or "").strip()
+            options = _normalize_options(item.get("options"))
+            context = str(item.get("context") or "").strip()
+        else:
+            text = str(item or "").strip()
+            options = ()
+            context = ""
+        if text:
+            normalized.append(
+                {"question": text, "options": options, "context": context}
+            )
+    return tuple(normalized)
+
+
 def _normalize_options(options: Any) -> tuple[dict[str, str], ...]:
     """Canonical option shape: ``{"label": ..., "description": ...}``.
 
@@ -101,7 +124,27 @@ class InteractionRequest:
     question: str
     options: tuple[dict[str, str], ...] = ()
     plan_content: str = ""
+    #: Full question batch (single-question asks normalize to one entry).
+    questions: tuple[dict[str, Any], ...] = ()
+    #: Epoch seconds when the wait expires (0 = unknown); drives the
+    #: client's countdown, mirroring the harness timed-ask surface.
+    expires_at: float = 0.0
     created_at: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        # Frozen dataclass: normalize via object.__setattr__ so every
+        # construction path (create/from_dict/direct) shares one shape.
+        object.__setattr__(self, "options", _normalize_options(self.options))
+        questions = _normalize_questions(self.questions)
+        if not questions and self.question:
+            questions = (
+                {
+                    "question": self.question,
+                    "options": self.options,
+                    "context": self.plan_content if self.kind == InteractionKind.QUESTION else "",
+                },
+            )
+        object.__setattr__(self, "questions", questions)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +156,15 @@ class InteractionRequest:
             "question": self.question,
             "options": list(self.options),
             "plan_content": self.plan_content,
+            "questions": [
+                {
+                    "question": item["question"],
+                    "options": list(item["options"]),
+                    "context": item["context"],
+                }
+                for item in self.questions
+            ],
+            "expires_at": self.expires_at,
             "created_at": self.created_at,
         }
 
@@ -127,6 +179,8 @@ class InteractionRequest:
             question=str(data.get("question") or ""),
             options=_normalize_options(data.get("options")),
             plan_content=str(data.get("plan_content") or ""),
+            questions=_normalize_questions(data.get("questions")),
+            expires_at=float(data.get("expires_at") or 0.0),
             created_at=float(data.get("created_at") or 0.0),
         )
 
@@ -227,23 +281,37 @@ class InteractionBroker:
         run_id: str,
         session_id: str,
         user_id: str,
-        question: str,
+        question: str = "",
         options: Any = (),
         plan_content: str = "",
+        questions: Any = (),
         ttl_s: int = 900,
     ) -> InteractionRequest:
+        normalized_questions = _normalize_questions(questions)
+        if not normalized_questions and question:
+            normalized_questions = (
+                {
+                    "question": question,
+                    "options": _normalize_options(options),
+                    "context": plan_content if kind == InteractionKind.QUESTION else "",
+                },
+            )
+        first = normalized_questions[0] if normalized_questions else None
         request = InteractionRequest(
             id=uuid.uuid4().hex,
             kind=kind,
             run_id=str(run_id),
             session_id=str(session_id),
             user_id=str(user_id),
-            question=question,
-            options=_normalize_options(options),
+            question=question or (first["question"] if first else ""),
+            options=options if options else (first["options"] if first else ()),
             plan_content=plan_content,
+            questions=normalized_questions,
+            expires_at=time.time() + max(1, int(ttl_s)),
         )
         self._pending[request.id] = _Pending(request=request)
-        self._write_request(request, ttl_s)
+        # Redis rejects a zero TTL; the wait itself keeps its own timeout.
+        self._write_request(request, max(1, int(ttl_s)))
         logger.info(
             "Interaction opened kind=%s interaction_id=%s run_id=%s",
             kind,

@@ -632,6 +632,73 @@ def test_broker_options_round_trip_objects_and_legacy_strings():
 
 
 @pytest.mark.anyio
+async def test_ask_user_batch_questions_reach_the_event_with_expiry(monkeypatch):
+    """DeepTutor/harness batch shape: several questions in one pause,
+    carried under ``questions`` with an expiry for the client countdown."""
+    import time as _time
+
+    from app.services.agent.tools.catalog.ask_user import (
+        AskUserArgs as _Args,
+        _ask_user_handler,
+    )
+
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05, raising=False)
+    ctx = _tool_ctx()
+    emitted: list[tuple[str, dict]] = []
+    ctx.extras["emit_event"] = lambda event_type, payload: emitted.append(
+        (event_type, payload)
+    )
+    result = await _ask_user_handler(
+        ctx,
+        _Args(
+            questions=[
+                {
+                    "question": "Phạm vi nào?",
+                    "options": [{"label": "Trong nước", "description": "Chỉ VN"}],
+                    "context": "Để giới hạn tài liệu tra cứu.",
+                },
+                {"question": "Độ dài bao nhiêu?", "options": ["Ngắn"]},
+            ]
+        ),
+    )
+    assert result.metadata["error_type"] == "AnswerTimeout"
+    pending = emitted[0][1]
+    assert pending["question"] == "Phạm vi nào?"
+    assert [q["question"] for q in pending["questions"]] == [
+        "Phạm vi nào?",
+        "Độ dài bao nhiêu?",
+    ]
+    assert [dict(o) for o in pending["questions"][0]["options"]] == [
+        {"label": "Trong nước", "description": "Chỉ VN"}
+    ]
+    assert [dict(o) for o in pending["questions"][1]["options"]] == [
+        {"label": "Ngắn", "description": ""}
+    ]
+    assert pending["expires_at"] > _time.time() - 1
+
+
+def test_broker_batch_questions_normalize_and_round_trip():
+    broker = InteractionBroker()
+    request = broker.create(
+        kind=InteractionKind.QUESTION,
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        questions=[
+            {"question": "Q1?", "options": ["A"], "context": "why"},
+            "Q2?",
+        ],
+        ttl_s=120,
+    )
+    assert request.question == "Q1?"
+    assert [q["question"] for q in request.questions] == ["Q1?", "Q2?"]
+    assert request.expires_at > 0
+    restored = InteractionRequest.from_dict(request.to_dict())
+    assert restored.questions == request.questions
+    assert restored.expires_at == request.expires_at
+
+
+@pytest.mark.anyio
 async def test_ask_user_without_an_emit_channel_fails_closed(monkeypatch):
     monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
     from app.services.agent.tools.catalog.ask_user import _ask_user_handler

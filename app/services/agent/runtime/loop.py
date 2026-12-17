@@ -379,6 +379,7 @@ class AgentLoopRunner:
                 "question": request.question,
                 "options": list(request.options),
                 "plan_content": plan_content,
+                "expires_at": request.expires_at,
                 "run_id": str(identity.run_id),
             },
         )
