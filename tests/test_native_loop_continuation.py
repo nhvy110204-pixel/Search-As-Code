@@ -286,11 +286,12 @@ async def test_native_loop_continues_second_turn_sees_tool_pair():
     turn2 = gateway.captured[1]
     assert [type(m).__name__ for m in turn2] == [
         "SystemMessage",
+        "HumanMessage",
         "AIMessage",
         "ToolMessage",
         "HumanMessage",
     ]
-    assistant = turn2[1]
+    assistant = turn2[2]
     assert assistant.tool_calls == [
         {
             "name": "retrieval_query",
@@ -299,7 +300,7 @@ async def test_native_loop_continues_second_turn_sees_tool_pair():
             "type": "tool_call",
         }
     ]
-    tool_message = turn2[2]
+    tool_message = turn2[3]
     assert tool_message.tool_call_id == "call-1"
     assert "turn-1 evidence content" in tool_message.content
 
@@ -368,13 +369,14 @@ async def test_replay_keeps_valid_pair_drops_orphan_and_plain_text():
     sent = gateway.captured[0]
     assert [type(m).__name__ for m in sent] == [
         "SystemMessage",
+        "HumanMessage",
         "AIMessage",
         "ToolMessage",
         "HumanMessage",
     ]
-    assert sent[1].tool_calls[0]["id"] == "call-9"
-    assert sent[2].tool_call_id == "call-9"
-    assert "orphan" not in str(sent[2].content)
+    assert sent[2].tool_calls[0]["id"] == "call-9"
+    assert sent[3].tool_call_id == "call-9"
+    assert "orphan" not in str(sent[3].content)
 
 
 @pytest.mark.anyio
@@ -401,11 +403,12 @@ async def test_replay_rebuilds_assistant_half_for_native_orphan_results():
     sent = gateway.captured[0]
     assert [type(m).__name__ for m in sent] == [
         "SystemMessage",
+        "HumanMessage",
         "AIMessage",
         "ToolMessage",
         "HumanMessage",
     ]
-    assert sent[1].tool_calls == [
+    assert sent[2].tool_calls == [
         {
             "name": "retrieval_query",
             "args": {"query": "alpha"},
@@ -413,7 +416,7 @@ async def test_replay_rebuilds_assistant_half_for_native_orphan_results():
             "type": "tool_call",
         }
     ]
-    assert sent[2].tool_call_id == "call-A"
+    assert sent[3].tool_call_id == "call-A"
 
 
 # --------------------------------------------------------------------------
