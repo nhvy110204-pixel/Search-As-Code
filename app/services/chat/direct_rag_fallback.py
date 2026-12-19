@@ -66,9 +66,7 @@ def _is_abstention_answer(answer: str) -> bool:
 
 
 def _retrieval_limit(execution_mode: str, is_fallback: bool) -> int:
-    """Keep the user-facing simple path to one source; fallbacks may gather more."""
-    if execution_mode == "simple_rag":
-        return 1
+    """Fallbacks gather more sources; direct (non-fallback) calls keep one."""
     return 6 if is_fallback else 1
 
 

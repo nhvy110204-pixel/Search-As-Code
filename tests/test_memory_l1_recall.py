@@ -232,10 +232,10 @@ def test_preparer_records_chat_stamp(db_session, user_and_projects):
 
 
 @pytest.mark.anyio
-async def test_simple_rag_schedules_post_answer_memory_extraction(user_and_projects):
-    """Non-SaC routes bypass the loop's memory step; the stream service must
-    schedule extraction itself with a synthetic turn summary (regression:
-    facts stated on simple_rag turns were never learned)."""
+async def test_post_answer_memory_extraction_schedules_synthetic_turn(user_and_projects):
+    """Non-loop routes (direct fallback) bypass the loop's memory step; the
+    stream service must schedule extraction itself with a synthetic turn
+    summary (regression: facts stated on fallback turns were never learned)."""
     import asyncio as _asyncio
     from types import SimpleNamespace
 
@@ -273,7 +273,7 @@ async def test_simple_rag_schedules_post_answer_memory_extraction(user_and_proje
     state = captured["state"]
     assert state["user_id"] == str(user.id)
     assert state["project_id"] == str(project_a.id)
-    assert state["turn_summaries"][0]["action"] == "simple_rag_answer"
+    assert state["turn_summaries"][0]["action"] == "chat_answer"
     assert "phòng Kỹ thuật" in state["turn_summaries"][0]["outcome"]
 
 

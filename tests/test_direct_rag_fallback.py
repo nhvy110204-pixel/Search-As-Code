@@ -23,10 +23,9 @@ def test_direct_rag_does_not_mistake_supported_answer_for_abstention():
     assert not _is_abstention_answer("Toán tử gán trong Python là =.")
 
 
-def test_simple_rag_uses_one_source_even_when_marked_as_fallback():
-    assert _retrieval_limit("simple_rag", is_fallback=True) == 1
-    assert _retrieval_limit("simple_rag", is_fallback=False) == 1
+def test_retrieval_limit_gathers_more_sources_only_for_fallback():
     assert _retrieval_limit("direct_rag_fallback", is_fallback=True) == 6
+    assert _retrieval_limit("direct_rag_fallback", is_fallback=False) == 1
 
 
 def test_direct_rag_streams_only_the_finalized_answer(monkeypatch):

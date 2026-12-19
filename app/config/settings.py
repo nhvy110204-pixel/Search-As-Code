@@ -170,11 +170,6 @@ class Settings(BaseSettings):
     # the LLM citation-verify/retry loop (pure-code checkers still run);
     # "verified" restores the full verify+retry behaviour.
     CITATION_MODE_DEFAULT: str = "off"
-    # Direct top-k shortcut for single-fact questions. Disabled by default:
-    # every turn goes through the native loop (facet pipeline when enabled)
-    # so evidence assignment, supplement retrieval and command directives
-    # apply uniformly. The direct path remains as the error fallback.
-    SIMPLE_RAG_ENABLED: bool = False
     AGENT_MODES_ENABLED: list[str] = ["normal", "plan"]
     AGENT_DEFAULT_MODE: str = "normal"
     # Lát J: how long a turn waits for the user before it gives up on the

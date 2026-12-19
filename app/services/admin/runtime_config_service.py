@@ -26,7 +26,6 @@ RUNTIME_FLAG_KEYS: dict[str, tuple[str, str]] = {
     "AGENT_TOOLS_ENABLED": ("agent_tools_enabled", "bool"),
     "AGENT_FACET_PIPELINE_ENABLED": ("agent_facet_pipeline_enabled", "bool"),
     "AGENT_FAST_PATH_ENABLED": ("agent_fast_path_enabled", "bool"),
-    "SIMPLE_RAG_ENABLED": ("simple_rag_enabled", "bool"),
     "CITATION_MODE_DEFAULT": ("citation_mode_default", "citation_mode"),
 }
 
@@ -42,7 +41,6 @@ def _env_defaults() -> dict[str, Any]:
         "AGENT_TOOLS_ENABLED": bool(getattr(settings, "AGENT_TOOLS_ENABLED", True)),
         "AGENT_FACET_PIPELINE_ENABLED": bool(getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)),
         "AGENT_FAST_PATH_ENABLED": bool(getattr(settings, "AGENT_FAST_PATH_ENABLED", False)),
-        "SIMPLE_RAG_ENABLED": bool(getattr(settings, "SIMPLE_RAG_ENABLED", False)),
         "CITATION_MODE_DEFAULT": citation_default,
     }
 
@@ -177,7 +175,6 @@ class RuntimeConfigService:
             agent_tools_enabled=effective["AGENT_TOOLS_ENABLED"],
             agent_facet_pipeline_enabled=effective["AGENT_FACET_PIPELINE_ENABLED"],
             agent_fast_path_enabled=effective["AGENT_FAST_PATH_ENABLED"],
-            simple_rag_enabled=effective["SIMPLE_RAG_ENABLED"],
             citation_mode_default=effective["CITATION_MODE_DEFAULT"],
             sources=sources,
             updated_at=latest_updated_at,

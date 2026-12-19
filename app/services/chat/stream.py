@@ -62,7 +62,6 @@ from app.services.chat.stream_registry import (
 from app.services.chat.stream_state import stream_state_manager
 from app.services.chat.streamer import ChatStreamer
 from app.services.chat.direct_rag_fallback import DirectRAGFallbackService
-from app.services.chat.simple_rag import should_use_simple_rag
 from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.services.chat.validators import ChatStreamValidator
 from app.services.user.llm_key_resolver import resolve_user_llm_config
@@ -988,7 +987,7 @@ class ChatStreamService:
             "turn_summaries": [
                 {
                     "turn": 1,
-                    "action": "simple_rag_answer",
+                    "action": "chat_answer",
                     "outcome": (
                         f"User asked: {directive_text[:400]} "
                         f"Assistant answered: {answer[:1200]}"
@@ -1841,64 +1840,6 @@ class ChatStreamService:
         timings.record("graph_setup", graph_setup_started)
 
         try:
-            history_for_route = prepared.conversation_history or []
-            route_started = time.perf_counter()
-            from app.services.admin.runtime_config_service import get_runtime_bool
-            use_simple_rag = get_runtime_bool(
-                "SIMPLE_RAG_ENABLED", False
-            ) and should_use_simple_rag(directive_text, history_for_route)
-            timings.record("intent_route", route_started)
-            if use_simple_rag:
-                timings.set_execution_mode("simple_rag")
-                simple_memory_text = await self._recall_memory_context_text(
-                    prepared, directive_text
-                )
-                simple_events = await self.direct_rag_fallback.stream_events(
-                    prepared=prepared,
-                    project_id=project_uuid,
-                    directive_text=directive_text,
-                    decrypted_keys=decrypted_keys,
-                    personal_llm_config=personal_llm_config,
-                    started_at=started_at,
-                    content_parts=content_parts,
-                    event_id=event_id,
-                    fallback_reason="single_document_fact_question",
-                    execution_mode="simple_rag",
-                    is_fallback=False,
-                    timings=timings,
-                    memory_context_text=simple_memory_text,
-                )
-                next_settle_id = event_id
-                simple_answer_parts: list[str] = []
-                async for simple_event in simple_events:
-                    simple_answer_parts.append(_delta_text_from_event(simple_event))
-                    if await cancellation.poll_once():
-                        settle_event = await settle_for_cancellation(
-                            cancellation.reason,
-                            event_id_override=next_settle_id,
-                        )
-                        if settle_event is not None:
-                            yield settle_event
-                        return
-                    yield simple_event
-                    try:
-                        next_settle_id = int(simple_event.get("id", next_settle_id)) + 1
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-                self._schedule_post_answer_memory_extraction(
-                    prepared=prepared,
-                    directive_text=directive_text,
-                    answer_text="".join(simple_answer_parts) or "".join(content_parts),
-                    runner_config={
-                        "configurable": {
-                            "thread_id": str(prepared.sac_task_id or prepared.run_id),
-                            "user_api_keys": decrypted_keys,
-                            "user_llm_config": personal_llm_config,
-                        }
-                    },
-                )
-                return
-
             # Native AgentLoopRunner + StreamBus + SACEventAdapter: the
             # only SaC runtime engine (Phase 4).
             timings.set_execution_mode("sac")

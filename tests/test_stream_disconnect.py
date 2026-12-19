@@ -470,37 +470,6 @@ async def test_empty_final_answer_settles_as_agent_failure(monkeypatch, tmp_path
 
 
 @pytest.mark.anyio
-async def test_simple_rag_branch_honours_cancellation(monkeypatch, tmp_path):
-    """Phase 2 review fix: a client drop mid-simple_rag detaches the
-    producer and the grace watchdog settles it disconnected once."""
-    run_id = uuid.uuid4()
-    project_id = uuid.uuid4()
-    service = _service(monkeypatch, tmp_path, project_id)
-    prepared = _prepared(run_id)
-
-    async def fake_fallback_events(**kwargs):
-        yield {"id": "1", "event": "agent.plan", "data": "{}"}
-        await asyncio.sleep(30)
-        yield {"id": "2", "event": "message.delta", "data": "{}"}
-
-    async def fake_stream_events(**kwargs):
-        return fake_fallback_events()
-
-    service.direct_rag_fallback.stream_events = fake_stream_events
-    monkeypatch.setattr(settings, "SIMPLE_RAG_ENABLED", True)
-    monkeypatch.setattr(settings, "CHAT_STREAM_DISCONNECT_GRACE_SECONDS", 0.2)
-
-    with patch(
-        "app.services.chat.stream.should_use_simple_rag", return_value=True
-    ):
-        await _drive_until_cancelled(service, prepared)
-
-    assert await _wait_until(lambda: service.outcome.mark_disconnected.called)
-    service.outcome.mark_disconnected.assert_called_once()
-    service.outcome.mark_failed.assert_not_called()
-
-
-@pytest.mark.anyio
 async def test_missing_project_id_yields_invalid_session_error(
     monkeypatch, tmp_path
 ):

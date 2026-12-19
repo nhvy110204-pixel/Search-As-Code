@@ -223,7 +223,6 @@
         "stage_timings_ms": {
           "credential_decryption": "<volatile>",
           "graph_setup": "<volatile>",
-          "intent_route": "<volatile>",
           "request_context_load": "<volatile>",
           "sac_answer_repair": "<volatile>",
           "sac_citation_validation": "<volatile>",
