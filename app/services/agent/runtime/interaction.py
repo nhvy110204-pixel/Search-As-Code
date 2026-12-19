@@ -110,6 +110,7 @@ class InteractionKind:
 
     PLAN_REVIEW = "plan_review"
     QUESTION = "question"
+    SANDBOX_APPROVAL = "sandbox_approval"
 
 
 @dataclass(frozen=True)

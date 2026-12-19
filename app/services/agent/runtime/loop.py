@@ -33,6 +33,7 @@ from app.core.llm.usage_tracking import (
     token_usage_scope,
 )
 from app.core.logger import service_boundary
+from app.services.admin.runtime_config_service import get_runtime_bool
 from app.services.agent.modes.contract import LoopStrategy
 from app.services.agent.modes.plan import build_plan_document
 from app.services.agent.modes.router import ModeRouter
@@ -284,7 +285,6 @@ class AgentLoopRunner:
         self, run_state: AgentRunState, config: Any, collector: TokenUsageCollector
     ) -> AgentRunState:
         try:
-            from app.services.admin.runtime_config_service import get_runtime_bool
             if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
                 # §3.6: freeze the mode snapshot for this run; later turns
                 # resolve their own snapshot, this one never mutates.
@@ -456,6 +456,92 @@ class AgentLoopRunner:
         run_state.values["is_complete"] = True
         return False
 
+    def _sandbox_gate_enabled(self, run_state: AgentRunState) -> bool:
+        """True when this run's mode requires approval before sandbox runs."""
+        snapshot = run_state.mode_snapshot
+        if snapshot is None:
+            return False
+        if "sandbox_exec" not in (getattr(snapshot, "approval_gates", ()) or ()):
+            return False
+        return get_runtime_bool("SANDBOX_APPROVAL_ENABLED", False)
+
+    async def _sandbox_approval_gate(
+        self, run_state: AgentRunState, config: Any
+    ) -> bool:
+        """Hold before sandbox execution until the user approves the code.
+
+        Mirrors _plan_review_gate (broker interaction, deadline frozen
+        while waiting) but gates a single code execution. Fail-closed:
+        timeout, rejection, or a missing answer never runs the code.
+        """
+        identity = run_state.identity
+        language = identity.response_language or "en"
+        code_preview = str(run_state.values.get("_pending_code") or "")[:4000]
+        broker = get_interaction_broker()
+        timeout_s = float(
+            getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900
+        )
+        request = broker.create(
+            kind=InteractionKind.SANDBOX_APPROVAL,
+            run_id=str(identity.run_id),
+            session_id=str(identity.session_id or ""),
+            user_id=str(identity.user_id or ""),
+            question=(
+                "Agent sắp chạy mã sau trong sandbox. Bạn có đồng ý không?"
+                if language != "en"
+                else "The agent is about to run sandbox code. Do you approve?"
+            ),
+            options=("approve", "reject"),
+            plan_content=code_preview,
+            ttl_s=int(timeout_s),
+        )
+        self._emit(
+            "sandbox.approval",
+            {
+                "interaction_id": request.id,
+                "kind": InteractionKind.SANDBOX_APPROVAL,
+                "status": "pending",
+                "question": request.question,
+                "options": list(request.options),
+                "plan_content": code_preview,
+                "expires_at": request.expires_at,
+                "run_id": str(identity.run_id),
+            },
+        )
+        if self._cancellation is not None:
+            pauser = getattr(self._cancellation, "pause_deadline", None)
+            if callable(pauser):
+                pauser()
+        pause_turn_deadline(self._cancellation)
+        try:
+            answer = await broker.wait(
+                request,
+                timeout_s,
+                (self._cancellation.is_cancelled if self._cancellation is not None else None),
+            )
+        finally:
+            broker.release(request.id)
+            resume_turn_deadline(self._cancellation)
+        if answer is None:
+            run_state.values["sandbox_approval_decision"] = "timeout"
+            return False
+        decision = (answer.decision or "").strip().lower()
+        approved = decision == "approved" or (
+            not decision and answer.answer.strip().lower() in {"approve", "approved", "yes"}
+        )
+        run_state.values["sandbox_approval_decision"] = "approved" if approved else "rejected"
+        self._emit(
+            "sandbox.approval",
+            {
+                "interaction_id": request.id,
+                "kind": InteractionKind.SANDBOX_APPROVAL,
+                "status": "approved" if approved else "rejected",
+                "question": request.question,
+                "run_id": str(identity.run_id),
+            },
+        )
+        return approved
+
     def _emit_retrieval_previews(
         self, run_state: AgentRunState, emitted: set[str]
     ) -> None:
@@ -523,13 +609,31 @@ class AgentLoopRunner:
             },
         )
 
+        # Capability routing (Đợt 1): SIMPLE_PIPELINE modes (NORMAL) skip
+        # the reasoner loop entirely — the facet pipeline retrieves and
+        # synthesizes on its own. Flag-gated: off keeps the legacy loop.
+        _snapshot = run_state.mode_snapshot
+        if (
+            get_runtime_bool("AGENT_CAPABILITY_ROUTING_ENABLED", False)
+            and _snapshot is not None
+            and str(getattr(_snapshot, "loop_strategy", "")) == LoopStrategy.SIMPLE_PIPELINE.value
+            and get_runtime_bool("AGENT_TOOLS_ENABLED", True)
+            and get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False)
+            and callable(getattr(self._host, "finalize_facets", None))
+        ):
+            logger.info(
+                "Simple-pipeline mode: skipping reasoner loop run_id=%s facets=%s",
+                run_state.identity.run_id,
+                len(values.get("facets") or []),
+            )
+            return
+
         # Lát E fast-path: when enabled (default off), the facet pipeline
         # is on (same composite gate as the finalize_facets call site in
         # _synthesis_loop) and the planner already seeded facets, the
         # pipeline can retrieve/supplement on its own — skip the whole
         # reasoner loop and go straight to synthesis. Flag off (or no
         # seeded facets) keeps the legacy search loop byte-identical.
-        from app.services.admin.runtime_config_service import get_runtime_bool
         if (
             get_runtime_bool("AGENT_FAST_PATH_ENABLED", False)
             and get_runtime_bool("AGENT_TOOLS_ENABLED", True)
@@ -547,6 +651,8 @@ class AgentLoopRunner:
 
         emitted_preview_ids: set[str] = set()
         native_tool_calls = 0
+        last_native_sig: tuple[str, ...] | None = None
+        native_stuck = 0
         while not run_state.is_complete:
             self._throw_if_cancelled()
             turn = int(values.get("current_turn", 0) or 0)
@@ -615,6 +721,30 @@ class AgentLoopRunner:
                     and not values.get("stop_reason")
                 ):
                     native_tool_calls += len(tool_results)
+                    # Stuck guard (Đợt 2): identical tool-result batches in
+                    # a row mean the model is looping without progress.
+                    _sig = tuple(sorted(
+                        str((r or {}).get("content") if isinstance(r, dict) else getattr(r, "content", ""))[:200]
+                        for r in tool_results
+                    ))
+                    if _sig == last_native_sig:
+                        native_stuck += 1
+                    else:
+                        last_native_sig = _sig
+                        native_stuck = 0
+                    if (
+                        get_runtime_bool("AGENT_CAPABILITY_ROUTING_ENABLED", False)
+                        and native_stuck >= max(1, int(getattr(settings, "TOOL_STUCK_MAX_TURNS", 3) or 3))
+                    ):
+                        logger.info(
+                            "Native loop stuck guard: identical tool results "
+                            "run_id=%s stuck_turns=%s",
+                            run_state.identity.run_id,
+                            native_stuck,
+                        )
+                        values["is_complete"] = True
+                        run_state.is_complete = True
+                        break
                     budget_limit = int(
                         getattr(settings, "TOOL_CALL_BUDGET_PER_RUN", 0) or 0
                     )
@@ -624,10 +754,58 @@ class AgentLoopRunner:
                         values["current_turn"] = turn + 1
                         run_state.sync_from_values()
                         continue
+                # Protocol repair (Đợt 2): an empty turn (no code, no fresh
+                # tool results) gets a bounded repair retry with feedback
+                # via last_error (rendered into working memory on both
+                # reasoner paths) instead of completing silently.
+                _repair_used = int(values.get("_protocol_repairs_used") or 0)
+                _repair_budget = int(getattr(settings, "TOOL_REPAIR_MAX_TURNS", 1) or 0)
+                if (
+                    get_runtime_bool("AGENT_CAPABILITY_ROUTING_ENABLED", False)
+                    and _repair_used < _repair_budget
+                    and not values.get("stop_reason")
+                    and turn + 1 < int(values.get("max_turns", 10) or 10)
+                ):
+                    values["_protocol_repairs_used"] = _repair_used + 1
+                    # Wording modeled on DeepTutor's finish_empty_nudge
+                    # (agents/chat/prompts/en/agentic_chat.yaml): name the
+                    # empty round, then force a concrete next action.
+                    values["last_error"] = (
+                        "Your previous round produced only internal "
+                        "reasoning — no code block, no tool call, and no "
+                        "user-facing answer, so nothing ran. Continue now: "
+                        "either call a mounted tool or emit exactly one "
+                        "python code block using sdk calls. If an earlier "
+                        "call failed, diagnose its output or root cause and "
+                        "change strategy; never resubmit an identical "
+                        "failing call."
+                    )
+                    logger.info(
+                        "Protocol repair turn run_id=%s repairs_used=%s",
+                        run_state.identity.run_id,
+                        _repair_used + 1,
+                    )
+                    values["current_turn"] = turn + 1
+                    run_state.sync_from_values()
+                    continue
                 # Model answered without code/tools: normal completion.
                 values["is_complete"] = True
                 run_state.is_complete = True
                 break
+
+            if self._sandbox_gate_enabled(run_state):
+                _approved = await self._sandbox_approval_gate(run_state, config)
+                if not _approved:
+                    logger.info(
+                        "Sandbox execution skipped: approval not granted "
+                        "run_id=%s decision=%s",
+                        run_state.identity.run_id,
+                        values.get("sandbox_approval_decision"),
+                    )
+                    values["_pending_code"] = None
+                    values["is_complete"] = True
+                    run_state.is_complete = True
+                    break
 
             self._emit("agent.executing", {"status": "started"})
             exec_started = time.perf_counter()
@@ -667,7 +845,6 @@ class AgentLoopRunner:
         # finalize_facets (ToolHost). Any pipeline failure falls back to the
         # legacy finalizer loop below, unchanged.
         finalize_facets = getattr(self._host, "finalize_facets", None)
-        from app.services.admin.runtime_config_service import get_runtime_bool
         if (
             get_runtime_bool("AGENT_TOOLS_ENABLED", True)
             and get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False)

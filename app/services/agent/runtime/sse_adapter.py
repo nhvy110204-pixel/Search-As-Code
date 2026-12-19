@@ -28,6 +28,9 @@ _PASSTHROUGH_TYPES = {
     # Lát J: the turn pauses for the user (plan review / ask_user); the
     # client renders a takeover from these events and answers them.
     "plan.review",
+    # Sandbox approval gate (capability routing Đợt 3): dormant unless
+    # SANDBOX_APPROVAL_ENABLED is on for a sandbox-gated mode.
+    "sandbox.approval",
     "agent.question",
     "message.delta",
     "message.done",
