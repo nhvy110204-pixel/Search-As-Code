@@ -44,6 +44,124 @@ logger = logging.getLogger(__name__)
 
 MISSING_SEGMENT = "chưa nêu trong đoạn trích đã truy xuất"
 
+
+def _norm_number_token(token: str) -> str:
+    return token.replace(".", "").replace(",", "").replace("%", "").strip()
+
+
+def _numbers_in(text: str) -> list[str]:
+    return _re.findall(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?", text or "")
+
+
+def _ungrounded_numbers(draft: str, evidence_contents: list[str], directive: str) -> list[str]:
+    """Numbers in the draft absent from cited evidence and the directive.
+
+    A number counts as grounded when it appears in the evidence or the
+    directive, is the explicit result of an arithmetic step in the draft
+    over grounded operands, or can be derived from grounded numbers by
+    one arithmetic operation (sum, difference, product, quotient, or
+    percent-of), applied to a fixpoint. Small bare counts (day
+    allocations etc.) are exempt; percent and money-scale numbers are
+    checked.
+    """
+    def _split_pools(text: str) -> tuple[set[str], set[str]]:
+        plain: set[str] = set()
+        pct: set[str] = set()
+        for m in _re.finditer(r"(\d[\d.,]*)(%?)", text or ""):
+            (pct if m.group(2) else plain).add(_norm_number_token(m.group(1)))
+        return plain, pct
+
+    grounded_plain: set[str] = set()
+    grounded_pct: set[str] = set()
+    for source in [*(evidence_contents or []), directive or ""]:
+        p1, p2 = _split_pools(source)
+        grounded_plain |= p1
+        grounded_pct |= p2
+
+    # Citation markers like [1] are not factual numbers.
+    clean = _re.sub(r"\[\d+\]", " ", draft or "")
+
+    derived: set[str] = set()
+    # Explicit equations in the draft (fixpoint for chained results).
+    for _ in range(3):
+        added = False
+        for m in _re.finditer(
+            r"(\d[\d.,]*%?(?:\s*(?:x|×|\*|/|÷|\+|-)\s*\d[\d.,]*%?)+)\s*=\s*(\d[\d.,]*)",
+            clean,
+        ):
+            operands = [
+                _norm_number_token(tok)
+                for tok in _re.findall(r"\d[\d.,]*%?", m.group(1))
+            ]
+            result = _norm_number_token(m.group(2))
+            if (
+                operands
+                and result not in derived
+                and all(
+                    op in grounded_plain or op in grounded_pct or op in derived
+                    for op in operands
+                )
+            ):
+                derived.add(result)
+                added = True
+        if not added:
+            break
+
+    allowed_plain = grounded_plain | derived
+    allowed_ints = {int(x) for x in allowed_plain if x.isdigit()}
+    pct_ints = {int(x) for x in grounded_pct if x.isdigit()}
+
+    def _derivable(c: int) -> bool:
+        for a in allowed_ints:
+            if c - a in allowed_ints or a - c in allowed_ints:
+                return True
+            if a and c % a == 0 and c // a in allowed_ints:
+                return True
+            if a and (c * a) in allowed_ints:
+                return True
+            for p in pct_ints:
+                if a * p % 100 == 0:
+                    inc = a * p // 100
+                    if inc == c or a + inc == c or a - inc == c:
+                        return True
+        return False
+
+    # Percent candidates: grounded percent, or sum of two grounded percents.
+    derived_pct = {
+        str(a + b)
+        for a in pct_ints
+        for b in pct_ints
+        if str(a + b) not in grounded_pct
+    }
+
+    bad: list[str] = []
+    plain_candidates: list[tuple[str, str]] = []
+    for m in _re.finditer(r"(\d[\d.,]*)(%?)", clean):
+        norm = _norm_number_token(m.group(1))
+        if m.group(2):
+            if norm not in grounded_pct and norm not in derived_pct and m.group(1) not in bad:
+                bad.append(m.group(1))
+        elif len(norm) > 2:
+            plain_candidates.append((m.group(1), norm))
+
+    # Fixpoint derivation over plain candidates.
+    changed = True
+    while changed:
+        changed = False
+        for raw, norm in plain_candidates:
+            if norm.isdigit():
+                c = int(norm)
+                if c not in allowed_ints and _derivable(c):
+                    allowed_ints.add(c)
+                    changed = True
+    for raw, norm in plain_candidates:
+        if norm.isdigit():
+            if int(norm) not in allowed_ints and raw not in bad:
+                bad.append(raw)
+        elif norm not in allowed_plain and raw not in bad:
+            bad.append(raw)
+    return bad
+
 # Exhaustive-evidence canary knobs (SPEED_ACCURACY_PLAN slice D). These are
 # module constants instead of settings.py entries while a parallel slice
 # owns that file (merge-conflict avoidance); move them into settings if
@@ -625,46 +743,66 @@ class FacetPipeline:
                     best = max(best, len(facet_terms & terms) / len(facet_terms))
             return best < 0.5
 
-        def _supporting_records(facet_text: str) -> list[Any]:
+        def _supporting_records(
+            facet_text: str, provenance_indexes: set[int] | None = None
+        ) -> list[Any]:
             if len(tracker.facets) == 1:
-                return list(verified)
-            hit_dicts = [h for h in evidence_hits if isinstance(h, dict)]
-            check = check_facets([facet_text], hit_dicts)
-            row = (check.get("facets") or [{}])[0]
-            wanted = {str(x) for x in (row.get("hit_ids") or [])}
-            by_chunk: dict[str, Any] = {}
-            for record in verified:
-                hit = _hit_for_record(record, evidence_hits)
-                by_chunk.setdefault(_chunk_id_of_hit(hit), record)
-            exact = [by_chunk[c] for c in wanted if c in by_chunk]
-            if exact:
-                return _diversify_records(exact, facet_text)
-            # Exact-term matching is too strict for derived facet phrasings
-            # (live failure: every facet got no evidence although the right
-            # chunks were retrieved). Fall back to the best-overlapping
-            # verified records so compose still sees the relevant excerpts;
-            # citation.verify_facet remains the strict gate on the draft.
-            from app.sdk.utils import _facet_tokens
+                records = list(verified)
+            else:
+                hit_dicts = [h for h in evidence_hits if isinstance(h, dict)]
+                check = check_facets([facet_text], hit_dicts)
+                row = (check.get("facets") or [{}])[0]
+                wanted = {str(x) for x in (row.get("hit_ids") or [])}
+                by_chunk: dict[str, Any] = {}
+                for record in verified:
+                    hit = _hit_for_record(record, evidence_hits)
+                    by_chunk.setdefault(_chunk_id_of_hit(hit), record)
+                exact = [by_chunk[c] for c in wanted if c in by_chunk]
+                if exact:
+                    records = exact
+                else:
+                    # Exact-term matching is too strict for derived facet
+                    # phrasings (live failure: every facet got no evidence
+                    # although the right chunks were retrieved). Fall back
+                    # to the best-overlapping verified records so compose
+                    # still sees the relevant excerpts; citation.verify_facet
+                    # remains the strict gate on the draft.
+                    from app.sdk.utils import _facet_tokens
 
-            facet_terms = set(_facet_tokens(facet_text))
-            scored: list[tuple[float, Any]] = []
-            for record in verified:
-                content = str(contents.get(record.evidence_id) or "")
-                terms = set(_facet_tokens(content))
-                if not facet_terms or not terms:
-                    continue
-                scored.append((len(facet_terms & terms) / len(facet_terms), record))
-            scored.sort(key=lambda item: item[0], reverse=True)
-            return _diversify_records(
-                [record for score, record in scored[:3] if score >= 0.3], facet_text
-            )
+                    facet_terms = set(_facet_tokens(facet_text))
+                    scored: list[tuple[float, Any]] = []
+                    for record in verified:
+                        content = str(contents.get(record.evidence_id) or "")
+                        terms = set(_facet_tokens(content))
+                        if not facet_terms or not terms:
+                            continue
+                        scored.append((len(facet_terms & terms) / len(facet_terms), record))
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    records = [
+                        record for score, record in scored[:5] if score >= 0.2
+                    ]
+            # Provenance assignment: chunks this facet's own supplement
+            # fanout retrieved belong to the facet even when lexical
+            # matching cannot see it (facet language != chunk language).
+            if provenance_indexes:
+                by_index = {r.evidence_index: r for r in verified}
+                seen = {r.evidence_index for r in records}
+                for ix in sorted(provenance_indexes):
+                    rec = by_index.get(ix)
+                    if rec is not None and ix not in seen:
+                        records.append(rec)
+                        seen.add(ix)
+            return _diversify_records(records, facet_text)
 
         # Supplement missing or weakly covered facets once each, within the
-        # run tool budget.
-        for facet in tracker.facets:
+        # run tool budget. Hits a facet's own fanout returns are recorded
+        # as that facet's provenance evidence so compose assignment does
+        # not depend solely on lexical facet/chunk matching.
+        provenance_by_facet: dict[int, set[int]] = {}
+        for facet_idx, facet in enumerate(tracker.facets):
             if ctx.is_cancelled():
                 ctx.throw_if_cancelled()
-            records = _supporting_records(facet.text)
+            records = _supporting_records(facet.text, provenance_by_facet.get(facet_idx))
             if records and not _coverage_weak(facet.text, records):
                 facet.covered = True
                 continue
@@ -672,7 +810,7 @@ class FacetPipeline:
                 continue
             fanout = await self._registry.execute(
                 "retrieval.fanout", ctx,
-                {"base_query": directive, "variants": [facet.text]},
+                {"base_query": directive, "variants": list(dict.fromkeys([facet.text, directive]))},
             )
             new_hits = [h for h in (fanout.sources or []) if isinstance(h, dict)]
             if not new_hits:
@@ -688,7 +826,14 @@ class FacetPipeline:
                         _hit_for_record(record, evidence_hits),
                         evidence_index=record.evidence_index,
                     )
-                if _supporting_records(facet.text):
+                new_chunk_ids = {_chunk_id_of_hit(h) for h in new_hits}
+                prov = {
+                    r.evidence_index for r in verified
+                    if _chunk_id_of_hit(_hit_for_record(r, evidence_hits)) in new_chunk_ids
+                }
+                if prov:
+                    provenance_by_facet[facet_idx] = prov
+                if _supporting_records(facet.text, provenance_by_facet.get(facet_idx)):
                     facet.covered = True
 
         if not verified:
@@ -726,8 +871,12 @@ class FacetPipeline:
 
         single = len(tracker.facets) == 1
         per_facet_entries: list[list[dict[str, Any]]] = []
-        for facet in tracker.facets:
-            records = list(verified) if single else _supporting_records(facet.text)
+        for facet_idx, facet in enumerate(tracker.facets):
+            records = (
+                list(verified)
+                if single
+                else _supporting_records(facet.text, provenance_by_facet.get(facet_idx))
+            )
             facet.evidence_indexes = [r.evidence_index for r in records]
             per_facet_entries.append(_entries(records))
 
@@ -906,6 +1055,41 @@ class FacetPipeline:
                             "message": violation.message,
                         })
                         reasons = [*reasons, f"numeric_warning: {violation.message}"]
+            # Numeric grounding (no LLM): numbers stated in the draft must
+            # appear in the cited evidence or the directive, or be results
+            # of arithmetic steps over grounded operands. One recompose
+            # with the offending numbers as feedback; still-ungrounded
+            # numbers are kept verbatim with a warning (never rewritten).
+            if verdict == "supported" and draft:
+                _grounding = _ungrounded_numbers(
+                    draft,
+                    [str(e.get("content") or "") for e in per_facet_entries[idx]],
+                    directive,
+                )
+                if _grounding and ("grounding", idx) not in numeric_repair_attempted:
+                    numeric_repair_attempted.add(("grounding", idx))
+                    retry = await self._registry.execute(
+                        "answer.compose_facet", ctx,
+                        {"facet": facet.text, "directive": directive,
+                         "evidence": per_facet_entries[idx], "response_language": language,
+                         "instruction": command_instruction,
+                         "feedback": (f"Các số sau không có trong đoạn trích được trích dẫn: {', '.join(_grounding[:6])}. Chỉ dùng số có trong đoạn trích hoặc trong câu hỏi, hoặc suy ra bằng phép tính ghi rõ các số hạng.")[:500]},
+                    )
+                    if retry.content:
+                        draft = str(retry.content)
+                        verdict, reasons = await _verify(draft)
+                    if verdict == "supported":
+                        _grounding = _ungrounded_numbers(
+                            draft,
+                            [str(e.get("content") or "") for e in per_facet_entries[idx]],
+                            directive,
+                        )
+                    if _grounding:
+                        logger.warning(
+                            "facet_pipeline ungrounded numbers kept verbatim facet=%s numbers=%s",
+                            idx, _grounding[:6],
+                        )
+                        reasons = [*reasons, f"numeric_warning: ungrounded numbers {', '.join(_grounding[:6])}"]
             return draft, verdict, reasons
 
         segments: list[str] = []
