@@ -211,7 +211,7 @@ def test_registry_unknown_and_unavailable_ids():
     assert resolve_command("banana") is None
     assert resolve_command("") is None
     assert resolve_command(None) is None
-    for beta_id in ("goal", "plan", "browser", "debug", "terminal"):
+    for beta_id in ("goal", "browser", "debug", "terminal"):
         definition = resolve_command(beta_id)
         assert definition is not None
         assert definition.available is False
@@ -221,17 +221,17 @@ def test_registry_unknown_and_unavailable_ids():
 def test_list_commands_shape():
     payload = list_commands()
     assert [c["id"] for c in payload["commands"]] == [
-        "explain", "compare", "find", "table",
+        "explain", "compare", "find", "table", "sac", "plan",
     ]
     assert [c["id"] for c in payload["unavailable"]] == [
-        "goal", "plan", "browser", "debug", "terminal",
+        "goal", "browser", "debug", "terminal",
     ]
     for entry in payload["commands"]:
-        assert set(entry) == {"id", "label", "detail", "available"}
+        assert set(entry) == {"id", "label", "detail", "available", "mode"}
         assert entry["available"] is True
         assert entry["label"] and entry["detail"]
     for entry in payload["unavailable"]:
-        assert set(entry) == {"id", "label", "detail", "available"}
+        assert set(entry) == {"id", "label", "detail", "available", "mode"}
         assert entry["available"] is False
         assert "beta" in entry["detail"].lower()
 

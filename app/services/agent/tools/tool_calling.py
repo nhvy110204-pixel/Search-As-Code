@@ -382,12 +382,17 @@ async def run_tool_calling_turn(
         raise ValueError("SystemMessage missing; planner has not run")
 
     from app.services.admin.runtime_config_service import get_runtime_bool
+    routing_on = get_runtime_bool("AGENT_CAPABILITY_ROUTING_ENABLED", False)
+    snapshot = state.get("mode_snapshot") if isinstance(state, dict) else None
+    mode_id = snapshot.get("mode_id") if isinstance(snapshot, dict) else getattr(snapshot, "mode_id", None)
+    allow_sandbox = (not routing_on) or str(mode_id or "normal").strip().lower() in {"sac", "plan"}
     flags = ToolMountFlags(
         has_documents=bool(state.get("project_id")),
         memory_enabled=bool(settings.MEMORY_RECALL_ENABLED),
         has_spill=bool(state.get("spill_locators")),
         tool_calling_enabled=True,
         sandbox_enabled=True,
+        allow_sandbox=allow_sandbox,
         facet_pipeline_enabled=get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False),
         agent_tools_enabled=True,
         interaction_enabled=bool(getattr(settings, "AGENT_ASK_USER_ENABLED", True)),
@@ -441,11 +446,23 @@ async def run_tool_calling_turn(
     # Lát E: replay completed native tool-call/tool-result pairs from
     # state between the system prompt and this turn's Human instruction
     # (empty unless a previous native turn left a valid pair behind).
-    messages = [
-        system_message,
-        *_replayable_tool_pairs(state),
-        HumanMessage(content=working_memory + instruction),
-    ]
+    # Gemini requires every model function_call turn to follow a user turn
+    # or a function_response turn, so whenever replay pairs exist we seed
+    # an initial HumanMessage (the user's directive) before the first pair.
+    replay_pairs = _replayable_tool_pairs(state)
+    if replay_pairs:
+        seed_user = str(state.get("directive") or "").strip() or "Tiếp tục xử lý yêu cầu từ tài liệu."
+        messages = [
+            system_message,
+            HumanMessage(content=seed_user),
+            *replay_pairs,
+            HumanMessage(content=working_memory + instruction),
+        ]
+    else:
+        messages = [
+            system_message,
+            HumanMessage(content=working_memory + instruction),
+        ]
 
     text_parts: list[str] = []
     native_calls: list[dict[str, Any]] = []

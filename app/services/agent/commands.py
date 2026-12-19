@@ -26,6 +26,7 @@ class CommandDefinition:
     instruction: str = ""
     citation_mode: str | None = None
     exhaustive: bool = False
+    mode: str | None = None
     available: bool = True
 
 
@@ -78,11 +79,23 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         ),
         citation_mode=None,
     ),
+    "sac": CommandDefinition(
+        id="sac",
+        label="SaC sâu",
+        detail="Tìm kiếm sâu bằng agent viết mã (Search-as-Code), chạy trong sandbox.",
+        instruction="",
+        mode="sac",
+        available=True,
+    ),
     "goal": CommandDefinition(
         id="goal", label="Goal", detail=_BETA_DETAIL, available=False,
     ),
     "plan": CommandDefinition(
-        id="plan", label="Plan", detail=_BETA_DETAIL, available=False,
+        id="plan",
+        label="Plan",
+        detail="Lập kế hoạch trước, chờ bạn duyệt rồi mới thực thi.",
+        mode="plan",
+        available=True,
     ),
     "browser": CommandDefinition(
         id="browser", label="Browser", detail=_BETA_DETAIL, available=False,
@@ -149,11 +162,26 @@ def merge_command_exhaustive(definitions) -> bool:
     return any(bool(d.exhaustive) for d in definitions)
 
 
+def merge_command_mode(definitions) -> str | None:
+    """Return the first non-None mode in registry order, or None.
+
+    ``definitions`` is expected in registry order (as returned by
+    ``resolve_commands``); the first definition specifying a mode wins,
+    so the result is deterministic for a given command id set.
+    """
+    for definition in definitions:
+        mode = definition.mode
+        if isinstance(mode, str) and mode.strip():
+            return mode.strip()
+    return None
+
+
 def _public_entry(definition: CommandDefinition) -> dict[str, object]:
     return {
         "id": definition.id,
         "label": definition.label,
         "detail": definition.detail,
+        "mode": definition.mode,
         "available": definition.available,
     }
 
@@ -180,6 +208,7 @@ __all__ = [
     "merge_command_citation_mode",
     "merge_command_exhaustive",
     "merge_command_instructions",
+    "merge_command_mode",
     "resolve_command",
     "resolve_commands",
 ]

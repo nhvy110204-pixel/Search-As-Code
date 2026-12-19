@@ -52,6 +52,7 @@ class ToolMountFlags:
     exhaustive_intent: bool = False
     tool_calling_enabled: bool = False
     sandbox_enabled: bool = True
+    allow_sandbox: bool = True
     facet_pipeline_enabled: bool = False
     agent_tools_enabled: bool = True
     # Lát J: interactive turn-pause (ask.user). Off keeps the tool out of
@@ -125,7 +126,7 @@ def compose_enabled_tools(flags: ToolMountFlags) -> list[str]:
         _add("spill.read")
     if flags.tool_calling_enabled:
         for name in MODEL_CALLABLE:
-            if name == "sandbox.exec" and not flags.sandbox_enabled:
+            if name == "sandbox.exec" and (not flags.sandbox_enabled or not flags.allow_sandbox):
                 continue
             if name == "spill.read" and not flags.has_spill:
                 continue
