@@ -10,6 +10,7 @@ from typing import Any
 class AgentMode(StrEnum):
     NORMAL = "normal"
     PLAN = "plan"
+    SAC = "sac"
     DEEP_RESEARCH = "deep_research"
 
 

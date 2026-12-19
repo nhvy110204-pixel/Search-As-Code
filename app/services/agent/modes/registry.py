@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 
 from app.services.agent.modes.contract import (
     AgentMode,
@@ -15,7 +16,7 @@ from app.services.agent.modes.contract import (
 logger = logging.getLogger(__name__)
 
 
-def _normal_definition() -> ModeDefinition:
+def _legacy_normal_definition() -> ModeDefinition:
     return ModeDefinition(
         id=AgentMode.NORMAL,
         display_name="Normal",
@@ -47,6 +48,52 @@ def _normal_definition() -> ModeDefinition:
         budget_profile=BudgetProfile(),
         approval_gates=(),
         memory_profile="default",
+    )
+
+
+def _sac_definition() -> ModeDefinition:
+    legacy = _legacy_normal_definition()
+    return replace(
+        legacy,
+        id=AgentMode.SAC,
+        display_name="SaC",
+        description=(
+            "Deep search-as-code mode: the reasoner writes Python/sdk code "
+            "and runs it in the sandbox."
+        ),
+        approval_gates=("sandbox_exec",),
+        fallback_route="direct_rag_fallback",
+    )
+
+
+def _normal_definition() -> ModeDefinition:
+    return ModeDefinition(
+        id=AgentMode.NORMAL,
+        display_name="Normal",
+        description="Default grounded QA pipeline (facet pipeline; no code execution).",
+        stages=(
+            "planner",
+            "finalizer",
+            "citation_validator",
+            "memory_extractor",
+        ),
+        tools_used=(
+            "memory.recall_context",
+            "facet.plan",
+            "retrieval.query",
+            "retrieval.fanout",
+            "document.outline",
+            "document.summaries",
+            "facets.check",
+            "spill.read",
+            "answer.compose_facet",
+            "citation.verify_facet",
+        ),
+        loop_strategy=LoopStrategy.SIMPLE_PIPELINE,
+        budget_profile=BudgetProfile(),
+        approval_gates=(),
+        memory_profile="default",
+        fallback_route="direct_rag_fallback",
     )
 
 
@@ -135,6 +182,7 @@ def build_default_mode_registry(enabled_modes: Iterable[str] | None = None) -> M
     registry = ModeRegistry(enabled_modes)
     registry.register("normal", _normal_definition)
     registry.register("plan", _plan_definition)
+    registry.register("sac", _sac_definition)
     return registry
 
 

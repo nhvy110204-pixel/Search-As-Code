@@ -170,8 +170,12 @@ class Settings(BaseSettings):
     # the LLM citation-verify/retry loop (pure-code checkers still run);
     # "verified" restores the full verify+retry behaviour.
     CITATION_MODE_DEFAULT: str = "off"
-    AGENT_MODES_ENABLED: list[str] = ["normal", "plan"]
+    AGENT_MODES_ENABLED: list[str] = ["normal", "plan", "sac"]
     AGENT_DEFAULT_MODE: str = "normal"
+    # Capability routing selects per-run tool/mode capabilities; off by default.
+    AGENT_CAPABILITY_ROUTING_ENABLED: bool = False
+    # Require approval before sandbox code execution; off by default.
+    SANDBOX_APPROVAL_ENABLED: bool = False
     # Lát J: how long a turn waits for the user before it gives up on the
     # pending interaction. Plan review = the plan must be approved before
     # execution continues; ask_user = the model asked a question mid-run.
@@ -183,6 +187,10 @@ class Settings(BaseSettings):
     TOOL_MAX_PARALLEL_CALLS: int = 8
     TOOL_CALLS_PER_STEP_MAX: int = 12
     TOOL_CALL_BUDGET_PER_RUN: int = 12
+    # Max turns spent repairing a recoverably failing tool call.
+    TOOL_REPAIR_MAX_TURNS: int = 1
+    # Max turns before a run repeating the same tool/result is stuck.
+    TOOL_STUCK_MAX_TURNS: int = 3
     TOOL_TIMEOUT_RETRIEVAL_S: float = 45.0
     TOOL_TIMEOUT_OUTLINE_S: float = 20.0
     TOOL_TIMEOUT_COMPOSE_S: float = 30.0

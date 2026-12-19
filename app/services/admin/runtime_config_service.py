@@ -26,6 +26,8 @@ RUNTIME_FLAG_KEYS: dict[str, tuple[str, str]] = {
     "AGENT_TOOLS_ENABLED": ("agent_tools_enabled", "bool"),
     "AGENT_FACET_PIPELINE_ENABLED": ("agent_facet_pipeline_enabled", "bool"),
     "AGENT_FAST_PATH_ENABLED": ("agent_fast_path_enabled", "bool"),
+    "AGENT_CAPABILITY_ROUTING_ENABLED": ("agent_capability_routing_enabled", "bool"),
+    "SANDBOX_APPROVAL_ENABLED": ("sandbox_approval_enabled", "bool"),
     "CITATION_MODE_DEFAULT": ("citation_mode_default", "citation_mode"),
 }
 
@@ -41,6 +43,10 @@ def _env_defaults() -> dict[str, Any]:
         "AGENT_TOOLS_ENABLED": bool(getattr(settings, "AGENT_TOOLS_ENABLED", True)),
         "AGENT_FACET_PIPELINE_ENABLED": bool(getattr(settings, "AGENT_FACET_PIPELINE_ENABLED", False)),
         "AGENT_FAST_PATH_ENABLED": bool(getattr(settings, "AGENT_FAST_PATH_ENABLED", False)),
+        "AGENT_CAPABILITY_ROUTING_ENABLED": bool(
+            getattr(settings, "AGENT_CAPABILITY_ROUTING_ENABLED", False)
+        ),
+        "SANDBOX_APPROVAL_ENABLED": bool(getattr(settings, "SANDBOX_APPROVAL_ENABLED", False)),
         "CITATION_MODE_DEFAULT": citation_default,
     }
 
@@ -175,6 +181,8 @@ class RuntimeConfigService:
             agent_tools_enabled=effective["AGENT_TOOLS_ENABLED"],
             agent_facet_pipeline_enabled=effective["AGENT_FACET_PIPELINE_ENABLED"],
             agent_fast_path_enabled=effective["AGENT_FAST_PATH_ENABLED"],
+            agent_capability_routing_enabled=effective["AGENT_CAPABILITY_ROUTING_ENABLED"],
+            sandbox_approval_enabled=effective["SANDBOX_APPROVAL_ENABLED"],
             citation_mode_default=effective["CITATION_MODE_DEFAULT"],
             sources=sources,
             updated_at=latest_updated_at,

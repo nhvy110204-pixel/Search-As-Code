@@ -10,6 +10,8 @@ RuntimeFlagKey = Literal[
     "AGENT_TOOLS_ENABLED",
     "AGENT_FACET_PIPELINE_ENABLED",
     "AGENT_FAST_PATH_ENABLED",
+    "AGENT_CAPABILITY_ROUTING_ENABLED",
+    "SANDBOX_APPROVAL_ENABLED",
     "CITATION_MODE_DEFAULT",
 ]
 
@@ -22,6 +24,8 @@ class RuntimeConfigResponse(BaseModel):
     agent_tools_enabled: bool
     agent_facet_pipeline_enabled: bool
     agent_fast_path_enabled: bool
+    agent_capability_routing_enabled: bool
+    sandbox_approval_enabled: bool
     citation_mode_default: Literal["off", "verified"]
     sources: dict[str, Literal["db", "env"]] = Field(default_factory=dict)
     updated_at: Optional[datetime] = None
@@ -33,6 +37,8 @@ class RuntimeConfigUpdate(BaseModel):
     agent_tools_enabled: Optional[bool] = None
     agent_facet_pipeline_enabled: Optional[bool] = None
     agent_fast_path_enabled: Optional[bool] = None
+    agent_capability_routing_enabled: Optional[bool] = None
+    sandbox_approval_enabled: Optional[bool] = None
     citation_mode_default: Optional[Literal["off", "verified"]] = None
     reset_keys: Optional[list[RuntimeFlagKey]] = Field(
         default=None,
