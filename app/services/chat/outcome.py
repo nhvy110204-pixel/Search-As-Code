@@ -23,6 +23,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ABSTENTION_MARKERS = (
+    "chưa nêu trong đoạn trích",
+    "chưa đủ thông tin",
+    "không có thông tin",
+    "not specified in the retrieved evidence",
+    "not enough information",
+)
+
+
+def _outcome_class(run_values: dict, message_values: dict, task_context: dict) -> str:
+    """Internal answer-quality label stored on the run (never sent via SSE)."""
+    status = run_values.get("status")
+    status_value = status.value if hasattr(status, "value") else str(status)
+    if status_value != "completed":
+        return status_value
+    content = str(message_values.get("content") or "").casefold()
+    if any(marker in content for marker in _ABSTENTION_MARKERS):
+        return "abstained"
+    if str((task_context or {}).get("execution_mode") or "").endswith("fallback"):
+        return "degraded"
+    return "completed"
+
 
 class ChatStreamOutcomeHandler:
 
@@ -187,6 +209,21 @@ class ChatStreamOutcomeHandler:
                     uow.chat_messages.update(message, updates)
 
                 if run:
+                    _task_ctx: dict = {}
+                    _task_repo_meta = getattr(uow, "sac_tasks", None)
+                    if _task_repo_meta:
+                        _task_meta = _task_repo_meta.get(
+                            prepared.sac_task_id or prepared.run_id
+                        )
+                        if _task_meta is not None and isinstance(_task_meta.context, dict):
+                            _task_ctx = _task_meta.context
+                    _run_meta = (
+                        dict(run.metadata_) if isinstance(run.metadata_, dict) else {}
+                    )
+                    _run_meta["outcome_class"] = _outcome_class(
+                        run_values, message_values, _task_ctx
+                    )
+                    run_values = {**run_values, "metadata_": _run_meta}
                     run_repository.update(run, run_values)
 
                 task_repository = getattr(uow, "sac_tasks", None)

@@ -76,6 +76,7 @@ from app.services.agent.budget_service import (
 from app.services.agent.commands import (
     merge_command_exhaustive,
     merge_command_instructions,
+    merge_command_mode,
     resolve_command,
     resolve_commands,
 )
@@ -788,6 +789,11 @@ class ChatStreamService:
             _requested_command_ids, _turn_preferences["disabled_commands"]
         )
         _command_definition = _command_definitions[0] if _command_definitions else None
+        # Capability routing: a mode-carrying command (e.g. /sac, /plan)
+        # selects the turn mode when the payload did not already pick one.
+        _command_mode = merge_command_mode(_command_definitions)
+        if _command_mode and not requested_mode:
+            requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
 
         return self._attach_prepare_timings(
             PreparedChatStream(
