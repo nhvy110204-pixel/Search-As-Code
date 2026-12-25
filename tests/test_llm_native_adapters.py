@@ -954,3 +954,24 @@ def test_google_messages_without_tools_unchanged():
         {"role": "user", "parts": [{"text": "hi"}]},
         {"role": "model", "parts": [{"text": "hello"}]},
     ]
+
+
+def test_google_merges_trailing_user_text_into_function_response_turn():
+    adapter, models = _google_adapter()
+    messages = [
+        {"role": "user", "content": "question"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_TOOL_WIRE_CALL_1],
+        },
+        {"role": "tool", "tool_call_id": "call-1", "content": "result-1"},
+        {"role": "user", "content": "working memory + next instruction"},
+    ]
+    _run(adapter.complete(_google_route(), messages, tools=[_TOOL_SCHEMA]))
+    contents = models.calls[0]["contents"]
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert contents[2]["parts"] == [
+        {"function_response": {"name": "lookup", "response": {"result": "result-1"}}},
+        {"text": "working memory + next instruction"},
+    ]

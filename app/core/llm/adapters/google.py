@@ -217,7 +217,10 @@ def _split_contents(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
             else:
                 contents.append({"role": "model", "parts": [{"text": text}]})
             continue
-        contents.append({"role": "user", "parts": [{"text": text}]})
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"].append({"text": text})
+        else:
+            contents.append({"role": "user", "parts": [{"text": text}]})
     _flush_responses()
     return ("\n\n".join(system_parts) if system_parts else None), contents
 
