@@ -155,6 +155,26 @@ def test_should_cache_answer_only_allows_fully_supported_non_refusals():
     assert not should_cache_answer("SUPPORTED", refusal)
 
 
+def test_cache_rejects_entries_written_before_beneficiary_validation_rules():
+    old_payload = {
+        "cache_version": "v2",
+        "language": "vi",
+        "mode": "normal",
+        "query": "sinh nghỉ được mấy ngày ạ",
+        "content": "Câu trả lời cũ [8].",
+        "citations": [{"evidence_index": 8}],
+        "citation_evidence": [{"evidence_id": "cit-123456789012345678901234"}],
+        "citation_overall_status": "SUPPORTED",
+    }
+
+    assert not SemanticCacheManager._usable_payload(
+        old_payload,
+        "sinh nghỉ được mấy ngày ạ",
+        "vi",
+        "normal",
+    )
+
+
 def test_save_sync_skips_partial_and_refusal_answers():
     mock_redis = MockRedis()
     with patch("app.services.core.redis_service.redis_cache_service.redis", mock_redis), \
@@ -218,6 +238,37 @@ def test_save_sync_supported_writes_project_and_status_into_payload():
         qdrant_payload = mock_upsert.call_args.kwargs["payload"]
         assert qdrant_payload["project_id"] == project_id
         assert qdrant_payload["citation_overall_status"] == "SUPPORTED"
+
+
+def test_save_sync_persists_exact_cache_without_waiting_for_vector_index():
+    mock_redis = MockRedis()
+    with patch("app.services.core.redis_service.redis_cache_service.redis", mock_redis), \
+         patch("app.core.qdrant.qdrant_manager.upsert_vector") as mock_upsert, \
+         patch("app.rag.embeddings.manager.EmbeddingManager.get_provider") as mock_embed:
+        manager = SemanticCacheManager()
+        query = "sinh nghỉ được mấy ngày ạ"
+        project_id = str(uuid.uuid4())
+        assert manager.save_sync(
+            query,
+            "Câu trả lời đã được xác minh [8].",
+            130,
+            25,
+            project_id=project_id,
+            language="vi",
+            citations=[{"evidence_index": 8}],
+            citation_evidence=[{"evidence_id": "cit-123456789012345678901234"}],
+            citation_overall_status="SUPPORTED",
+            index_vector=False,
+        )
+
+        assert len(mock_redis.store) == 1
+        mock_upsert.assert_not_called()
+        mock_embed.assert_not_called()
+        cached, lock_acquired = manager._get_or_lock_sync(query, project_id, "vi")
+        assert cached is not None
+        assert cached["prompt_tokens"] == 130
+        assert cached["completion_tokens"] == 25
+        assert lock_acquired is False
 
 
 @pytest.mark.anyio

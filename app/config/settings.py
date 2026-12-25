@@ -166,10 +166,9 @@ class Settings(BaseSettings):
     # Lát E fast-path: skip the reasoner loop entirely when the facet
     # pipeline is on and the planner already seeded facets into state.
     AGENT_FAST_PATH_ENABLED: bool = False
-    # Lát F: default citation mode when the client sends none. "off" skips
-    # the LLM citation-verify/retry loop (pure-code checkers still run);
-    # "verified" restores the full verify+retry behaviour.
-    CITATION_MODE_DEFAULT: str = "off"
+    # Default citation mode when the client sends none. Verified mode keeps
+    # the LLM citation-verify/retry loop on; "off" is an explicit opt-out.
+    CITATION_MODE_DEFAULT: str = "verified"
     AGENT_MODES_ENABLED: list[str] = ["normal", "plan", "sac"]
     AGENT_DEFAULT_MODE: str = "normal"
     # Capability routing selects per-run tool/mode capabilities; off by default.

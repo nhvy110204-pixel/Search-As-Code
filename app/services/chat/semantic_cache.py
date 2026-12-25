@@ -17,7 +17,7 @@ from app.services.core.redis_service import redis_cache_service
 from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
-CACHE_VERSION = "v2"
+CACHE_VERSION = "v3"
 
 
 def _normalized_query(query: str) -> str:
@@ -193,13 +193,15 @@ class SemanticCacheManager:
         user_id: str | None = None,
         citation_overall_status: Any = None,
         mode: str = "normal",
-    ) -> None:
+        index_vector: bool = True,
+    ) -> bool:
         language = language or detect_response_language(query)
         mode = (mode or "normal").strip().lower()
         citations = citations or []
         citation_evidence = citation_evidence or []
         query_hash = query_hash or semantic_query_hash(query, language, mode)
         status_name = _status_name(citation_overall_status) or None
+        redis_saved = False
 
         try:
             # Only fully supported answers may be cached. Callers that know
@@ -213,17 +215,17 @@ class SemanticCacheManager:
                     "Skipping semantic cache write for non-supported answer status=%s",
                     status_name,
                 )
-                return
+                return False
             if _is_refusal_template(content):
                 logger.info("Skipping semantic cache write for refusal answer")
-                return
+                return False
             # Never cache unsupported, uncited, or wrong-language responses.
             if (
                 not citations
                 or not citation_evidence
                 or detect_response_language(content) != language
             ):
-                return
+                return False
 
             redis_key, _ = self._keys(query_hash, project_id, language, mode)
             cache_payload = {
@@ -242,8 +244,19 @@ class SemanticCacheManager:
             }
             redis = redis_cache_service.redis
             if redis is None:
-                return
-            redis.setex(redis_key, self.ttl, json.dumps(cache_payload, ensure_ascii=False))
+                return False
+            redis_saved = bool(
+                redis.setex(
+                    redis_key,
+                    self.ttl,
+                    json.dumps(cache_payload, ensure_ascii=False),
+                )
+            )
+            if not redis_saved:
+                return False
+
+            if not index_vector:
+                return True
 
             # Keep the vector record for cache observability/cleanup. Reads remain
             # exact-query only so a nearby embedding can never substitute an answer.
@@ -267,8 +280,10 @@ class SemanticCacheManager:
             )
         except Exception:
             logger.exception("Unable to save exact RAG cache")
+            return redis_saved
         finally:
             self.release_lock(query_hash, project_id, language, mode)
+        return True
 
     def release_lock(
         self,

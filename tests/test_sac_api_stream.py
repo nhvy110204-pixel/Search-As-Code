@@ -285,6 +285,25 @@ async def test_stream_sac_events_success(monkeypatch, tmp_path):
 
 async def _run_cache_scenario(monkeypatch, tmp_path, *, query_hash="cache-hash-1"):
     host = ScriptedHost()
+    executor = host.executor
+
+    async def executor_with_usage(state, config=None):
+        result = await executor(state, config)
+        return {
+            **result,
+            "total_tokens": 12,
+            "token_usage": {"input_tokens": 10, "output_tokens": 2},
+        }
+
+    host.executor = executor_with_usage
+    monkeypatch.setattr(
+        "app.services.chat.stream.record_task_usage_async",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "app.services.chat.stream.record_platform_daily_usage_async",
+        AsyncMock(return_value=False),
+    )
 
     def factory(bus, cancellation):
         return AgentLoopRunner(host=host, bus=bus, cancellation=cancellation)
@@ -339,10 +358,13 @@ async def _run_cache_scenario(monkeypatch, tmp_path, *, query_hash="cache-hash-1
 
 @pytest.mark.anyio
 async def test_native_enqueues_semantic_cache_and_keeps_lock(monkeypatch, tmp_path):
-    """A validated native answer enqueues the cache write (off-loop) and
-    the finally block must not release the semantic-cache lock."""
+    """A validated native answer is persisted in Redis before completion;
+    vector indexing remains asynchronous and the cache lock is released."""
     release_lock = AsyncMock()
     with patch(
+        "app.services.chat.stream.semantic_cache.save_sync",
+        return_value=True,
+    ) as save_sync, patch(
         "app.services.chat.stream.save_semantic_cache.delay"
     ) as delay, patch(
         "app.services.chat.stream.semantic_cache.release_lock_async", release_lock
@@ -351,10 +373,16 @@ async def test_native_enqueues_semantic_cache_and_keeps_lock(monkeypatch, tmp_pa
 
     assert events[-1]["event"] == "message.done"
     service.outcome.mark_completed.assert_called_once()
+    save_sync.assert_called_once()
+    assert save_sync.call_args.kwargs["prompt_tokens"] == 12
+    assert save_sync.call_args.kwargs["completion_tokens"] == 0
+    assert save_sync.call_args.kwargs["index_vector"] is False
     delay.assert_called_once()
     args = delay.call_args.args
     assert args[0] == "Query"
     assert args[1] == "Final response [1]"
+    assert args[2] == 12
+    assert args[3] == 0
     assert args[4] == "cache-hash-1"
     assert args[7] and args[7][0]["evidence_index"] == 1
     release_lock.assert_not_called()
@@ -366,6 +394,9 @@ async def test_native_semantic_cache_enqueue_failure_does_not_fail_stream(
 ):
     """Broker down on enqueue: the answered stream still completes."""
     with patch(
+        "app.services.chat.stream.semantic_cache.save_sync",
+        return_value=True,
+    ), patch(
         "app.services.chat.stream.save_semantic_cache.delay",
         side_effect=RuntimeError("broker unavailable"),
     ):

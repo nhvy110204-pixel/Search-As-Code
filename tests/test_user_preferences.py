@@ -362,6 +362,10 @@ def test_disabled_command_resolves_to_no_instruction():
 
 # ------------------------------------------------------- citation precedence
 def test_citation_precedence_user_default_beats_settings(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.admin.runtime_config_service.get_runtime_str",
+        lambda _key, _default: settings.CITATION_MODE_DEFAULT,
+    )
     monkeypatch.setattr(settings, "CITATION_MODE_DEFAULT", "off")
     # User preference wins over the settings default (no field/hint).
     assert _resolve_citation_mode(None, None, user_default="verified") == "verified"

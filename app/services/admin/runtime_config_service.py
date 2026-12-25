@@ -36,7 +36,9 @@ _local_cache_expires_at: float = 0.0
 
 
 def _env_defaults() -> dict[str, Any]:
-    citation_default = str(getattr(settings, "CITATION_MODE_DEFAULT", "off") or "off").strip().lower()
+    citation_default = str(
+        getattr(settings, "CITATION_MODE_DEFAULT", "verified") or "verified"
+    ).strip().lower()
     if citation_default not in {"off", "verified"}:
         citation_default = "off"
     return {

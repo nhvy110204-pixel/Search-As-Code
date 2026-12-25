@@ -169,7 +169,7 @@ def _resolve_citation_mode(requested: str | None, command=None, user_default=Non
         if normalized in {"off", "verified"}:
             return normalized
     from app.services.admin.runtime_config_service import get_runtime_str
-    default = get_runtime_str("CITATION_MODE_DEFAULT", "off")
+    default = get_runtime_str("CITATION_MODE_DEFAULT", "verified")
     return "verified" if default.strip().lower() == "verified" else "off"
 
 
@@ -792,7 +792,9 @@ class ChatStreamService:
         # Capability routing: a mode-carrying command (e.g. /sac, /plan)
         # selects the turn mode when the payload did not already pick one.
         _command_mode = merge_command_mode(_command_definitions)
-        if _command_mode and not requested_mode:
+        if _command_mode:
+            # A mode-carrying slash command is an explicit per-turn choice
+            # and wins over the payload's (often merely default) mode.
             requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
 
         return self._attach_prepare_timings(
@@ -2074,6 +2076,79 @@ class ChatStreamService:
                     time.perf_counter(),
                     citation_evidence=run_state.synthesis.validated_evidence,
                 )
+            overall_status = (
+                run_state.values.get("citation_overall_status")
+                or run_state.synthesis.citation_overall_status
+            )
+            # Only fully supported answers enter the cache: partially
+            # supported / filtered / refusal answers must never replay.
+            # Unverified ("off") answers are never cached.
+            if (
+                citation_mode == "verified"
+                and prepared.query_hash
+                and run_state.synthesis.citations
+                and final_answer.strip()
+                and should_cache_answer(overall_status, final_answer)
+            ):
+                cache_evidence = [
+                    item.model_dump(mode="json")
+                    if hasattr(item, "model_dump")
+                    else item
+                    for item in run_state.synthesis.validated_evidence
+                ]
+                cache_args = {
+                    "query": directive_text,
+                    "content": final_answer,
+                    "prompt_tokens": prompt_tokens_done,
+                    "completion_tokens": completion_tokens_done,
+                    "query_hash": prepared.query_hash,
+                    "project_id": project_id,
+                    "language": prepared.response_language,
+                    "citations": run_state.synthesis.citations,
+                    "citation_evidence": cache_evidence,
+                    "user_id": str(prepared.user_id),
+                    "citation_overall_status": str(
+                        getattr(overall_status, "value", overall_status)
+                    ),
+                    "mode": prepared.mode or "normal",
+                    "index_vector": False,
+                }
+                try:
+                    # The exact-query cache is read from Redis. Persist there
+                    # before sending message.done so an immediate repeat can hit.
+                    cache_saved_or_enqueued = await asyncio.to_thread(
+                        semantic_cache.save_sync, **cache_args
+                    )
+                    if cache_saved_or_enqueued:
+                        try:
+                            # Keep Qdrant's observability vector off the request path.
+                            await asyncio.to_thread(
+                                save_semantic_cache.delay,
+                                directive_text,
+                                final_answer,
+                                prompt_tokens_done,
+                                completion_tokens_done,
+                                prepared.query_hash,
+                                project_id,
+                                prepared.response_language,
+                                run_state.synthesis.citations,
+                                cache_evidence,
+                                str(prepared.user_id),
+                                str(getattr(overall_status, "value", overall_status)),
+                                prepared.mode or "normal",
+                            )
+                        except Exception as cache_error:
+                            logger.warning(
+                                "Unable to enqueue semantic cache vector task_id=%s error_type=%s",
+                                prepared.run_id,
+                                type(cache_error).__name__,
+                            )
+                except Exception as cache_error:
+                    logger.warning(
+                        "Unable to save semantic cache task_id=%s error_type=%s",
+                        prepared.run_id,
+                        type(cache_error).__name__,
+                    )
             for buffered in buffered_delta:
                 for sse_event in adapter.adapt(buffered):
                     yield sse_event
@@ -2104,50 +2179,6 @@ class ChatStreamService:
                 ]
             ):
                 yield sse_event
-            overall_status = (
-                run_state.values.get("citation_overall_status")
-                or run_state.synthesis.citation_overall_status
-            )
-            # Only fully supported answers enter the cache: partially
-            # supported / filtered / refusal answers must never replay.
-            # Slice F: unverified ("off") answers must never enter the cache.
-            if (
-                citation_mode == "verified"
-                and prepared.query_hash
-                and run_state.synthesis.citations
-                and final_answer.strip()
-                and should_cache_answer(overall_status, final_answer)
-            ):
-                try:
-                    # Celery .delay() does synchronous broker I/O; keep it
-                    # off the event loop (Phase 4 review).
-                    await asyncio.to_thread(
-                        save_semantic_cache.delay,
-                        directive_text,
-                        final_answer,
-                        total_tokens_native,
-                        0,
-                        prepared.query_hash,
-                        project_id,
-                        prepared.response_language,
-                        run_state.synthesis.citations,
-                        [
-                            item.model_dump(mode="json")
-                            if hasattr(item, "model_dump")
-                            else item
-                            for item in run_state.synthesis.validated_evidence
-                        ],
-                        str(prepared.user_id),
-                        str(getattr(overall_status, "value", overall_status)),
-                        prepared.mode or "normal",
-                    )
-                    cache_saved_or_enqueued = True
-                except Exception as cache_error:
-                    logger.warning(
-                        "Unable to enqueue semantic cache write task_id=%s error_type=%s",
-                        prepared.run_id,
-                        type(cache_error).__name__,
-                    )
             return
 
         except asyncio.CancelledError:
