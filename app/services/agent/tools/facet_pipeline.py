@@ -177,6 +177,39 @@ EXHAUSTIVE_MAX_CHARS = 120_000
 _EXHAUSTIVE_READ_PAGE_SIZE = 20
 
 
+_COUNT_INTENT_RE = _re.compile(
+    r"bao nhiêu|mấy điều|tổng số|how many|number of", _re.IGNORECASE
+)
+_HEADING_RE = _re.compile(
+    r"(?:^|[\s#*])(Điều|Article|Chapter|Chương)\s+(\d+)\s*[.:\)]\s*\*{0,2}\s*([^\n*]{0,60})"
+)
+
+
+def _build_counting_inventory(records, contents) -> list[tuple[str, int, str, int]] | None:
+    """Deterministic numbered-heading inventory from verified chunks.
+
+    Returns [(kind, number, title, evidence_index)] sorted by number when
+    the headings at line starts form a complete sequence (no gaps),
+    else None. Counting headings beats asking the LLM to count over
+    retrieved chunks (live failure: exhaustive evidence loaded, compose
+    still abstained on "how many articles").
+    """
+    by_num: dict[int, tuple[str, str, int]] = {}
+    for record in records or []:
+        content = str((contents or {}).get(record.evidence_id) or "")
+        for m in _HEADING_RE.finditer(content):
+            num = int(m.group(2))
+            if num not in by_num:
+                title = (m.group(3) or "").strip().strip("*").strip()
+                by_num[num] = (m.group(1), title, record.evidence_index)
+    if len(by_num) < 2:
+        return None
+    nums = sorted(by_num)
+    if nums != list(range(nums[0], nums[-1] + 1)):
+        return None
+    return [(by_num[n][0], n, by_num[n][1], by_num[n][2]) for n in nums]
+
+
 def resolve_evidence_registry(state: dict[str, Any]) -> EvidenceRegistry:
     existing = state.get("evidence_registry")
     if isinstance(existing, EvidenceRegistry):
@@ -869,6 +902,13 @@ class FacetPipeline:
                 })
             return entries
 
+        # Deterministic inventory for counting/listing intents: build it
+        # from heading lines in the verified chunks (exhaustive loads give
+        # full coverage; top-k hits usually still contain the headings).
+        counting_inventory = None
+        if command_exhaustive or _COUNT_INTENT_RE.search(directive):
+            counting_inventory = _build_counting_inventory(verified, contents)
+
         single = len(tracker.facets) == 1
         per_facet_entries: list[list[dict[str, Any]]] = []
         for facet_idx, facet in enumerate(tracker.facets):
@@ -1097,7 +1137,37 @@ class FacetPipeline:
         cited_indexes: set[int] = set()
         from app.schemas.dto.source import CitationValidationResult
 
+        inventory_injected = False
         for idx, facet in enumerate(tracker.facets):
+            if (
+                counting_inventory
+                and not inventory_injected
+                and _COUNT_INTENT_RE.search(f"{facet.text} {directive}")
+            ):
+                inventory_injected = True
+                kind0 = counting_inventory[0][0]
+                nums = [n for _, n, _, _ in counting_inventory]
+                if language == "en":
+                    header = (
+                        f"There are {len(counting_inventory)} {kind0.lower()}s in total "
+                        f"(from {nums[0]} to {nums[-1]}):"
+                    )
+                else:
+                    header = f"Tổng cộng {len(counting_inventory)} {kind0.lower()} (từ {kind0} {nums[0]} đến {kind0} {nums[-1]}):"
+                lines = [header]
+                for kind, num, title, evid_idx in counting_inventory:
+                    title_part = f" {title}" if title else ""
+                    lines.append(f"- {kind} {num}.{title_part} [{evid_idx}]")
+                segment = "\n".join(lines)
+                tracker.set_draft(idx, segment, "supported", "deterministic heading inventory")
+                segments.append(segment)
+                cited_indexes.update(ev for _, _, _, ev in counting_inventory)
+                validation_results.append(CitationValidationResult(
+                    citation_marker=str(counting_inventory[0][3]),
+                    status=CitationValidationStatus.SUPPORTED,
+                    reason="Deterministic heading inventory",
+                ))
+                continue
             if not per_facet_entries[idx]:
                 segment = f"- {facet.text}: {MISSING_SEGMENT}."
                 tracker.set_draft(idx, segment, "missing_evidence", "no supporting evidence")

@@ -27,7 +27,10 @@ from app.services.agent.tools.mount import (
 from app.services.agent.runtime.loop import AgentLoopRunner
 from app.services.agent.runtime.state import AgentRunState, RunIdentity
 from app.services.agent.runtime.stream_bus import StreamBus
-from app.services.agent.tools.facet_pipeline import _ungrounded_numbers
+from app.services.agent.tools.facet_pipeline import (
+    _build_counting_inventory,
+    _ungrounded_numbers,
+)
 from app.services.chat.outcome import _outcome_class
 from app.shared.enums import ChatStreamStatus
 
@@ -320,6 +323,38 @@ async def test_repair_budget_exhausted_completes_without_looping(monkeypatch):
     # Initial turn + one repair turn; the second empty turn completes.
     assert host.calls["reasoner"] == 2
     assert host.calls.get("executor", 0) == 0
+
+
+# ------------------------------------------------------- counting inventory
+
+def test_build_counting_inventory_complete_sequence():
+    rec = SimpleNamespace(evidence_id="e1", evidence_index=3)
+    contents = {
+        "e1": (
+            "### Điều 1. Phạm vi áp dụng\n"
+            "**Điều 2. Thời giờ làm việc**\n"
+            "Điều 3. Nghỉ phép năm.\n"
+            "Tham chiếu Điều 9 trong văn bản khác. "
+            "## **CHƯƠNG II** . **THỜI GIỜ** ## **Điều 4. ****Ví dụ heading giữa dòng** "
+            "nội dung điều 4 nằm ở đây."
+        )
+    }
+    inv = _build_counting_inventory([rec], contents)
+    assert inv is not None
+    assert [n for _, n, _, _ in inv] == [1, 2, 3, 4]
+    assert inv[0][0] == "Điều" and inv[0][3] == 3
+    assert "Phạm vi" in inv[0][2]
+
+
+def test_build_counting_inventory_gap_or_single_returns_none():
+    rec = SimpleNamespace(evidence_id="e1", evidence_index=1)
+    assert _build_counting_inventory(
+        [rec], {"e1": "Điều 1. Một\nĐiều 3. Ba"}
+    ) is None
+    assert _build_counting_inventory(
+        [rec], {"e1": "Điều 1. Một"}
+    ) is None
+    assert _build_counting_inventory([], {"e1": "Điều 1. Một\nĐiều 2. Hai"}) is None
 
 
 # ------------------------------------------------------- numeric grounding

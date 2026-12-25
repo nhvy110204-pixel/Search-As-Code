@@ -20,15 +20,15 @@ from app.services.agent.prompts import load_prompt, render_prompt
 # facet_plan_system.txt is pinned as the raw template ("$max_facets") here;
 # its rendered form is pinned separately below.
 _PINS = {
-    "citation_verifier_system.txt": (2634, "0886fe60942eecbab45f70ace4947c11673f4592fd337e151b3a17f3a0a31a48"),
+    "citation_verifier_system.txt": (2861, "aa68347c41a43e55e48b3de1d652421b22a781e05760e0f1ffbaf205f153fe77"),
     "compose_discipline.txt": (1995, "ffe0cfce56bb062743cae2a0849ec9c2a63114bf882f7b670c6b4bf6dada438a"),
     "compose_system.txt": (321, "2cbfe643337c1d1ee529225ea9e5cb0ccd84dd70486be24f71b95208390d7656"),
     "direct_rag_fallback_system.txt": (497, "c1425d5a8bc02763da3f241ee4733c3b73b5042c4faecda2815728de1cc15fd0"),
     "facet_plan_system.txt": (1588, "9c778ceff56b764ddae1e58c6ce584a6d254ba2e6c26f31217fd23e90ae547ab"),
     "finalizer_compute_system.txt": (384, "b01ba0d4e86c5bf7d5de0f36db07d2950c1517d1b43f05179c717b682539f813"),
-    "finalizer_discipline.txt": (3250, "193058fcde527d25ba588dd8e7e92617e7ccdaced70d656afb5eb56bd909e458"),
+    "finalizer_discipline.txt": (3572, "9637f86d7c9130afcb75dd9113aef8688aff9b2bb74b735a3056d7a982ef8896"),
     "finalizer_history.txt": (337, "7979448119c64581b850fe18349d05653f9e37da11686262383a3ccec8baea62"),
-    "finalizer_repair_system.txt": (2284, "fcdc74c39f5832c225b155957b8b3dbb8bf478ba1801441b162b6fd77d042ba4"),
+    "finalizer_repair_system.txt": (2563, "d550488837ae55f3b018222f73eb6caeee18d3546c8cffd605809b10288fdb83"),
     "finalizer_system.txt": (2675, "a08fd72af52a3ffbda9c6dd727f43cbbedee6b95867e2f7a90c3349005ea442c"),
     "memory_consolidator_system.txt": (1623, "09989ae7a870469da54a276507363c3e7dda16a21b1a8f825083d65e36b51f00"),
     "planner_system.txt": (12404, "14ab3437ab02e372d3b92a9373e05dea1842eb5cea3838d208c79e49b1fe9b80"),
@@ -53,13 +53,15 @@ _KEY_SUBSTRINGS = {
     "finalizer_discipline.txt": [
         "Completeness: Before drafting, split every compound question",
         "Write article numbers as plain text ('Điều 21'), never in brackets;",
-        "keep all listed items in one block.\n",
+        "keep all listed items in one block. Subject and eligibility:",
+        "Preserve the exact beneficiary, gender, role, and conditions",
     ],
     "finalizer_repair_system.txt": [
         "You previously generated an answer to the user's question,",
         "Do not merge rows, move numbers between rows, or recompute values while repairing.",
         "Double-check every derived number keeps the label of its source band",
-        "same PDF page.\n",
+        "same PDF page. Preserve the beneficiary, gender, role, and eligibility conditions",
+        "Preserve the beneficiary, gender, role, and eligibility conditions",
     ],
     "finalizer_system.txt": [
         "OUTPUT CONTRACT:",
@@ -91,6 +93,7 @@ _KEY_SUBSTRINGS = {
         "You are a strict evidence entailment checker.",
         "wrong category or pay band (for example calling the remaining full-pay days",
         "wrong seniority band or application range",
+        "changes the beneficiary, gender, employee role, or eligibility conditions",
         '{"supported_claim_ids": ["C0"], "unsupported_claim_ids": ["C1"]}. ',
     ],
     "facet_plan_system.txt": [

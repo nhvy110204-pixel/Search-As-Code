@@ -919,3 +919,47 @@ async def test_mode_conformance_fake_mode_full_turn_no_loop_change(monkeypatch):
     mounted = compose_enabled_tools(flags)
     assert "sandbox.exec" not in mounted
     assert "facet.plan" not in mounted
+
+
+@pytest.mark.anyio
+async def test_tool_calling_turn_seeds_human_before_replayed_tool_pairs():
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+    captured: dict = {}
+
+    class _FakeGateway:
+        async def stream(self, prepared, messages):
+            captured["messages"] = messages
+            yield SimpleNamespace(delta_text='{"done": true}', tool_calls=())
+
+    class _FakePrepared:
+        tools = [{}]
+
+    prior_ai = AIMessage(
+        content="",
+        tool_calls=[{"name": "retrieval_search", "args": {"query": "x"}, "id": "call-1", "type": "tool_call"}],
+    )
+    prior_tool = ToolMessage(
+        content="evidence",
+        tool_call_id="call-1",
+        name="retrieval_search",
+        additional_kwargs={"native_tool_call": True, "tool_call_args": {"query": "x"}},
+    )
+    state = {
+        "messages": [SystemMessage(content="sys"), prior_ai, prior_tool],
+        "directive": "Tóm tắt điều khoản chính",
+        "project_id": "proj-1",
+        "current_turn": 1,
+    }
+    await run_tool_calling_turn(
+        state,
+        registry=AgentToolRegistry(),
+        gateway_resolver=lambda cfg, caller, tools=None: (_FakeGateway(), _FakePrepared()),
+    )
+    msgs = captured["messages"]
+    assert isinstance(msgs[0], SystemMessage)
+    assert isinstance(msgs[1], HumanMessage)
+    assert msgs[1].content == "Tóm tắt điều khoản chính"
+    assert isinstance(msgs[2], AIMessage)
+    assert isinstance(msgs[3], ToolMessage)
+    assert isinstance(msgs[4], HumanMessage)
