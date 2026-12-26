@@ -9,6 +9,7 @@ from typing import Any
 
 class AgentMode(StrEnum):
     NORMAL = "normal"
+    CHAT = "chat"
     PLAN = "plan"
     SAC = "sac"
     DEEP_RESEARCH = "deep_research"
@@ -18,6 +19,7 @@ class LoopStrategy(StrEnum):
     AGENT_LOOP = "agent_loop"
     SIMPLE_PIPELINE = "simple_pipeline"
     PLAN_GATED_LOOP = "plan_gated_loop"
+    FREE_LOOP = "free_loop"
 
 
 @dataclass(frozen=True)

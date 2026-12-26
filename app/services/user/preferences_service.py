@@ -28,8 +28,10 @@ _WEB_UNAVAILABLE_REASON = "Cần cấu hình API key tìm kiếm web"
 _SKILL_UNAVAILABLE_REASON = "Chưa có skill nào trong thư mục skills"
 
 _MODE_LABELS = {
-    AgentMode.NORMAL.value: "Normal",
+    AgentMode.NORMAL.value: "Tài liệu",
+    AgentMode.CHAT.value: "Thường",
     AgentMode.PLAN.value: "Plan",
+    AgentMode.SAC.value: "SaC",
     AgentMode.DEEP_RESEARCH.value: "Deep Research",
 }
 

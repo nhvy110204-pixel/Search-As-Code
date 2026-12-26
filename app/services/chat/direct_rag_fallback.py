@@ -147,6 +147,7 @@ class DirectRAGFallbackService:
         is_fallback: bool = True,
         timings: ChatStageTimings | None = None,
         memory_context_text: str = "",
+        session_events: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         return self._stream_events(
             prepared=prepared,
@@ -162,6 +163,7 @@ class DirectRAGFallbackService:
             is_fallback=is_fallback,
             timings=timings,
             memory_context_text=memory_context_text,
+            session_events=session_events,
         )
 
     async def _stream_events(
@@ -180,6 +182,7 @@ class DirectRAGFallbackService:
         is_fallback: bool = True,
         timings: ChatStageTimings | None = None,
         memory_context_text: str = "",
+        session_events: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         owns_timings = timings is None
         if timings is None:
@@ -496,6 +499,7 @@ class DirectRAGFallbackService:
                     started_at,
                     first_delta_at,
                     citation_evidence=fallback_evidence_records,
+                    session_events=session_events if session_events is not None else [],
                 )
 
             for content_chunk in fb_parts:
@@ -538,7 +542,8 @@ class DirectRAGFallbackService:
                 "agent_failure",
                 "fallback_failed",
                 started_at,
-                None
+                None,
+                session_events=session_events if session_events is not None else [],
             )
             yield self.chat.streamer._create_event(
                 event_id,

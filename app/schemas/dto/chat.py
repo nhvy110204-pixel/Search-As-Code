@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal, Optional, Protocol
 
 from pydantic import BaseModel, Field
@@ -116,3 +117,37 @@ class PreparedChatStream:
     # persisted SSE events verbatim, or poll the journal live by run id.
     replay_events: list[dict[str, str]] | None = None
     db_resume_run_id: str | None = None
+    # Follow-up classification for this turn ("meta" short-circuits the
+    # retrieval pipeline in _stream_events_inner; "rewrite" already
+    # replaced messages[-1] in prepare_stream). None = direct/standalone.
+    followup_mode: str | None = None
+    followup_rewritten_query: str | None = None
+    # Scope gate for mode Thường ("chat"): non-None only when this turn is
+    # scope-blocked (followup_mode="scope_blocked"); the stream then answers
+    # with the fixed refusal and never runs the free loop.
+    scope_block_reason: str | None = None
+    # Per-project Thường policy resolved in prepare_stream
+    # ("off"|"doc_creative"|"research"|"open"); consumed by the FREE_LOOP
+    # tool filter + scope system message. None = legacy/direct constructors.
+    chat_mode_policy: str | None = None
+    scope_decision: dict[str, Any] | None = None
+
+
+# --- Session event log v1 (shadow) lookup -----------------------------------
+
+
+class SessionEventResponse(BaseModel):
+    """One row of the append-only ``session_events`` log."""
+
+    seq: int
+    event_type: str
+    run_id: uuid.UUID | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class SessionEventsResponse(BaseModel):
+    """``GET /chat-sessions/{session_id}/events`` response envelope."""
+
+    session_id: uuid.UUID
+    events: list[SessionEventResponse] = Field(default_factory=list)

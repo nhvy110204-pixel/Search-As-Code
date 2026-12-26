@@ -3,16 +3,18 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.dependencies.auth import get_current_user
 from app.config.settings import settings
 from app.core.database import SessionLocal, get_db
+from app.models.chat_session import ChatSession
 from app.models.user import User
-from app.schemas.dto.chat import ChatStreamRequest
+from app.schemas.dto.chat import ChatStreamRequest, SessionEventsResponse
 from app.services.agent.commands import list_commands
 from app.services.agent.runtime.interaction import (
     InteractionAnswer,
@@ -24,6 +26,10 @@ from app.services.chat.stream import ChatStreamService
 from app.services.chat.stream_state import stream_state_manager
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
+# Session-scoped reads live under /chat-sessions/... (the chat-session
+# controller's prefix); kept in this module because the log is written by
+# the chat settle path. Registered alongside the chat-session router.
+session_events_router = APIRouter(tags=["Chat"])
 
 
 class InteractionAnswerPayload(BaseModel):
@@ -125,6 +131,72 @@ async def stream_chat(
         },
     )
 
+
+
+@session_events_router.get(
+    "/chat-sessions/{session_id}/events", response_model=SessionEventsResponse
+)
+def list_session_events(
+    session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    run_id: uuid.UUID | None = Query(None),
+    assistant_message_id: uuid.UUID | None = Query(None),
+    after_seq: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    """Session event log v1 (shadow): one session's events in seq order.
+
+    Ownership mirrors the chat-session controller: a session that does not
+    exist or belongs to another user is a 404 (never a 403, so existence
+    is not leaked).
+    """
+    session = db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == current_user.id,
+        )
+    ).scalars().first()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Chat session not found",
+        )
+    from app.services.chat.session_events import list_session_events as _list_events
+    if isinstance(assistant_message_id, uuid.UUID):
+        from app.models.chat_stream_run import ChatStreamRun
+        matching_run = db.execute(
+            select(ChatStreamRun.id).where(
+                ChatStreamRun.session_id == session_id,
+                ChatStreamRun.assistant_message_id == assistant_message_id,
+            ).order_by(ChatStreamRun.created_at.desc()).limit(1)
+        ).scalar_one_or_none()
+        if matching_run is None or (isinstance(run_id, uuid.UUID) and run_id != matching_run):
+            return {"session_id": session_id, "events": []}
+        run_id = matching_run
+
+    # Direct (non-FastAPI) calls see the Query() defaults; normalise so the
+    # handler is testable without the framework plumbing.
+    rows = _list_events(
+        db,
+        session_id=session_id,
+        run_id=run_id if isinstance(run_id, uuid.UUID) else None,
+        after_seq=after_seq if isinstance(after_seq, int) else 0,
+        limit=limit if isinstance(limit, int) else 200,
+    )
+    return {
+        "session_id": session_id,
+        "events": [
+            {
+                "seq": row.seq,
+                "event_type": row.event_type,
+                "run_id": row.run_id,
+                "payload": row.payload or {},
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ],
+    }
 
 
 @router.post("/stream/{run_id}/cancel", status_code=status.HTTP_204_NO_CONTENT)

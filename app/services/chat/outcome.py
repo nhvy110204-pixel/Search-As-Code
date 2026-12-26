@@ -65,6 +65,8 @@ class ChatStreamOutcomeHandler:
         started_at: float,
         first_delta_at: float | None,
         citation_evidence: list[Any] | None = None,
+        extra_metadata: dict[str, Any] | None = None,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
         message_values: dict[str, Any] = {
             "content": content,
@@ -72,6 +74,11 @@ class ChatStreamOutcomeHandler:
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
         }
+        if extra_metadata:
+            # FREE_LOOP tool history (docs/normal-free-loop-pattern.md §3):
+            # sanitized records the next turn's projector rebuilds pairs
+            # from. Merged into message metadata_ in _update_outcome.
+            message_values["extra_metadata"] = dict(extra_metadata)
         if citation_evidence is not None:
             serialized_evidence = []
             for record in citation_evidence:
@@ -95,6 +102,7 @@ class ChatStreamOutcomeHandler:
                 "error_code": None,
                 "error_message": None,
             },
+            session_events=session_events,
         )
         logger.info(
             "luồng chat hoàn tất run_id=%s session_id=%s user_id=%s duration_ms=%s",
@@ -112,10 +120,22 @@ class ChatStreamOutcomeHandler:
         error_message: str,
         started_at: float,
         first_delta_at: float | None,
+        extra_metadata: dict[str, Any] | None = None,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
+        # extra_metadata mirrors mark_completed: a FAILED assistant can
+        # still carry the chat turn's tool_records/tool_order so the next
+        # turn's interrupted anchor can project them (default None keeps
+        # every existing caller byte-identical).
+        message_values: dict[str, Any] = {
+            "content": content,
+            "status": MessageStatus.FAILED,
+        }
+        if extra_metadata:
+            message_values["extra_metadata"] = dict(extra_metadata)
         self._update_outcome(
             prepared,
-            message_values={"content": content, "status": MessageStatus.FAILED},
+            message_values=message_values,
             run_values={
                 "status": ChatStreamStatus.FAILED,
                 "error_code": error_code,
@@ -124,6 +144,7 @@ class ChatStreamOutcomeHandler:
                 "duration_ms": self._elapsed_ms(started_at),
                 "time_to_first_delta_ms": self._elapsed_ms(started_at, first_delta_at) if first_delta_at else 0,
             },
+            session_events=session_events,
         )
 
     def mark_disconnected(
@@ -132,10 +153,18 @@ class ChatStreamOutcomeHandler:
         content: str,
         started_at: float,
         first_delta_at: float | None,
+        extra_metadata: dict[str, Any] | None = None,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
+        message_values: dict[str, Any] = {
+            "content": content,
+            "status": MessageStatus.FAILED,
+        }
+        if extra_metadata:
+            message_values["extra_metadata"] = dict(extra_metadata)
         self._update_outcome(
             prepared,
-            message_values={"content": content, "status": MessageStatus.FAILED},
+            message_values=message_values,
             run_values={
                 "status": ChatStreamStatus.DISCONNECTED,
                 "error_code": "disconnected",
@@ -144,6 +173,7 @@ class ChatStreamOutcomeHandler:
                 "duration_ms": self._elapsed_ms(started_at),
                 "time_to_first_delta_ms": self._elapsed_ms(started_at, first_delta_at) if first_delta_at else 0,
             },
+            session_events=session_events,
         )
         logger.info(
             "luồng chat bị ngắt kết nối run_id=%s session_id=%s user_id=%s duration_ms=%s",
@@ -158,10 +188,18 @@ class ChatStreamOutcomeHandler:
         prepared: "PreparedChatStream",
         content: str,
         started_at: float,
+        extra_metadata: dict[str, Any] | None = None,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
+        message_values: dict[str, Any] = {
+            "content": content,
+            "status": MessageStatus.FAILED,
+        }
+        if extra_metadata:
+            message_values["extra_metadata"] = dict(extra_metadata)
         self._update_outcome(
             prepared,
-            message_values={"content": content, "status": MessageStatus.FAILED},
+            message_values=message_values,
             run_values={
                 "status": ChatStreamStatus.DISCONNECTED,
                 "error_code": "cancelled",
@@ -170,6 +208,7 @@ class ChatStreamOutcomeHandler:
                 "duration_ms": self._elapsed_ms(started_at),
                 "time_to_first_delta_ms": 0,
             },
+            session_events=session_events,
         )
 
     def _update_outcome(
@@ -177,6 +216,7 @@ class ChatStreamOutcomeHandler:
         prepared: "PreparedChatStream",
         message_values: dict,
         run_values: dict,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
         db = self.session_factory()
         try:
@@ -198,16 +238,22 @@ class ChatStreamOutcomeHandler:
                 if message:
                     updates = dict(message_values)
                     citation_evidence = updates.pop("citation_evidence", None)
-                    if citation_evidence is not None:
+                    extra_metadata = updates.pop("extra_metadata", None)
+                    if citation_evidence is not None or extra_metadata:
                         metadata = (
                             dict(message.metadata_)
                             if isinstance(message.metadata_, dict)
                             else {}
                         )
-                        metadata["citation_evidence"] = citation_evidence
+                        if citation_evidence is not None:
+                            metadata["citation_evidence"] = citation_evidence
+                        if extra_metadata:
+                            metadata.update(extra_metadata)
                         updates["metadata_"] = metadata
                     uow.chat_messages.update(message, updates)
 
+                _task_meta = None
+                _task_execution_mode: Any = None
                 if run:
                     _task_ctx: dict = {}
                     _task_repo_meta = getattr(uow, "sac_tasks", None)
@@ -217,8 +263,12 @@ class ChatStreamOutcomeHandler:
                         )
                         if _task_meta is not None and isinstance(_task_meta.context, dict):
                             _task_ctx = _task_meta.context
+                            _task_execution_mode = _task_ctx.get("execution_mode")
+                    _run_meta_existing = getattr(run, "metadata_", None)
                     _run_meta = (
-                        dict(run.metadata_) if isinstance(run.metadata_, dict) else {}
+                        dict(_run_meta_existing)
+                        if isinstance(_run_meta_existing, dict)
+                        else {}
                     )
                     _run_meta["outcome_class"] = _outcome_class(
                         run_values, message_values, _task_ctx
@@ -227,11 +277,11 @@ class ChatStreamOutcomeHandler:
                     run_repository.update(run, run_values)
 
                 task_repository = getattr(uow, "sac_tasks", None)
-                task = (
-                    task_repository.get(prepared.sac_task_id or prepared.run_id)
-                    if task_repository
-                    else None
-                )
+                # Reuse the task already read for the run-outcome context
+                # above; only fetch here when that path did not run.
+                task = _task_meta
+                if task is None and task_repository:
+                    task = task_repository.get(prepared.sac_task_id or prepared.run_id)
                 task_status: TaskStatus | None = None
                 if task and self._status_value(task.status) not in self._TERMINAL_TASK_STATUSES:
                     task_status = {
@@ -251,6 +301,23 @@ class ChatStreamOutcomeHandler:
                                 "total_duration_ms": run_values.get("duration_ms", 0),
                             },
                         )
+
+                # Session event log v1 (shadow): append-only, fail-safe.
+                # ``session_events=None`` is the legacy path (no log write,
+                # byte-identical behaviour); an explicit list — even empty —
+                # opts this settle into the log. The append runs in a
+                # savepoint inside this same transaction, so a log failure
+                # can never roll back the message/run/task outcome above.
+                if session_events is not None:
+                    self._append_session_events_fail_safe(
+                        db,
+                        prepared=prepared,
+                        message_values=message_values,
+                        run_values=run_values,
+                        middle_events=session_events,
+                        uow=uow,
+                        execution_mode=_task_execution_mode,
+                    )
 
                 if run_values.get("status") == ChatStreamStatus.DISCONNECTED:
                     from app.core.audit import log_audit_event
@@ -281,6 +348,278 @@ class ChatStreamOutcomeHandler:
             except Exception as exc:
                 logger.warning("Failed to release active stream slot from Redis: %s", exc)
             db.close()
+
+    # -- session event log v1 (shadow) -------------------------------------
+    def _append_session_events_fail_safe(
+        self,
+        db: Any,
+        *,
+        prepared: "PreparedChatStream",
+        message_values: dict,
+        run_values: dict,
+        middle_events: list[dict[str, Any]],
+        uow: Any,
+        execution_mode: Any = None,
+    ) -> None:
+        """Append this turn's events; never fail the settled chat turn.
+
+        The append runs inside a SAVEPOINT of the outcome transaction
+        (``db.begin_nested()``): if building or writing the log fails, only
+        the savepoint rolls back and the message/run/task outcome committed
+        by the surrounding UnitOfWork is untouched. (Sessions without
+        ``begin_nested`` — test doubles only — fall back to a direct append
+        whose failure is likewise logged and swallowed here.)
+        """
+        try:
+            from sqlalchemy import select
+            from sqlalchemy.orm import Session
+            from app.models.session_event import SessionEvent
+            from app.services.chat.session_events import (
+                missing_session_events, settle_open_tool_calls,
+            )
+
+            existing = []
+            if isinstance(db, Session):
+                with db.begin_nested():
+                    existing = list(db.execute(
+                        select(SessionEvent).where(
+                            SessionEvent.run_id == prepared.run_id,
+                            SessionEvent.schema_version == 2,
+                        ).order_by(SessionEvent.seq)
+                    ).scalars().all())
+            if existing:
+                persisted = [
+                    {"event_type": row.event_type, "payload": row.payload}
+                    for row in existing
+                ]
+                middle_events = [
+                    *middle_events, *settle_open_tool_calls([*persisted, *middle_events])
+                ]
+            events = self._build_turn_session_events(
+                prepared,
+                message_values=message_values,
+                run_values=run_values,
+                middle_events=middle_events,
+                uow=uow,
+                execution_mode=execution_mode,
+            )
+            if existing:
+                events = [
+                    {**event, "schema_version": 2}
+                    for event in missing_session_events(existing, events)
+                ]
+        except Exception as exc:
+            logger.warning(
+                "Skipping session event log (build failed) run_id=%s "
+                "session_id=%s error_type=%s",
+                getattr(prepared, "run_id", None),
+                getattr(prepared, "session_id", None),
+                type(exc).__name__,
+            )
+            return
+        if not events:
+            return
+        try:
+            from app.services.chat.session_events import append_session_events
+
+            begin_nested = getattr(db, "begin_nested", None)
+            if callable(begin_nested):
+                with begin_nested():
+                    append_session_events(
+                        db,
+                        session_id=prepared.session_id,
+                        run_id=prepared.run_id,
+                        events=events,
+                    )
+            else:
+                append_session_events(
+                    db,
+                    session_id=prepared.session_id,
+                    run_id=prepared.run_id,
+                    events=events,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Failed to append session events run_id=%s session_id=%s "
+                "error_type=%s (chat outcome unaffected)",
+                getattr(prepared, "run_id", None),
+                getattr(prepared, "session_id", None),
+                type(exc).__name__,
+            )
+
+    def _build_turn_session_events(
+        self,
+        prepared: "PreparedChatStream",
+        *,
+        message_values: dict,
+        run_values: dict,
+        middle_events: list[dict[str, Any]],
+        uow: Any,
+        execution_mode: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Head (turn.started/message.user/scope) + runner middle + tail.
+
+        User content comes from the already-persisted user message row on
+        this same UnitOfWork session when available, else from the last
+        prepared provider message. When neither cleanly yields content,
+        ``turn.started``/``message.user`` are skipped rather than invented.
+        ``scope.decision`` is written only for a scope-blocked turn (the
+        prepared DTO carries no finer scope detail — see §6 limits).
+        """
+        events: list[dict[str, Any]] = []
+        user_message_id = getattr(prepared, "user_message_id", None)
+        assistant_message_id = getattr(prepared, "assistant_message_id", None)
+
+        user_content: Any = None
+        if user_message_id is not None:
+            try:
+                user_row = uow.chat_messages.get(user_message_id)
+            except Exception:
+                user_row = None
+            if user_row is not None:
+                user_content = getattr(user_row, "content", None)
+        if user_content is None:
+            messages = getattr(prepared, "messages", None) or []
+            if messages:
+                last = messages[-1]
+                if isinstance(last, dict):
+                    user_content = last.get("content")
+                else:
+                    user_content = getattr(last, "content", None)
+        if user_content is not None and user_message_id is not None:
+            events.append(
+                {
+                    "event_type": "turn.started",
+                    "payload": {
+                        "user_message_id": str(user_message_id),
+                        "assistant_message_id": (
+                            str(assistant_message_id)
+                            if assistant_message_id is not None
+                            else None
+                        ),
+                    },
+                }
+            )
+            events.append(
+                {
+                    "event_type": "message.user",
+                    "payload": {
+                        "message_id": str(user_message_id),
+                        "content": str(user_content),
+                    },
+                }
+            )
+
+        if getattr(prepared, "scope_decision", None):
+            events.append({"event_type": "scope.decision", "payload": prepared.scope_decision})
+        elif getattr(prepared, "followup_mode", None) == "scope_blocked":
+            events.append(
+                {
+                    "event_type": "scope.decision",
+                    "payload": {
+                        "policy": getattr(prepared, "chat_mode_policy", None),
+                        "scope": "out",
+                        "blocked": True,
+                        "reason": getattr(prepared, "scope_block_reason", None),
+                    },
+                }
+            )
+
+        middle = [e for e in (middle_events or []) if isinstance(e, dict)]
+        events.extend(middle)
+
+        extra_metadata = message_values.get("extra_metadata")
+        tool_records = (
+            extra_metadata.get("tool_records")
+            if isinstance(extra_metadata, dict)
+            else None
+        )
+        if tool_records and not any(
+            e.get("event_type") == "tool.call" for e in middle
+        ):
+            # Non-runner settle paths (tool records persisted without the
+            # runner's own chronological tool events): synthesise the
+            # call/result pairs from the sanitised records at the tail.
+            for record in tool_records:
+                if not isinstance(record, dict):
+                    continue
+                events.append(
+                    {
+                        "event_type": "tool.call",
+                        "payload": {
+                            "call_id": record.get("call_id"),
+                            "name": record.get("name"),
+                            "args": record.get("args") or {},
+                        },
+                    }
+                )
+                events.append(
+                    {
+                        "event_type": "tool.result",
+                        "payload": {
+                            "call_id": record.get("call_id"),
+                            "name": record.get("name"),
+                            "status": record.get("status"),
+                            "result_summary": record.get("result_summary"),
+                        },
+                    }
+                )
+
+        tool_records_count = (
+            len(tool_records)
+            if isinstance(tool_records, list) and tool_records
+            else sum(
+                1 for e in middle if e.get("event_type") == "tool.result"
+            )
+        )
+        assistant_payload: dict[str, Any] = {
+            "message_id": (
+                str(assistant_message_id)
+                if assistant_message_id is not None
+                else None
+            ),
+            "tool_records_count": tool_records_count,
+        }
+        if isinstance(middle_events, list) and any(
+            e.get("event_type") == "loop.model_request" for e in middle
+        ):
+            assistant_payload["content"] = message_values.get("content") or ""
+            assistant_payload["citations"] = message_values.get("citation_evidence") or []
+        if execution_mode:
+            assistant_payload["execution_mode"] = str(execution_mode)
+        events.append(
+            {"event_type": "message.assistant", "payload": assistant_payload}
+        )
+
+        status_str = self._status_value(run_values.get("status"))
+        if status_str == ChatStreamStatus.DISCONNECTED.value and (
+            run_values.get("error_code") == "cancelled"
+        ):
+            status_str = "cancelled"
+        finished_payload: dict[str, Any] = {"status": status_str}
+        try:
+            run = uow.chat_stream_runs.get(prepared.run_id)
+            run_metadata = getattr(run, "metadata_", None)
+            if isinstance(run_metadata, dict):
+                for key in ("execution_mode", "fallback_reason"):
+                    if run_metadata.get(key):
+                        finished_payload[key] = run_metadata[key]
+        except (AttributeError, KeyError):
+            pass
+        if "prompt_tokens" in message_values:
+            finished_payload["prompt_tokens"] = message_values.get(
+                "prompt_tokens"
+            )
+        if "completion_tokens" in message_values:
+            finished_payload["completion_tokens"] = message_values.get(
+                "completion_tokens"
+            )
+        if run_values.get("duration_ms") is not None:
+            finished_payload["duration_ms"] = run_values.get("duration_ms")
+        events.append(
+            {"event_type": "turn.finished", "payload": finished_payload}
+        )
+        return events
 
     _TERMINAL_RUN_STATUSES = frozenset(
         {

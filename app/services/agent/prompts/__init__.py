@@ -25,6 +25,9 @@ _ALLOWED_PROMPTS = frozenset({
     "compose_system.txt",
     "direct_rag_fallback_system.txt",
     "facet_plan_system.txt",
+    "followup_classify_system.txt",
+    "history_compaction_system.txt",
+    "history_meta_system.txt",
     "finalizer_compute_system.txt",
     "finalizer_discipline.txt",
     "finalizer_history.txt",
@@ -32,6 +35,7 @@ _ALLOWED_PROMPTS = frozenset({
     "finalizer_system.txt",
     "memory_consolidator_system.txt",
     "planner_system.txt",
+    "scope_classify_system.txt",
     "verify_facet_system.txt",
 })
 

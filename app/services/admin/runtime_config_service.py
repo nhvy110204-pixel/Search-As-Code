@@ -29,6 +29,10 @@ RUNTIME_FLAG_KEYS: dict[str, tuple[str, str]] = {
     "AGENT_CAPABILITY_ROUTING_ENABLED": ("agent_capability_routing_enabled", "bool"),
     "SANDBOX_APPROVAL_ENABLED": ("sandbox_approval_enabled", "bool"),
     "CITATION_MODE_DEFAULT": ("citation_mode_default", "citation_mode"),
+    "HISTORY_FOLLOWUP_ENABLED": ("history_followup_enabled", "bool"),
+    "HISTORY_FOLLOWUP_REWRITE_ENABLED": ("history_followup_rewrite_enabled", "bool"),
+    "HISTORY_FOLLOWUP_META_ENABLED": ("history_followup_meta_enabled", "bool"),
+    "HISTORY_COMPACTION_LLM_ENABLED": ("history_compaction_llm_enabled", "bool"),
 }
 
 _local_cache_values: dict[str, Any] | None = None
@@ -50,6 +54,16 @@ def _env_defaults() -> dict[str, Any]:
         ),
         "SANDBOX_APPROVAL_ENABLED": bool(getattr(settings, "SANDBOX_APPROVAL_ENABLED", False)),
         "CITATION_MODE_DEFAULT": citation_default,
+        "HISTORY_FOLLOWUP_ENABLED": bool(getattr(settings, "HISTORY_FOLLOWUP_ENABLED", True)),
+        "HISTORY_FOLLOWUP_REWRITE_ENABLED": bool(
+            getattr(settings, "HISTORY_FOLLOWUP_REWRITE_ENABLED", True)
+        ),
+        "HISTORY_FOLLOWUP_META_ENABLED": bool(
+            getattr(settings, "HISTORY_FOLLOWUP_META_ENABLED", True)
+        ),
+        "HISTORY_COMPACTION_LLM_ENABLED": bool(
+            getattr(settings, "HISTORY_COMPACTION_LLM_ENABLED", True)
+        ),
     }
 
 
@@ -186,6 +200,10 @@ class RuntimeConfigService:
             agent_capability_routing_enabled=effective["AGENT_CAPABILITY_ROUTING_ENABLED"],
             sandbox_approval_enabled=effective["SANDBOX_APPROVAL_ENABLED"],
             citation_mode_default=effective["CITATION_MODE_DEFAULT"],
+            history_followup_enabled=effective["HISTORY_FOLLOWUP_ENABLED"],
+            history_followup_rewrite_enabled=effective["HISTORY_FOLLOWUP_REWRITE_ENABLED"],
+            history_followup_meta_enabled=effective["HISTORY_FOLLOWUP_META_ENABLED"],
+            history_compaction_llm_enabled=effective["HISTORY_COMPACTION_LLM_ENABLED"],
             sources=sources,
             updated_at=latest_updated_at,
         )

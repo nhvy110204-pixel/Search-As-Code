@@ -227,13 +227,18 @@ def test_list_commands_shape():
         "goal", "browser", "debug", "terminal",
     ]
     for entry in payload["commands"]:
-        assert set(entry) == {"id", "label", "detail", "available", "mode"}
+        assert set(entry) == {"id", "label", "detail", "available", "mode", "applicable_modes"}
         assert entry["available"] is True
         assert entry["label"] and entry["detail"]
     for entry in payload["unavailable"]:
-        assert set(entry) == {"id", "label", "detail", "available", "mode"}
+        assert set(entry) == {"id", "label", "detail", "available", "mode", "applicable_modes"}
         assert entry["available"] is False
         assert "beta" in entry["detail"].lower()
+    by_id = {c["id"]: c for c in payload["commands"]}
+    assert by_id["explain"]["applicable_modes"] == ["normal", "plan"]
+    assert by_id["table"]["applicable_modes"] is None
+    assert by_id["sac"]["applicable_modes"] == []
+    assert by_id["plan"]["applicable_modes"] == ["normal", "chat", "sac"]
 
 
 # --------------------------------------------------------------------- DTO
@@ -394,6 +399,18 @@ def test_resolve_commands_registry_order_dedupe_and_skip_unavailable():
     joined = merge_command_instructions(defs)
     assert joined.index("Liệt kê mọi điều khoản") < joined.index("Trả lời chủ yếu dạng bảng")
     assert merge_command_citation_mode(defs) == "verified"
+
+
+def test_resolve_commands_filters_by_mode():
+    # Chat (Thường/free loop): verified commands and /sac drop, the
+    # formatting-only /table and the mode-switching /plan stay.
+    assert [d.id for d in resolve_commands(["explain", "find", "table", "plan", "sac"], "chat")] == ["table", "plan"]
+    # Tài liệu (normal): verified commands run; /sac never resolves by slash.
+    assert [d.id for d in resolve_commands(["explain", "table", "plan", "sac"], "normal")] == ["explain", "table", "plan"]
+    # Already in Plan: /plan itself drops, verified commands stay.
+    assert [d.id for d in resolve_commands(["explain", "plan"], "plan")] == ["explain"]
+    # Legacy callers without a mode keep unfiltered behaviour (incl. sac).
+    assert [d.id for d in resolve_commands(["sac", "explain"])] == ["explain", "sac"]
 
 
 def test_merge_citation_mode_strongest_wins():

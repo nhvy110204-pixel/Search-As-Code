@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 def _legacy_normal_definition() -> ModeDefinition:
     return ModeDefinition(
         id=AgentMode.NORMAL,
-        display_name="Normal",
-        description="Default grounded chat loop (search-as-code / facet pipeline).",
+        display_name="Tài liệu",
+        description="Grounded document QA (search-as-code / facet pipeline) with citations.",
         stages=(
             "planner",
             "reasoner",
@@ -69,8 +69,8 @@ def _sac_definition() -> ModeDefinition:
 def _normal_definition() -> ModeDefinition:
     return ModeDefinition(
         id=AgentMode.NORMAL,
-        display_name="Normal",
-        description="Default grounded QA pipeline (facet pipeline; no code execution).",
+        display_name="Tài liệu",
+        description="Grounded document QA pipeline (facet pipeline; answers cite project documents; no code execution).",
         stages=(
             "planner",
             "finalizer",
@@ -92,6 +92,31 @@ def _normal_definition() -> ModeDefinition:
         loop_strategy=LoopStrategy.SIMPLE_PIPELINE,
         budget_profile=BudgetProfile(),
         approval_gates=(),
+        memory_profile="default",
+        fallback_route="direct_rag_fallback",
+    )
+
+
+def _chat_definition() -> ModeDefinition:
+    """Thường mode (free loop): one append-only conversation, no planner
+    or facet/citation stages. The model itself decides tool use per round
+    (a round without tool calls finishes the turn); mounted tools are
+    derived from the mount policy at run start and frozen for the turn
+    (ToolStep), so ``tools_used`` stays empty here by design — see
+    ``docs/normal-free-loop-pattern.md`` §3.
+    """
+    return ModeDefinition(
+        id=AgentMode.CHAT,
+        display_name="Thường",
+        description="Trò chuyện thường: vòng lặp tự do, model tự quyết gọi công cụ hay trả lời.",
+        stages=("model_loop",),
+        tools_used=(),
+        loop_strategy=LoopStrategy.FREE_LOOP,
+        budget_profile=BudgetProfile(
+            max_turns=8,
+            tool_call_budget_per_run=10,
+        ),
+        approval_gates=("ask_user",),
         memory_profile="default",
         fallback_route="direct_rag_fallback",
     )
@@ -181,6 +206,7 @@ class ModeRegistry:
 def build_default_mode_registry(enabled_modes: Iterable[str] | None = None) -> ModeRegistry:
     registry = ModeRegistry(enabled_modes)
     registry.register("normal", _normal_definition)
+    registry.register("chat", _chat_definition)
     registry.register("plan", _plan_definition)
     registry.register("sac", _sac_definition)
     return registry

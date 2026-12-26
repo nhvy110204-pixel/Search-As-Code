@@ -169,7 +169,9 @@ class Settings(BaseSettings):
     # Default citation mode when the client sends none. Verified mode keeps
     # the LLM citation-verify/retry loop on; "off" is an explicit opt-out.
     CITATION_MODE_DEFAULT: str = "verified"
-    AGENT_MODES_ENABLED: list[str] = ["normal", "plan", "sac"]
+    # "sac" is deliberately absent: hidden from the UI by default, opt back
+    # in by adding it here for deployments that run the sandbox runner.
+    AGENT_MODES_ENABLED: list[str] = ["normal", "plan", "chat"]
     AGENT_DEFAULT_MODE: str = "normal"
     # Capability routing selects per-run tool/mode capabilities; off by default.
     AGENT_CAPABILITY_ROUTING_ENABLED: bool = False
@@ -241,9 +243,39 @@ class Settings(BaseSettings):
     MEMORY_SPILL_READ_MAX_CHARS: int = 8000
     # Hard token ceiling for build_working_memory() output (whole emit).
     WORKING_MEMORY_MAX_TOKENS: int = 8000
-    # Above this, preparer compresses older history deterministically
-    # instead of dropping it (see ChatStreamPreparer.build_conversation_context).
+    # Legacy ceiling for the compaction trigger: effective trigger is
+    # min(derived window budget, this) — never later than the historic
+    # fixed threshold, earlier only for small-window models.
     HISTORY_SUMMARY_TRIGGER_TOKENS: int = 12000
+    # Window-relative history budget (DeepTutor-style): derived trigger =
+    # min(max(256, effective_window * HISTORY_BUDGET_RATIO),
+    #     HISTORY_PLAN_MAX_TOKENS, HISTORY_SUMMARY_TRIGGER_TOKENS).
+    HISTORY_BUDGET_RATIO: float = 0.35
+    HISTORY_PLAN_MAX_TOKENS: int = 14000
+    # --- Follow-up / meta-question handling (hybrid history assembly) ---
+    # The routed model itself classifies every history-bearing turn
+    # (meta/rewrite/direct); the first turn of a session never pays for it.
+    HISTORY_FOLLOWUP_ENABLED: bool = True
+    HISTORY_FOLLOWUP_REWRITE_ENABLED: bool = True
+    HISTORY_FOLLOWUP_META_ENABLED: bool = True
+    HISTORY_FOLLOWUP_TIMEOUT_SECONDS: float = 15.0
+    HISTORY_FOLLOWUP_MAX_HISTORY_CHARS: int = 12000
+    # Scope gate for mode Thường (chat): blocks turns outside the project's
+    # document/topic scope before the free loop; see services/chat/scope_gate.py.
+    HISTORY_SCOPE_GATE_ENABLED: bool = True
+    HISTORY_SCOPE_TIMEOUT_SECONDS: float = 10.0
+    # LLM structured compaction checkpoint above the trigger token count
+    # (persisted on the session row's metadata_, extractive fallback).
+    HISTORY_COMPACTION_LLM_ENABLED: bool = True
+    HISTORY_COMPACTION_MAX_CHARS: int = 8000
+    HISTORY_COMPACTION_PROMPT_VERSION: str = "v1"
+    HISTORY_COMPACTION_TIMEOUT_SECONDS: float = 30.0
+    HISTORY_COMPACTION_MAX_OUTPUT_TOKENS: int = 1800
+    # Pha 2 (compaction-checkpoint prod plan): off = legacy metadata_ store;
+    # on = chat_history_checkpoints table with legacy dual-read/migrate-on-read.
+    HISTORY_CHECKPOINT_TABLE_ENABLED: bool = False
+    SESSION_EVENT_REALTIME_ENABLED: bool = True
+    HISTORY_EVENT_PROJECTOR_ENABLED: bool = False
     # Per-layer recall budgets (PlanPhase injection).
     MEMORY_L1_MAX_TOKENS: int = 800
     MEMORY_L2_MAX_TOKENS: int = 1200

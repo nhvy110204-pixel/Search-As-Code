@@ -338,6 +338,95 @@ def _replayable_tool_pairs(state: dict[str, Any]) -> list[Any]:
     return replay
 
 
+def _wire_name(registry: AgentToolRegistry | None, canonical_name: str) -> str:
+    definition = registry.get(canonical_name) if registry is not None else None
+    if definition is not None:
+        return definition.wire_name
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(canonical_name or ""))
+
+
+def project_tool_history(
+    history: list[dict[str, Any]] | None,
+    *,
+    registry: AgentToolRegistry | None = None,
+    native_supported: bool = True,
+) -> list[Any]:
+    """Project persisted history entries into LangChain messages (MVP).
+
+    Assistant entries carrying ``tool_records`` (written at turn end by the
+    free loop, see ``AgentLoopRunner._run_free_loop``) are rebuilt as an
+    ``AIMessage`` with ``tool_calls`` immediately followed by one
+    ``ToolMessage`` per record — but only when the current route supports
+    native tool-calling. On routes without native tools the tool half is
+    dropped entirely (the assistant text itself still projects), because
+    providers there cannot consume tool-call/tool-result pairs; this
+    mirrors the JSON-fallback path, which never replays pairs either.
+    Entries without records project exactly as plain role/content pairs.
+    Entries flagged ``_interrupted`` (the nearest FAILED/CANCELLED
+    assistant anchor attached by the preparer for chat turns) project
+    exactly like ordinary entries: their stored partial text and any
+    stored tool pairs are replayed as-is, and no tool is ever re-run.
+    """
+    projected: list[Any] = []
+    for entry in history or []:
+        if not isinstance(entry, dict):
+            continue
+        role = str(entry.get("role") or "").strip().lower()
+        content = str(entry.get("content") or "")
+        if role == "system":
+            projected.append(SystemMessage(content=content))
+        elif role == "user":
+            projected.append(HumanMessage(content=content))
+        elif role == "assistant":
+            records = entry.get("tool_records")
+            usable = (
+                native_supported
+                and isinstance(records, list)
+                and any(
+                    isinstance(record, dict)
+                    and str(record.get("call_id") or "").strip()
+                    and str(record.get("name") or "").strip()
+                    for record in records
+                )
+            )
+            if not usable:
+                projected.append(AIMessage(content=content))
+                continue
+            tool_calls: list[dict[str, Any]] = []
+            tool_messages: list[ToolMessage] = []
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                call_id = str(record.get("call_id") or "").strip()
+                name = str(record.get("name") or "").strip()
+                if not call_id or not name:
+                    continue
+                args = record.get("args") if isinstance(record.get("args"), dict) else {}
+                wire = _wire_name(registry, name)
+                tool_calls.append(
+                    {"name": wire, "args": args, "id": call_id, "type": "tool_call"}
+                )
+                tool_messages.append(
+                    ToolMessage(
+                        # Mirrors the 4000-char storage cap
+                        # (_TOOL_RECORD_RESULT_MAX_CHARS in loop.py).
+                        content=str(record.get("result_summary") or "")[:4000],
+                        tool_call_id=call_id,
+                        name=wire,
+                        additional_kwargs={
+                            "tool_call_args": args,
+                            "native_tool_call": True,
+                        },
+                    )
+                )
+            if tool_calls:
+                projected.append(AIMessage(content=content, tool_calls=tool_calls))
+                projected.extend(tool_messages)
+            else:
+                projected.append(AIMessage(content=content))
+    return projected
+
+
 def _finish(state: dict[str, Any], message: str, *, tool_result: Any = None) -> dict[str, Any]:
     artifact_error = state.get("retrieval_artifact_error")
     return {
@@ -651,5 +740,6 @@ async def run_tool_calling_turn(
 __all__ = [
     "gateway_supports_native_tool_calling",
     "parse_json_action",
+    "project_tool_history",
     "run_tool_calling_turn",
 ]

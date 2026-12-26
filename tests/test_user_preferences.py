@@ -111,11 +111,13 @@ def test_get_preferences_shape_and_gates():
     assert commands["goal"]["available"] is False
     assert commands["goal"]["enabled"] is False
 
-    # Modes: exactly the three AgentMode rows; Normal and Plan usable
-    # (Plan ships with its review gate), Deep Research still beta.
+    # Modes: one row per AgentMode; Tài liệu/Thường/Plan usable,
+    # SaC off by default (opt-in via AGENT_MODES_ENABLED), Deep Research beta.
     assert payload["modes"] == [
-        {"id": "normal", "label": "Normal", "available": True, "enabled": True},
+        {"id": "normal", "label": "Tài liệu", "available": True, "enabled": True},
+        {"id": "chat", "label": "Thường", "available": True, "enabled": True},
         {"id": "plan", "label": "Plan", "available": True, "enabled": True},
+        {"id": "sac", "label": "SaC", "available": False, "enabled": False},
         {
             "id": "deep_research",
             "label": "Deep Research",

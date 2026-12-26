@@ -24,14 +24,18 @@ _PINS = {
     "compose_discipline.txt": (1995, "ffe0cfce56bb062743cae2a0849ec9c2a63114bf882f7b670c6b4bf6dada438a"),
     "compose_system.txt": (321, "2cbfe643337c1d1ee529225ea9e5cb0ccd84dd70486be24f71b95208390d7656"),
     "direct_rag_fallback_system.txt": (497, "c1425d5a8bc02763da3f241ee4733c3b73b5042c4faecda2815728de1cc15fd0"),
-    "facet_plan_system.txt": (1588, "9c778ceff56b764ddae1e58c6ce584a6d254ba2e6c26f31217fd23e90ae547ab"),
+    "facet_plan_system.txt": (2708, "d7896ceb6a663dba1b84ce048ae1e3f9eb178d12712f6233bb714b3c51f64888"),
+    "followup_classify_system.txt": (1466, "c93e27a88b0419c2de2394b9e45468b9f8317f94672551548341e648b0c61a55"),
+    "history_compaction_system.txt": (1259, "f2be720613621a7d14a825a25fc3d1fe6a55302dbd016244c96caeadbf71d5c7"),
+    "history_meta_system.txt": (1281, "a996ac7a23ab3d9ee091ee2267f69a5127864f7132ecd426a5ea48b6d4e09697"),
     "finalizer_compute_system.txt": (384, "b01ba0d4e86c5bf7d5de0f36db07d2950c1517d1b43f05179c717b682539f813"),
     "finalizer_discipline.txt": (3572, "9637f86d7c9130afcb75dd9113aef8688aff9b2bb74b735a3056d7a982ef8896"),
-    "finalizer_history.txt": (337, "7979448119c64581b850fe18349d05653f9e37da11686262383a3ccec8baea62"),
+    "finalizer_history.txt": (666, "092691ed71b74f4ba43d22ab3b6e592ba0a968f46b53a2ef00dbccbbb11288ad"),
     "finalizer_repair_system.txt": (2563, "d550488837ae55f3b018222f73eb6caeee18d3546c8cffd605809b10288fdb83"),
     "finalizer_system.txt": (2675, "a08fd72af52a3ffbda9c6dd727f43cbbedee6b95867e2f7a90c3349005ea442c"),
     "memory_consolidator_system.txt": (1623, "09989ae7a870469da54a276507363c3e7dda16a21b1a8f825083d65e36b51f00"),
     "planner_system.txt": (12404, "14ab3437ab02e372d3b92a9373e05dea1842eb5cea3838d208c79e49b1fe9b80"),
+    "scope_classify_system.txt": (1997, "e737f0519a9f6bb8ae696e4f46d3dc014d0c2823cb84907e8ac6c0466eed94c2"),
     "verify_facet_system.txt": (587, "002bc5e8e63c2664ebd30470dd9089fa7136dc1e2893e6364c7e0085e2861b9e"),
 }
 
@@ -48,7 +52,25 @@ _KEY_SUBSTRINGS = {
     ],
     "finalizer_history.txt": [
         "For a request to translate, rephrase, or simplify the prior assistant answer,",
-        "For factual follow-ups, answer only from the retrieved evidence below.\n",
+        "Questions about the conversation itself",
+        "must be answered from the Prior conversation block above, never from retrieved documents",
+        "For factual follow-ups, answer only from the retrieved evidence below.",
+    ],
+    "followup_classify_system.txt": [
+        '"mode": "meta|rewrite|direct"',
+        "rewritten_query",
+    ],
+    "scope_classify_system.txt": [
+        '"scope": "in|out|meta"',
+        "creative work ON the documents",
+    ],
+    "history_meta_system.txt": [
+        "using ONLY the prior conversation below",
+        "keep their original citation markers verbatim",
+    ],
+    "history_compaction_system.txt": [
+        "## Key Facts and Citations",
+        "## Recent Turn Pointer",
     ],
     "finalizer_discipline.txt": [
         "Completeness: Before drafting, split every compound question",
@@ -144,7 +166,7 @@ def test_compose_system_keeps_trailing_space():
 
 def test_facet_plan_render_substitutes_max_facets():
     rendered = render_prompt("facet_plan_system.txt", max_facets=7)
-    assert "at most 7; use one facet for a single-detail question." in rendered
+    assert "at most 7; use one facet for a single-detail question;" in rendered
     assert "$max_facets" not in rendered
     assert '{"facets": [{"text": "...", "group_id": "..."}, "..."]}. ' in rendered
     # Rendered form equals the template with "$max_facets" (9 chars)

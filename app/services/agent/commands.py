@@ -28,6 +28,10 @@ class CommandDefinition:
     exhaustive: bool = False
     mode: str | None = None
     available: bool = True
+    #: Modes in which the command's effect actually runs. ``None`` = every
+    #: mode; an empty tuple hides the command everywhere (e.g. ``sac``,
+    #: kept only so the id still resolves for direct API callers).
+    applicable_modes: tuple[str, ...] | None = None
 
 
 _BETA_DETAIL = "Sẽ có trong bản beta — chưa có lệnh này"
@@ -43,6 +47,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
             "Mỗi ý một câu kèm trích dẫn."
         ),
         citation_mode="verified",
+        applicable_modes=("normal", "plan"),
     ),
     "compare": CommandDefinition(
         id="compare",
@@ -55,6 +60,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
             "trích dẫn của cả hai văn bản đã nêu."
         ),
         citation_mode="verified",
+        applicable_modes=("normal", "plan"),
     ),
     "find": CommandDefinition(
         id="find",
@@ -67,6 +73,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         ),
         citation_mode="verified",
         exhaustive=True,
+        applicable_modes=("normal", "plan"),
     ),
     "table": CommandDefinition(
         id="table",
@@ -86,6 +93,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         instruction="",
         mode="sac",
         available=True,
+        applicable_modes=(),
     ),
     "goal": CommandDefinition(
         id="goal", label="Goal", detail=_BETA_DETAIL, available=False,
@@ -96,6 +104,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         detail="Lập kế hoạch trước, chờ bạn duyệt rồi mới thực thi.",
         mode="plan",
         available=True,
+        applicable_modes=("normal", "chat", "sac"),
     ),
     "browser": CommandDefinition(
         id="browser", label="Browser", detail=_BETA_DETAIL, available=False,
@@ -116,12 +125,28 @@ def resolve_command(command_id: str | None) -> CommandDefinition | None:
     return COMMAND_REGISTRY.get(command_id.strip().lower())
 
 
-def resolve_commands(command_ids) -> list[CommandDefinition]:
+def command_applicable(definition: CommandDefinition, mode_id: str | None) -> bool:
+    """Whether ``definition``'s effect runs under ``mode_id``.
+
+    ``mode_id=None`` keeps legacy behaviour (no filtering) for callers that
+    do not carry a mode; an empty ``applicable_modes`` hides the command in
+    every mode (``sac`` — reachable only via a direct ``mode`` field).
+    """
+    if mode_id is None:
+        return True
+    if definition.applicable_modes is None:
+        return True
+    return str(mode_id).strip().lower() in definition.applicable_modes
+
+
+def resolve_commands(command_ids, mode_id: str | None = None) -> list[CommandDefinition]:
     """Resolve several command ids for one turn, in registry order.
 
     Only available commands participate; unknown/unavailable/duplicate
     ids are dropped. Registry order (not client order) decides template
     stacking order, so merges are deterministic for a given id set.
+    When ``mode_id`` is given, commands not applicable to that mode are
+    dropped too (defence in depth behind the frontend popup filtering).
     """
     if not command_ids:
         return []
@@ -133,7 +158,9 @@ def resolve_commands(command_ids) -> list[CommandDefinition]:
     return [
         definition
         for definition in COMMAND_REGISTRY.values()
-        if definition.id in wanted and definition.available
+        if definition.id in wanted
+        and definition.available
+        and command_applicable(definition, mode_id)
     ]
 
 
@@ -183,6 +210,11 @@ def _public_entry(definition: CommandDefinition) -> dict[str, object]:
         "detail": definition.detail,
         "mode": definition.mode,
         "available": definition.available,
+        "applicable_modes": (
+            list(definition.applicable_modes)
+            if definition.applicable_modes is not None
+            else None
+        ),
     }
 
 

@@ -12,9 +12,11 @@ from .session_input import SessionInput
 from .document import Document, DocumentChunk, DocumentStatus
 from .document_chunk_link import DocumentChunkLink
 from .chat_session import ChatSession
+from .chat_history_checkpoint import ChatHistoryCheckpoint
 from .chat_message import ChatMessage, MessageRole, MessageStatus
 from .chat_stream_run import ChatStreamRun, ChatStreamStatus
 from .chat_stream_event import ChatStreamEvent
+from .session_event import SessionEvent
 from .message_feedback import MessageFeedback
 from .sac_task import SACTask, TaskStatus
 from .sdk_operation import SDKOperation
@@ -44,12 +46,14 @@ __all__ = [
     "DocumentChunkLink",
     "DocumentStatus",
     "ChatSession",
+    "ChatHistoryCheckpoint",
     "ChatMessage",
     "MessageRole",
     "MessageStatus",
     "ChatStreamRun",
     "ChatStreamStatus",
     "ChatStreamEvent",
+    "SessionEvent",
     "MessageFeedback",
     "SACTask",
     "TaskStatus",

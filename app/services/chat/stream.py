@@ -113,19 +113,24 @@ def _user_turn_preferences(user: Any) -> dict[str, Any]:
     return preferences_from_user(user)
 
 
-def _resolve_turn_commands(command_ids, disabled_commands=()) -> list:
+def _resolve_turn_commands(command_ids, disabled_commands=(), mode_id=None) -> list:
     """Resolve command ids, dropping any the user disabled in settings.
 
     A disabled command behaves exactly like an unknown/unavailable id:
     it contributes no instruction, no citation hint and no exhaustive
-    flag to the turn.
+    flag to the turn. Commands not applicable to the turn's mode are
+    dropped the same way (defence in depth behind popup filtering).
     """
     disabled = {
         str(cid).strip().lower()
         for cid in (disabled_commands or ())
         if isinstance(cid, str) and cid.strip()
     }
-    return [d for d in resolve_commands(command_ids) if d.id not in disabled]
+    return [
+        d
+        for d in resolve_commands(command_ids, mode_id)
+        if d.id not in disabled
+    ]
 
 
 def _resolve_citation_mode(requested: str | None, command=None, user_default=None) -> str:
@@ -178,7 +183,9 @@ def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
         (
             item
             for item in reversed(history)
-            if isinstance(item, dict) and item.get("role") == "assistant"
+            if isinstance(item, dict)
+            and item.get("role") == "assistant"
+            and not item.get("_interrupted")
         ),
         None,
     )
@@ -218,6 +225,40 @@ def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
     for evidence_index, hit in evidence_by_index.items():
         indexed_hits[evidence_index - 1] = hit
     return indexed_hits
+
+
+def _meta_prior_evidence(
+    history: list[dict[str, Any]], answer: str
+) -> list[dict[str, Any]]:
+    """Prior citation records whose markers survive verbatim in a meta answer.
+
+    Restating prior factual content keeps its original markers; attaching
+    the matching prior records (same evidence indexes) preserves the
+    marker->source mapping for later follow-ups. No new markers are made.
+    """
+    markers = {int(m) for m in re.findall(r"\[(\d+)\]", answer or "")}
+    if not markers:
+        return []
+    latest_assistant = next(
+        (
+            item
+            for item in reversed(history)
+            if isinstance(item, dict)
+            and item.get("role") == "assistant"
+            and not item.get("_interrupted")
+        ),
+        None,
+    )
+    if latest_assistant is None:
+        return []
+    citations = latest_assistant.get("citations")
+    if not isinstance(citations, list):
+        return []
+    return [
+        record
+        for record in citations
+        if isinstance(record, dict) and record.get("evidence_index") in markers
+    ]
 
 
 def _is_recoverable_fallback_error(exc: Exception) -> bool:
@@ -590,28 +631,251 @@ class ChatStreamService:
 
         effective_key_id = self._resolve_session_llm_key(user.id, chat_session, payload.llm_key_id)
 
+        # --- Conversation assembly + follow-up/meta classification ---
+        # History is assembled once, BEFORE the semantic-cache lookup, so a
+        # rewritten follow-up caches under its standalone query and a meta
+        # turn never touches the cache. Every turn that already has an
+        # assistant reply is model-classified (no keyword gate, mirroring
+        # the reference loops where the model sees history and decides);
+        # a first turn has nothing to depend on and skips the call.
+        from app.services.admin.runtime_config_service import get_runtime_bool
+        from app.services.chat.followup import classify_followup, should_classify
+        from app.services.llm.gateway import get_llm_gateway
+
+        _llm_resolved: dict[str, Any] = {}
+
+        async def _resolve_llm_for_followup() -> tuple[dict[str, Any], dict[str, Any] | None]:
+            if "resolved" not in _llm_resolved:
+                def _resolve():
+                    _db = self.session_factory()
+                    try:
+                        with UnitOfWork(_db, read_only=True) as _uow:
+                            return resolve_user_llm_config(_uow, user.id, effective_key_id)
+                    finally:
+                        _db.close()
+
+                _llm_resolved["resolved"] = await asyncio.to_thread(_resolve)
+            _resolved = _llm_resolved["resolved"]
+            return dict(_resolved.api_keys or {}), _resolved.personal_config
+
+        async def _followup_complete(
+            _messages: list[dict[str, str]],
+            *,
+            caller: str,
+            max_tokens: int,
+            timeout_value: float,
+        ) -> str:
+            _keys, _personal = await _resolve_llm_for_followup()
+
+            async def _call() -> str:
+                _result = await get_llm_gateway().complete_once(
+                    _messages,
+                    user_llm_config=_personal,
+                    legacy_api_keys=_keys,
+                    reasoning_effort=(_personal or {}).get("reasoning_effort"),
+                    caller=caller,
+                    max_tokens=max_tokens,
+                    temperature=0,
+                )
+                return str(_result.content or "")
+
+            return await asyncio.wait_for(_call(), timeout=timeout_value)
+
+        async def _compaction_summarize(system: str, human: str) -> str:
+            return await _followup_complete(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": human},
+                ],
+                caller="chat.history_compaction",
+                max_tokens=int(getattr(settings, "HISTORY_COMPACTION_MAX_OUTPUT_TOKENS", 1800) or 1800),
+                timeout_value=float(getattr(settings, "HISTORY_COMPACTION_TIMEOUT_SECONDS", 30.0) or 30.0),
+            )
+
+        messages, conversation_history = await self.preparer.build_conversation_context_async(
+            payload.session_id,
+            content,
+            payload.parent_id,
+            llm_summarize=(
+                _compaction_summarize
+                if get_runtime_bool("HISTORY_COMPACTION_LLM_ENABLED", True)
+                else None
+            ),
+            # Mode Thường only: splice the nearest interrupted assistant
+            # into history_context for the free-loop projector. Every
+            # other mode keeps the COMPLETED-only history (and the
+            # provider messages are never touched by the anchor).
+            include_interrupted_assistant_anchor=(requested_mode == "chat"),
+        )
+        if requested_mode == "chat" and get_runtime_bool(
+            "HISTORY_EVENT_PROJECTOR_ENABLED", False
+        ):
+            # Shadow only. Never replace the grounded path or live prompt on a
+            # partial event history.
+            try:
+                from app.services.chat.event_projector import shadow_compare
+                with self.db.begin_nested():
+                    branch = self.preparer._load_branch_history(payload.session_id, payload.parent_id)
+                    projection_status = shadow_compare(self.db, payload.session_id, branch)
+                logger.info(
+                    "history event projection session_id=%s status=%s",
+                    payload.session_id, projection_status,
+                )
+            except Exception:
+                logger.warning("History event shadow comparison failed", exc_info=True)
+
+        _followup_mode: str | None = None
+        _followup_rewritten: str | None = None
+        effective_query = content
+        # Mode Thường (chat/free loop) sees history as real messages and
+        # decides itself — no classifier call and no semantic cache for
+        # that mode (docs/normal-free-loop-pattern.md §3.1).
+        if (
+            requested_mode != "chat"
+            and get_runtime_bool("HISTORY_FOLLOWUP_ENABLED", True)
+            and should_classify(content, conversation_history)
+        ):
+            async def _classify_complete(_msgs: list[dict[str, str]]) -> str:
+                return await _followup_complete(
+                    _msgs,
+                    caller="chat.followup_classify",
+                    max_tokens=300,
+                    timeout_value=float(
+                        getattr(settings, "HISTORY_FOLLOWUP_TIMEOUT_SECONDS", 15.0) or 15.0
+                    ),
+                )
+
+            _decision = await classify_followup(
+                content=content,
+                history=conversation_history,
+                complete_fn=_classify_complete,
+            )
+            if _decision.mode == "meta" and get_runtime_bool(
+                "HISTORY_FOLLOWUP_META_ENABLED", True
+            ):
+                _followup_mode = "meta"
+            elif (
+                _decision.mode == "rewrite"
+                and _decision.rewritten_query
+                and get_runtime_bool("HISTORY_FOLLOWUP_REWRITE_ENABLED", True)
+            ):
+                _followup_mode = "rewrite"
+                _followup_rewritten = _decision.rewritten_query
+                effective_query = _decision.rewritten_query
+                if messages:
+                    messages[-1] = {**messages[-1], "content": _followup_rewritten}
+            logger.info(
+                "followup classification session_id=%s mode=%s rewritten_query=%s",
+                payload.session_id,
+                _followup_mode or "direct",
+                _followup_rewritten,
+            )
+
+        # --- Scope gate (mode Thường / chat only) ---
+        # The free loop has no facet planner to keep it on-topic, so the
+        # per-project policy (projects.settings["chat_mode_policy"]) bounds
+        # it here, before the semantic-cache lookup: one small classifier
+        # call (scope_gate) unless the policy/setting already decides
+        # (open/off/gate-disabled never call the classifier). A blocked
+        # turn is marked like a meta turn (followup_mode="scope_blocked")
+        # and answered with a fixed refusal in _stream_events_inner.
+        # ``project`` was loaded above on this same (main) thread/session.
+        _scope_block_reason: str | None = None
+        _scope_event: dict[str, Any] | None = None
+        _chat_mode_policy: str | None = None
+        if requested_mode == "chat":
+            from app.services.chat.scope_gate import gate_for_turn, resolve_chat_mode_policy
+
+            _chat_mode_policy = resolve_chat_mode_policy(project)
+
+            async def _scope_complete(_msgs: list[dict[str, str]]) -> str:
+                return await _followup_complete(
+                    _msgs,
+                    caller="chat.scope_classify",
+                    max_tokens=200,
+                    timeout_value=float(
+                        getattr(settings, "HISTORY_SCOPE_TIMEOUT_SECONDS", 10.0) or 10.0
+                    ),
+                )
+
+            # Document titles give the classifier corpus evidence beyond the
+            # project name (a bare factual question about a covered topic
+            # used to false-positive as out-of-scope).
+            _document_titles: list[str] = []
+            try:
+                from sqlalchemy import select as _select
+
+                from app.models.document import Document as _Document
+
+                _document_titles = list(
+                    self.db.execute(
+                        _select(_Document.file_name)
+                        .where(
+                            _Document.project_id == project_id,
+                            _Document.is_deleted.is_(False),
+                        )
+                        .order_by(_Document.created_at.desc())
+                        .limit(20)
+                    ).scalars().all()
+                )
+            except Exception:
+                logger.debug("Scope gate document titles lookup failed", exc_info=True)
+
+            _scope_decision = await gate_for_turn(
+                policy=_chat_mode_policy,
+                gate_enabled=get_runtime_bool("HISTORY_SCOPE_GATE_ENABLED", True),
+                content=content,
+                history=conversation_history,
+                project_name=getattr(project, "name", None),
+                complete_fn=_scope_complete,
+                effective_key_id=effective_key_id,
+                document_titles=_document_titles,
+            )
+            _scope_event = {
+                "policy": _chat_mode_policy, "scope": _scope_decision.scope,
+                "blocked": _scope_decision.blocked, "reason": _scope_decision.reason,
+            }
+            if _scope_decision.blocked:
+                _followup_mode = "scope_blocked"
+                _scope_block_reason = _scope_decision.reason or "out_of_scope"
+            logger.info(
+                "scope gate session_id=%s policy=%s scope=%s blocked=%s reason=%s doc_titles=%s",
+                payload.session_id,
+                _chat_mode_policy,
+                _scope_decision.scope,
+                _scope_decision.blocked,
+                _scope_block_reason,
+                len(_document_titles),
+            )
+
         # Kiểm tra Semantic Cache (Lock và đọc cache)
 
-        response_language = detect_response_language(content)
+        response_language = detect_response_language(effective_query)
         cache_mode = requested_mode or "normal"
-        query_hash = semantic_query_hash(content, response_language, cache_mode)
+        query_hash = (
+            None
+            if _followup_mode == "meta" or requested_mode == "chat"
+            else semantic_query_hash(effective_query, response_language, cache_mode)
+        )
         cache_lookup_started = time.perf_counter()
-        try:
-            cached_answer, lock_acquired = await semantic_cache.get_or_lock(
-                content,
-                project_id=str(project_id),
-                language=response_language,
-                mode=cache_mode,
-            )
-        finally:
-            cache_lookup_duration = time.perf_counter() - cache_lookup_started
-            prepare_stage_timings_ms["semantic_cache_lookup"] = round(
-                cache_lookup_duration * 1000, 2
-            )
-            observe_chat_stage(
-                "semantic_cache_lookup",
-                cache_lookup_duration,
-            )
+        cached_answer, lock_acquired = None, False
+        if _followup_mode != "meta" and requested_mode != "chat":
+            try:
+                cached_answer, lock_acquired = await semantic_cache.get_or_lock(
+                    effective_query,
+                    project_id=str(project_id),
+                    language=response_language,
+                    mode=cache_mode,
+                )
+            finally:
+                cache_lookup_duration = time.perf_counter() - cache_lookup_started
+                prepare_stage_timings_ms["semantic_cache_lookup"] = round(
+                    cache_lookup_duration * 1000, 2
+                )
+                observe_chat_stage(
+                    "semantic_cache_lookup",
+                    cache_lookup_duration,
+                )
 
         if cached_answer:
             cache_validation_started = time.perf_counter()
@@ -665,6 +929,32 @@ class ChatStreamService:
                 content,
                 payload.parent_id,
             )
+            from app.services.chat.session_events import append_session_events
+            try:
+                with self.db.begin_nested():
+                    append_session_events(
+                        self.db, session_id=payload.session_id, run_id=run.id,
+                        events=[
+                            {"schema_version": 2, "event_type": "turn.started", "payload": {
+                                "user_message_id": str(user_message.id),
+                                "assistant_message_id": str(assistant_message.id),
+                            }},
+                            {"schema_version": 2, "event_type": "message.user", "payload": {
+                                "message_id": str(user_message.id), "content": content,
+                            }},
+                            {"schema_version": 2, "event_type": "cache.hit", "payload": {}},
+                            {"schema_version": 2, "event_type": "message.assistant", "payload": {
+                                "message_id": str(assistant_message.id),
+                                "content": cached_answer["content"],
+                                "execution_mode": "semantic_cache",
+                            }},
+                            {"schema_version": 2, "event_type": "turn.finished",
+                             "payload": {"status": "completed"}},
+                        ],
+                    )
+            except Exception:
+                logger.warning("Cache hit session event write failed run_id=%s", run.id, exc_info=True)
+            self.db.commit()
 
             # Phase 0.5: the Redis rate limiter round trips are blocking -
             # run them in a worker thread so the event loop is not stalled.
@@ -728,11 +1018,9 @@ class ChatStreamService:
         except Exception as e:
             logger.warning("Failed to invalidate the chat history cache: %s", e)
 
-        messages, conversation_history = self.preparer.build_conversation_context(
-            payload.session_id,
-            content,
-            payload.parent_id,
-        )
+        # messages/conversation_history were assembled before the cache
+        # lookup (follow-up classification seam); prepare_messages above
+        # does not change the parent-chain history they were built from.
 
         run = self._create_stream_run(
             user.id,
@@ -786,7 +1074,9 @@ class ChatStreamService:
             [payload.command] if payload.command else []
         )
         _command_definitions = _resolve_turn_commands(
-            _requested_command_ids, _turn_preferences["disabled_commands"]
+            _requested_command_ids,
+            _turn_preferences["disabled_commands"],
+            requested_mode or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
         )
         _command_definition = _command_definitions[0] if _command_definitions else None
         # Capability routing: a mode-carrying command (e.g. /sac, /plan)
@@ -796,6 +1086,11 @@ class ChatStreamService:
             # A mode-carrying slash command is an explicit per-turn choice
             # and wins over the payload's (often merely default) mode.
             requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
+            if requested_mode != "chat" and _followup_mode == "scope_blocked":
+                # The command moved the turn out of mode Thường; the scope
+                # gate (chat-only) must not block the new mode's turn.
+                _followup_mode = None
+                _scope_block_reason = None
 
         return self._attach_prepare_timings(
             PreparedChatStream(
@@ -824,6 +1119,11 @@ class ChatStreamService:
                 disabled_commands=list(_turn_preferences["disabled_commands"]),
                 citation_mode_default=_turn_preferences["citation_mode_default"],
                 mode=requested_mode,
+                followup_mode=_followup_mode,
+                followup_rewritten_query=_followup_rewritten,
+                scope_block_reason=_scope_block_reason,
+                chat_mode_policy=_chat_mode_policy,
+                scope_decision=_scope_event if requested_mode == "chat" else None,
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -871,6 +1171,82 @@ class ChatStreamService:
         if run.status not in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
             raise HTTPException(status_code=409, detail="Chat run is no longer active")
         stream_state_manager.flag_cancellation(run_id)
+
+    async def _run_meta_answer(
+        self,
+        prepared: PreparedChatStream,
+        directive_text: str,
+        decrypted_keys: dict[str, Any],
+        personal_llm_config: dict[str, Any] | None,
+        cancellation: CancellationController,
+    ) -> tuple[str, int, int] | None:
+        """Answer a meta turn from conversation history via a direct gateway stream.
+
+        The full answer is buffered before anything is yielded by the
+        caller, so any failure here returns ``None`` and the caller falls
+        through to the normal agent pipeline with the original directive.
+        """
+        try:
+            from app.core.utils import count_tokens
+            from app.services.agent.prompts import load_prompt
+            from app.services.chat.followup import build_recent_transcript
+            from app.services.llm.gateway import get_llm_gateway
+            from app.shared.language import response_language_instruction
+            from app.shared.text_content import sanitize_user_facing_content
+
+            transcript = build_recent_transcript(prepared.conversation_history or [])
+            if not transcript:
+                return None
+            system_prompt = (
+                load_prompt("history_meta_system.txt")
+                + response_language_instruction(detect_response_language(directive_text))
+            )
+            human_prompt = (
+                f"Prior conversation:\n{transcript}\n\n"
+                f"Current user request: {directive_text}"
+            )
+            gateway = get_llm_gateway()
+            prepared_call = gateway.prepare_call(
+                user_llm_config=personal_llm_config,
+                legacy_api_keys=decrypted_keys,
+                stream=True,
+                reasoning_effort=(personal_llm_config or {}).get("reasoning_effort"),
+                caller="chat.history_meta",
+            )
+            parts: list[str] = []
+            usage_in = 0
+            usage_out = 0
+            async for chunk in gateway.stream(
+                prepared_call,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": human_prompt},
+                ],
+            ):
+                if await cancellation.poll_once():
+                    return None
+                usage = getattr(chunk, "usage", None)
+                if isinstance(usage, dict):
+                    usage_in = max(usage_in, int(usage.get("input_tokens", 0) or 0))
+                    usage_out = max(usage_out, int(usage.get("output_tokens", 0) or 0))
+                text = getattr(chunk, "delta_text", "") or ""
+                if text:
+                    parts.append(str(text))
+            answer = sanitize_user_facing_content("".join(parts)).strip()
+            if not answer:
+                return None
+            if not usage_in:
+                usage_in = count_tokens(system_prompt + human_prompt)
+            if not usage_out:
+                usage_out = count_tokens(answer)
+            return answer, usage_in, usage_out
+        except Exception:
+            logger.warning(
+                "History meta answer generation failed run_id=%s",
+                prepared.run_id,
+                exc_info=True,
+            )
+            return None
 
     def _persist_task_outputs(self, prepared, output_dir: Path, graph_state: dict) -> list[dict[str, Any]]:
         from app.services.agent.task_artifact_service import TaskArtifactService
@@ -1430,6 +1806,7 @@ class ChatStreamService:
                 "Worker lost before stream completed",
                 time.perf_counter() - age_seconds,
                 None,
+                session_events=[],
             )
             logger.info("Reclaimed stale chat stream run_id=%s", run.id)
         except Exception:
@@ -1559,6 +1936,47 @@ class ChatStreamService:
         started_at = time.perf_counter()
         event_id = 1
         content_parts: list[str] = []
+        # FREE_LOOP interrupted anchor: holder for the native run_state so
+        # cancellation settlements can persist its tool_records/tool_order
+        # (and partial final_answer) on the FAILED assistant row, which
+        # the next chat turn's preparer anchor then projects. Empty on
+        # every non-native path, so those settlements are unchanged.
+        _anchor_holder: dict[str, Any] = {}
+
+        def _anchor_extra_metadata() -> dict[str, Any] | None:
+            holder_state = _anchor_holder.get("run_state")
+            if holder_state is None:
+                return None
+            holder_values = getattr(holder_state, "values", None) or {}
+            extra: dict[str, Any] = {}
+            if holder_values.get("tool_records"):
+                extra["tool_records"] = holder_values["tool_records"]
+            if holder_values.get("tool_order"):
+                extra["tool_order"] = list(holder_values["tool_order"])
+            return extra or None
+
+        def _anchor_session_events() -> list[dict[str, Any]]:
+            # Session event log v1 (shadow): the runner's chronological
+            # middle events for this turn (empty on non-native paths, where
+            # the outcome only writes the head/tail events).
+            holder_state = _anchor_holder.get("run_state")
+            if holder_state is None:
+                return []
+            holder_values = getattr(holder_state, "values", None) or {}
+            return list(holder_values.get("session_events") or [])
+
+        def _anchor_content() -> str:
+            content = "".join(content_parts)
+            if content:
+                return content
+            holder_state = _anchor_holder.get("run_state")
+            if holder_state is None:
+                return content
+            return str(
+                (getattr(holder_state, "values", None) or {}).get("final_answer")
+                or ""
+            )
+
         cache_saved_or_enqueued = False
         # Phase 0.5: the LLM usage of the run is accumulated here and written
         # to the budget service once per completed LLM step.
@@ -1613,10 +2031,12 @@ class ChatStreamService:
                 prepared.run_id,
                 reason.value if reason else "unknown",
             )
-            content = "".join(content_parts)
+            content = _anchor_content()
             if reason == CancellationReason.USER_CANCELLED:
                 await asyncio.to_thread(
-                    self.outcome.mark_cancelled, prepared, content, started_at
+                    self.outcome.mark_cancelled, prepared, content, started_at,
+                    extra_metadata=_anchor_extra_metadata(),
+                    session_events=_anchor_session_events(),
                 )
                 payload: dict[str, Any] = {
                     "message_id": str(prepared.assistant_message_id),
@@ -1629,6 +2049,8 @@ class ChatStreamService:
                     self.outcome.mark_failed,
                     prepared, content, "stream_timeout",
                     "Chat stream timed out", started_at, None,
+                    extra_metadata=_anchor_extra_metadata(),
+                    session_events=_anchor_session_events(),
                 )
                 payload = {
                     "message_id": str(prepared.assistant_message_id),
@@ -1641,6 +2063,8 @@ class ChatStreamService:
                     self.outcome.mark_failed,
                     prepared, content, "budget_exceeded",
                     "Task usage budget exceeded", started_at, None,
+                    extra_metadata=_anchor_extra_metadata(),
+                    session_events=_anchor_session_events(),
                 )
                 payload = {
                     "message_id": str(prepared.assistant_message_id),
@@ -1656,6 +2080,8 @@ class ChatStreamService:
                     content,
                     started_at,
                     first_content_at,
+                    extra_metadata=_anchor_extra_metadata(),
+                    session_events=_anchor_session_events(),
                 )
                 payload = {
                     "message_id": str(prepared.assistant_message_id),
@@ -1766,6 +2192,7 @@ class ChatStreamService:
         _command_definitions = _resolve_turn_commands(
             prepared.commands or ([prepared.command] if prepared.command else []),
             _disabled_commands,
+            getattr(prepared, "mode", None),
         )
         _command_definition = _command_definitions[0] if _command_definitions else None
         command_instruction = merge_command_instructions(_command_definitions)
@@ -1793,6 +2220,11 @@ class ChatStreamService:
             # Slice H: consumed by tool_calling (model-visible mount only).
             "disabled_tools": list(getattr(prepared, "disabled_tools", None) or []),
             "disabled_commands": list(_disabled_commands),
+            # Scope gate policy (mode Thường): consumed by the FREE_LOOP
+            # tool filter + scope system message in loop.py. None for
+            # non-chat/direct constructors -> loop treats as doc_creative
+            # only inside the free loop (see _run_free_loop).
+            "chat_mode_policy": getattr(prepared, "chat_mode_policy", None),
             "conversation_history": prepared.conversation_history or [],
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []
@@ -1848,6 +2280,133 @@ class ChatStreamService:
         timings.record("graph_setup", graph_setup_started)
 
         try:
+            # Meta short-circuit: questions about the conversation itself
+            # are answered from history alone — no retrieval, facet
+            # planning, or citation verification, and no semantic-cache
+            # write (query_hash is None for meta turns). Persistence and
+            # the SSE shape mirror the direct-RAG fallback path; on any
+            # generation failure we fall through to the agent pipeline.
+            if (
+                getattr(prepared, "followup_mode", None) == "meta"
+                and getattr(prepared, "mode", None) != "chat"
+            ):
+                _meta = await self._run_meta_answer(
+                    prepared,
+                    directive_text,
+                    decrypted_keys,
+                    personal_llm_config,
+                    cancellation,
+                )
+                if _meta is not None:
+                    _meta_text, _meta_in, _meta_out = _meta
+                    if _meta_in or _meta_out:
+                        usage_accumulator.record("history-meta", _meta_in, _meta_out)
+                    settled = True
+                    _meta_evidence = _meta_prior_evidence(
+                        prepared.conversation_history or [], _meta_text
+                    )
+                    with timings.measure("meta_response_persistence"):
+                        await asyncio.to_thread(
+                            self.outcome.mark_completed,
+                            prepared,
+                            _meta_text,
+                            _meta_in,
+                            _meta_out,
+                            started_at,
+                            time.perf_counter(),
+                            citation_evidence=_meta_evidence,
+                            session_events=[],
+                        )
+                    yield self.streamer._create_event(
+                        event_id,
+                        "message.delta",
+                        {
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": _meta_text,
+                        },
+                    )
+                    event_id += 1
+                    yield self.streamer._create_event(
+                        event_id,
+                        "message.done",
+                        {
+                            "message_id": str(prepared.assistant_message_id),
+                            "content": _meta_text,
+                            "citations": [],
+                            "prompt_tokens": _meta_in,
+                            "completion_tokens": _meta_out,
+                            "total_tokens": _meta_in + _meta_out,
+                            "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                            "tps": 0,
+                            "produced_files": [],
+                            "is_fallback": False,
+                            "execution_mode": "history_meta",
+                            "stage_timings_ms": dict(timings.stage_timings_ms),
+                        },
+                    )
+                    return
+                logger.warning(
+                    "History meta answer unavailable; falling back to agent pipeline run_id=%s",
+                    prepared.run_id,
+                )
+
+            # Scope-blocked short-circuit (mode Thường only): the turn was
+            # classified outside the project's scope in prepare_stream, so
+            # it is answered with a fixed refusal — no LLM call, no
+            # retrieval, no semantic cache (query_hash is already None for
+            # chat turns). Persistence mirrors the meta branch above;
+            # execution_mode="scope_refusal" distinguishes it downstream.
+            if (
+                getattr(prepared, "followup_mode", None) == "scope_blocked"
+                and getattr(prepared, "mode", None) == "chat"
+            ):
+                from app.services.chat.scope_gate import scope_refusal_text
+
+                _refusal_text = scope_refusal_text(
+                    getattr(prepared, "chat_mode_policy", None) or "doc_creative"
+                )
+                settled = True
+                with timings.measure("scope_refusal_persistence"):
+                    await asyncio.to_thread(
+                        self.outcome.mark_completed,
+                        prepared,
+                        _refusal_text,
+                        0,
+                        0,
+                        started_at,
+                        time.perf_counter(),
+                        citation_evidence=[],
+                        session_events=[],
+                    )
+                yield self.streamer._create_event(
+                    event_id,
+                    "message.delta",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "content": _refusal_text,
+                    },
+                )
+                event_id += 1
+                yield self.streamer._create_event(
+                    event_id,
+                    "message.done",
+                    {
+                        "message_id": str(prepared.assistant_message_id),
+                        "content": _refusal_text,
+                        "citations": [],
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "duration_ms": int((time.perf_counter() - started_at) * 1000),
+                        "tps": 0,
+                        "produced_files": [],
+                        "is_fallback": False,
+                        "execution_mode": "scope_refusal",
+                        "stage_timings_ms": dict(timings.stage_timings_ms),
+                    },
+                )
+                return
+
             # Native AgentLoopRunner + StreamBus + SACEventAdapter: the
             # only SaC runtime engine (Phase 4).
             timings.set_execution_mode("sac")
@@ -1871,6 +2430,32 @@ class ChatStreamService:
                 ),
                 initial_state,
             )
+            from app.services.admin.runtime_config_service import get_runtime_bool
+
+            if getattr(prepared, "mode", None) == "chat" and get_runtime_bool(
+                "SESSION_EVENT_REALTIME_ENABLED", True
+            ):
+                from app.services.chat.session_events import RealtimeSessionEvents
+
+                head = []
+                if prepared.user_message_id:
+                    head = [
+                        {"event_type": "turn.started", "payload": {
+                            "user_message_id": str(prepared.user_message_id),
+                            "assistant_message_id": str(prepared.assistant_message_id),
+                        }},
+                        {"event_type": "message.user", "payload": {
+                            "message_id": str(prepared.user_message_id),
+                            "content": directive_text,
+                        }},
+                    ]
+                    if getattr(prepared, "scope_decision", None):
+                        head.append({"event_type": "scope.decision", "payload": prepared.scope_decision})
+                run_state.values["_session_event_sink"] = (
+                    RealtimeSessionEvents(self.session_factory, prepared.session_id, prepared.run_id),
+                    head,
+                )
+            _anchor_holder["run_state"] = run_state
             runner_config = {
                 "configurable": {
                     "thread_id": str(prepared.sac_task_id or prepared.run_id),
@@ -2065,6 +2650,17 @@ class ChatStreamService:
                 )
             settled = True
             elapsed_sec = time.perf_counter() - started_at
+            # FREE_LOOP: persist the turn's sanitized tool records so the
+            # next turn's projector can rebuild the tool pairs, plus the
+            # frozen schema wire order so the next turn's ToolStep keeps
+            # the same prefix order.
+            _extra_metadata: dict[str, Any] = {}
+            _tool_records = run_state.values.get("tool_records")
+            if _tool_records:
+                _extra_metadata["tool_records"] = _tool_records
+            _tool_order = run_state.values.get("tool_order")
+            if _tool_order:
+                _extra_metadata["tool_order"] = list(_tool_order)
             with timings.measure("sac_response_persistence"):
                 await asyncio.to_thread(
                     self.outcome.mark_completed,
@@ -2075,6 +2671,10 @@ class ChatStreamService:
                     started_at,
                     time.perf_counter(),
                     citation_evidence=run_state.synthesis.validated_evidence,
+                    extra_metadata=_extra_metadata or None,
+                    session_events=list(
+                        run_state.values.get("session_events") or []
+                    ),
                 )
             overall_status = (
                 run_state.values.get("citation_overall_status")
@@ -2200,10 +2800,11 @@ class ChatStreamService:
                     await asyncio.to_thread(
                         self._settle_cancelled_stream,
                         prepared,
-                        "".join(content_parts),
+                        _anchor_content(),
                         started_at,
                         first_content_at,
                         cancellation.reason,
+                        extra_metadata=_anchor_extra_metadata(),
                     )
                 except asyncio.CancelledError:
                     logger.warning(
@@ -2216,8 +2817,10 @@ class ChatStreamService:
             cancellation.cancel(CancellationReason.BUDGET_EXCEEDED)
             await asyncio.to_thread(
                 self.outcome.mark_failed,
-                prepared, "".join(content_parts), "budget_exceeded",
+                prepared, _anchor_content(), "budget_exceeded",
                 "Task usage budget exceeded", started_at, None,
+                extra_metadata=_anchor_extra_metadata(),
+                session_events=_anchor_session_events(),
             )
             yield self.streamer._create_event(
                 _next_sse_id(),
@@ -2237,8 +2840,10 @@ class ChatStreamService:
                 settled = True
                 await asyncio.to_thread(
                     self.outcome.mark_failed,
-                    prepared, "".join(content_parts), "agent_failure",
+                    prepared, _anchor_content(), "agent_failure",
                     type(exc).__name__, started_at, None,
+                    extra_metadata=_anchor_extra_metadata(),
+                    session_events=_anchor_session_events(),
                 )
                 yield self.streamer._create_event(
                     _next_sse_id(),
@@ -2276,6 +2881,7 @@ class ChatStreamService:
                     is_fallback=True,
                     timings=timings,
                     memory_context_text=fallback_memory_text,
+                    session_events=_anchor_session_events(),
                 )
                 next_settle_id = fallback_start_id
                 fallback_answer_parts: list[str] = []
@@ -2322,10 +2928,12 @@ class ChatStreamService:
                         await asyncio.to_thread(
                             self._settle_cancelled_stream,
                             prepared,
-                            "".join(content_parts),
+                            _anchor_content(),
                             started_at,
                             first_content_at,
                             cancellation.reason,
+                            extra_metadata=_anchor_extra_metadata(),
+                            session_events=_anchor_session_events(),
                         )
                     except asyncio.CancelledError:
                         logger.warning(
@@ -2471,37 +3079,58 @@ class ChatStreamService:
         started_at: float,
         first_delta_at: float | None,
         reason: CancellationReason | None = None,
+        extra_metadata: dict[str, Any] | None = None,
+        session_events: list[dict[str, Any]] | None = None,
     ) -> None:
         """Persist a terminal state for a cancelled SSE stream exactly once.
 
         Phase 2: ``reason`` from the CancellationController decides the
         settlement; without it, fall back to the Redis user-cancel flag.
+        ``extra_metadata`` carries a FREE_LOOP turn's tool_records/
+        tool_order onto the FAILED row for the next turn's anchor
+        (None on every non-native path, unchanged behaviour).
+        ``session_events`` likewise forwards the runner's log events
+        (None = legacy no-log behaviour for direct callers).
         """
         try:
             if reason == CancellationReason.USER_CANCELLED:
-                self.outcome.mark_cancelled(prepared, content, started_at)
+                self.outcome.mark_cancelled(
+                    prepared, content, started_at, extra_metadata=extra_metadata,
+                    session_events=session_events,
+                )
             elif reason == CancellationReason.TOTAL_TIMEOUT:
                 self.outcome.mark_failed(
                     prepared, content, "stream_timeout",
                     "Chat stream timed out", started_at, None,
+                    extra_metadata=extra_metadata,
+                    session_events=session_events,
                 )
             elif reason == CancellationReason.BUDGET_EXCEEDED:
                 self.outcome.mark_failed(
                     prepared, content, "budget_exceeded",
                     "Task usage budget exceeded", started_at, None,
+                    extra_metadata=extra_metadata,
+                    session_events=session_events,
                 )
             elif reason == CancellationReason.CLIENT_DISCONNECTED:
                 self.outcome.mark_disconnected(
                     prepared, content, started_at, first_delta_at,
+                    extra_metadata=extra_metadata,
+                    session_events=session_events,
                 )
             elif stream_state_manager.is_cancelled(prepared.run_id):
-                self.outcome.mark_cancelled(prepared, content, started_at)
+                self.outcome.mark_cancelled(
+                    prepared, content, started_at, extra_metadata=extra_metadata,
+                    session_events=session_events,
+                )
             else:
                 self.outcome.mark_disconnected(
                     prepared,
                     content,
                     started_at,
                     first_delta_at,
+                    extra_metadata=extra_metadata,
+                    session_events=session_events,
                 )
         except Exception:
             logger.exception(

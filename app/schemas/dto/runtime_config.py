@@ -13,6 +13,10 @@ RuntimeFlagKey = Literal[
     "AGENT_CAPABILITY_ROUTING_ENABLED",
     "SANDBOX_APPROVAL_ENABLED",
     "CITATION_MODE_DEFAULT",
+    "HISTORY_FOLLOWUP_ENABLED",
+    "HISTORY_FOLLOWUP_REWRITE_ENABLED",
+    "HISTORY_FOLLOWUP_META_ENABLED",
+    "HISTORY_COMPACTION_LLM_ENABLED",
 ]
 
 
@@ -27,6 +31,10 @@ class RuntimeConfigResponse(BaseModel):
     agent_capability_routing_enabled: bool
     sandbox_approval_enabled: bool
     citation_mode_default: Literal["off", "verified"]
+    history_followup_enabled: bool = True
+    history_followup_rewrite_enabled: bool = True
+    history_followup_meta_enabled: bool = True
+    history_compaction_llm_enabled: bool = True
     sources: dict[str, Literal["db", "env"]] = Field(default_factory=dict)
     updated_at: Optional[datetime] = None
 
@@ -40,6 +48,10 @@ class RuntimeConfigUpdate(BaseModel):
     agent_capability_routing_enabled: Optional[bool] = None
     sandbox_approval_enabled: Optional[bool] = None
     citation_mode_default: Optional[Literal["off", "verified"]] = None
+    history_followup_enabled: Optional[bool] = None
+    history_followup_rewrite_enabled: Optional[bool] = None
+    history_followup_meta_enabled: Optional[bool] = None
+    history_compaction_llm_enabled: Optional[bool] = None
     reset_keys: Optional[list[RuntimeFlagKey]] = Field(
         default=None,
         description="Danh sách key muốn xóa override ở DB để quay về mặc định .env.",
