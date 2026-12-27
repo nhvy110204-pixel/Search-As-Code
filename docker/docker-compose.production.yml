@@ -14,6 +14,7 @@ x-ragflash-app-environment: &ragflash-app-environment
   QDRANT_URL: http://qdrant:6333
   QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env.production}
   PARSE_CACHE_ROOT: /var/lib/ragflash/parse-cache
+  SESSION_EVENT_ARCHIVE_ROOT: /var/lib/ragflash/session-event-archives
 
 x-ragflash-app: &ragflash-app
   build:
@@ -26,6 +27,7 @@ x-ragflash-app: &ragflash-app
   environment: *ragflash-app-environment
   volumes:
     - parse_cache_data:/var/lib/ragflash/parse-cache
+    - session_event_archive_data:/var/lib/ragflash/session-event-archives
   networks:
     - ragflash-network
 
@@ -130,6 +132,7 @@ services:
       - sandbox_workspace_data:/var/lib/ragflash/sandbox-workspaces
       - sac_evidence_data:/var/lib/ragflash/sac-evidence
       - task_artifact_data:/var/lib/ragflash/task-artifacts
+      - session_event_archive_data:/var/lib/ragflash/session-event-archives
     networks:
       - ragflash-network
       - sandbox-internal
@@ -194,6 +197,7 @@ volumes:
   sandbox_workspace_data:
   sac_evidence_data:
   task_artifact_data:
+  session_event_archive_data:
 
 networks:
   sandbox-internal:

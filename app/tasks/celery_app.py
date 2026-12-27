@@ -13,6 +13,7 @@ celery_app = Celery(
         "app.tasks.ingestion_tasks",
         "app.tasks.chat_tasks",  # Tách biệt tác vụ Chat và Cache
         "app.tasks.memory_tasks",
+        "app.tasks.session_event_tasks",
     ]
 )
 
@@ -31,6 +32,9 @@ celery_app.conf.update(
         "app.tasks.memory_tasks.consolidate_user_memory_task": {"queue": settings.CELERY_INGESTION_QUEUE},
         "app.tasks.memory_tasks.resync_memory_vector_task": {"queue": settings.CELERY_INGESTION_QUEUE},
         "app.tasks.memory_tasks.purge_memory_events_task": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.session_event_tasks.backfill_session_events_task": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.session_event_tasks.archive_cold_session_events_task": {"queue": settings.CELERY_INGESTION_QUEUE},
+        "app.tasks.session_event_tasks.purge_session_event_payloads_task": {"queue": settings.CELERY_INGESTION_QUEUE},
     },
     
     # Định kỳ dọn dẹp vector mồ côi trên Qdrant hàng ngày (mỗi 24h)
@@ -42,6 +46,20 @@ celery_app.conf.update(
         "purge-memory-events": {
             "task": "app.tasks.memory_tasks.purge_memory_events_task",
             "schedule": 86400.0,
+        },
+        # Session event log lifecycle: hourly backfill of pre-log sessions,
+        # daily cold archive (90d idle), daily payload purge offset by 1h.
+        "backfill-session-events": {
+            "task": "app.tasks.session_event_tasks.backfill_session_events_task",
+            "schedule": 3600.0,
+        },
+        "archive-cold-session-events": {
+            "task": "app.tasks.session_event_tasks.archive_cold_session_events_task",
+            "schedule": 86400.0,
+        },
+        "purge-session-event-payloads": {
+            "task": "app.tasks.session_event_tasks.purge_session_event_payloads_task",
+            "schedule": 90000.0,  # offset 1h from the archive run
         }
     },
     

@@ -446,6 +446,59 @@ giả ở session rẽ nhánh; event checkpoint/summary thật từ compaction
 `tool_records` cũ khi đã cutover (hiện giữ song song làm fallback);
 kiểm chứng lại trên DB thật bằng backfill + một lượt Thường thật.
 
+**Vòng đời production của event log — cold archive + retention hai tầng
+(đã triển khai, chưa commit; migration CHƯA áp):** một đường backfill duy
+nhất (`scripts/backfill_session_events.py`, thứ tự `parent_id` qua
+`_order_by_branch`/`backfill_one_session`) phục vụ cả CLI lẫn Celery task;
+script phụ `scripts/session_event_maintenance.py` đã bị xoá (backfill trùng
+không có thứ tự parent + export ad-hoc bị thay bởi service dùng chung
+`app/services/chat/session_event_lifecycle.py`). Vòng đời ba tầng kiểu
+DeepSeek Harness: (1) nóng — `session_events` như hiện tại; (2) archive
+lạnh — phiên idle quá `SESSION_EVENT_COLD_AFTER_DAYS` (mặc định 90 ngày,
+theo `max(created_at)`) được export toàn bộ events theo `seq` tăng dần ra
+một file JSONL+Gzip, kiểm chứng đọc lại + sha256 khớp rồi mới ghi mục lục
+`session_event_archives` (migration additive `c9d8e7f6a5b4`, model
+`SessionEventArchive`: `archive_key` unique, `storage_backend`, `sha256`,
+`bytes`, `event_count`, `seq_from`/`seq_to`, `status`, unique theo
+`(session_id, seq_from, seq_to)`) và thay payload nóng bằng khung tối thiểu
+`{"archived": true, "archive_key": …, "seq": …}` theo batch 500 (kể cả các
+dòng khung `turn.started`/`message.user`/`message.assistant`/
+`turn.finished` được giữ dòng nhưng payload bị stub — nội dung đầy đủ chỉ
+còn trong archive, đọc lại bằng
+`session_event_lifecycle.load_archived_session_events`, hàm này kiểm sha256
+trước khi bung); chạy lại idempotent theo khoảng `seq` đã phủ. (3) purge
+theo tầng — payload của events nặng `loop.*`/`tool.*` cũ hơn
+`SESSION_EVENT_PAYLOAD_RETENTION_DAYS` (mặc định 180) bị thay bằng
+`{"purged": true}`; xoá hẳn dòng events **chỉ** với phiên soft-deleted
+(`is_deleted=true`, `deleted_at` qua ngưỡng) theo batch, không bao giờ xoá
+theo tuổi của phiên đang hoạt động (mẫu DeepTutor: gắn với phiên đã xoá
+mềm). Lịch Celery (`app/tasks/session_event_tasks.py`, `DatabaseTask`,
+session riêng mỗi task, commit theo phiên, lỗi một phiên chỉ log + đếm
+`errors` không dừng batch): backfill mỗi 3600s
+(`backfill_session_events_task`, ứng viên chưa có message events trước,
+phiên đã archive được nhận diện qua message_id trong archive để không
+backfill trùng lên khung stub), archive lạnh mỗi 86400s, purge payload mỗi
+90000s (lệch 1h với archive); cả ba route vào queue ingestion hiện có.
+Storage thực tế: app code **không có** abstraction S3/MinIO nào (MinIO chỉ
+tồn tại trong compose observability cho Langfuse), nên archive ghi qua
+`LocalArchiveStorage` (giao diện `write_bytes`/`read_bytes` inject được)
+vào `SESSION_EVENT_ARCHIVE_ROOT` (mặc định
+`storage/session-event-archives`, compose production mount volume
+`session_event_archive_data` cho worker/api) — giới hạn: độ bền bằng một
+volume cục bộ, chưa có sao chép/đối tượng kho ngoài; muốn lên S3/MinIO chỉ
+cần thay backend sau cùng giao diện đó. CLI vận hành mỏng trên cùng service:
+`scripts/retention_session_events.py` (dry-run là mặc định, `--no-dry-run`
+mới ghi, `--delete-rows` mới xoá dòng phiên soft-deleted). **Rollback:**
+tắt archive bằng `SESSION_EVENT_ARCHIVE_ENABLED=false` (task thành no-op
+có log, backfill/purge giữ lịch riêng), hoặc gỡ ba entry khỏi
+`beat_schedule` trong `celery_app.py`; payload đã stub hoá không tự hồi
+sinh (muốn khôi phục thì đọc archive bằng
+`load_archived_session_events`). Giới hạn còn lại của đợt này: projector
+chưa đọc archive (phiên hồi sinh sau khi bị stub sẽ dựa vào fallback
+`chat_messages`); archive theo cả phiên khi idle chứ chưa theo khoảng
+`seq` giữa chừng của phiên đang hoạt động; chưa có UI tra cứu archive;
+migration `c9d8e7f6a5b4` mới tạo file, chưa áp lên DB nào.
+
 Giới hạn còn lại: chưa có slash `/chat` hay DTO/frontend (mode chọn qua
 field `mode` sẵn có); anchor bị hủy mới ở mức
 "nearest FAILED + text/tool_records đã lưu được tới thời điểm settle":

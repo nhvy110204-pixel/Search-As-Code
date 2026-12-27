@@ -17,6 +17,7 @@ from .chat_message import ChatMessage, MessageRole, MessageStatus
 from .chat_stream_run import ChatStreamRun, ChatStreamStatus
 from .chat_stream_event import ChatStreamEvent
 from .session_event import SessionEvent
+from .session_event_archive import SessionEventArchive
 from .message_feedback import MessageFeedback
 from .sac_task import SACTask, TaskStatus
 from .sdk_operation import SDKOperation
@@ -54,6 +55,7 @@ __all__ = [
     "ChatStreamStatus",
     "ChatStreamEvent",
     "SessionEvent",
+    "SessionEventArchive",
     "MessageFeedback",
     "SACTask",
     "TaskStatus",

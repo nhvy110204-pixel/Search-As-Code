@@ -23,17 +23,23 @@ continues to follow message parent IDs.
 Run from the backend directory using the project Python environment.
 
 ```text
-python -m scripts.session_event_maintenance backfill SESSION_UUID
-python -m scripts.session_event_maintenance backfill SESSION_UUID --apply
-python -m scripts.session_event_maintenance stats SESSION_UUID
-python -m scripts.session_event_maintenance archive SESSION_UUID --older-than-days 90 --output events.jsonl.gz
+python scripts/backfill_session_events.py --dry-run
+python scripts/backfill_session_events.py --limit-sessions 10
+python scripts/retention_session_events.py            # dry-run by default
+python scripts/retention_session_events.py --no-dry-run --delete-rows
 ```
 
-Backfill defaults to a count-only dry run and adds missing message content.
-It cannot reconstruct historical tool calls that were never recorded.
-Archive exports old rows to a new compressed JSONL file. It leaves database
-rows intact so branch projection remains available. Retention deletion requires
-an archive-aware reader and a separate operational policy.
+The old `scripts/session_event_maintenance.py` was removed: its backfill
+path duplicated `backfill_session_events.py` (without parent ordering) and
+its ad-hoc archive export is superseded by the lifecycle service
+(`app/services/chat/session_event_lifecycle.py`), also driven hourly/daily
+by `app/tasks/session_event_tasks.py` beat tasks. Backfill adds missing
+message content (plus tool pairs rebuilt from stored `tool_records`); it
+cannot reconstruct historical tool calls that were never recorded. Cold
+archives are sha256-verified gzip JSONL indexed in
+`session_event_archives`; read them back with
+`load_archived_session_events`. Retention deletes rows only for
+soft-deleted sessions past `SESSION_EVENT_PAYLOAD_RETENTION_DAYS`.
 
 ## Recovery boundaries
 

@@ -275,6 +275,17 @@ class Settings(BaseSettings):
     # on = chat_history_checkpoints table with legacy dual-read/migrate-on-read.
     HISTORY_CHECKPOINT_TABLE_ENABLED: bool = False
     SESSION_EVENT_REALTIME_ENABLED: bool = True
+    # --- Session event log lifecycle (cold archive + retention) ---
+    # Sessions idle longer than COLD_AFTER_DAYS are exported to a checksummed
+    # gzip JSONL archive (see app/services/chat/session_event_lifecycle.py);
+    # heavy loop.*/tool.* payloads older than PAYLOAD_RETENTION_DAYS are
+    # stripped, and rows of soft-deleted sessions past that threshold are
+    # deleted outright. ARCHIVE_ENABLED=False is the rollback switch for the
+    # archive beat task (backfill/purge keep their own schedules).
+    SESSION_EVENT_COLD_AFTER_DAYS: int = 90
+    SESSION_EVENT_PAYLOAD_RETENTION_DAYS: int = 180
+    SESSION_EVENT_ARCHIVE_ENABLED: bool = True
+    SESSION_EVENT_ARCHIVE_ROOT: str = str(BASE_DIR / "storage" / "session-event-archives")
     # Phase B cutover switch (mode Thường/chat only): on by default —
     # the free loop builds its opening messages from session_events,
     # falling back to the legacy chat_messages projection whenever the
