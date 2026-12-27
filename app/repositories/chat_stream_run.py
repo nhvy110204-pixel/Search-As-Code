@@ -86,3 +86,17 @@ class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
             ChatStreamRun.is_deleted.is_(False),
         )
         return self.db.execute(stmt).scalars().first()
+
+    def get_latest_for_assistant_message(
+        self, session_id: UUID, assistant_message_id: UUID
+    ) -> Optional[ChatStreamRun]:
+        stmt = (
+            select(ChatStreamRun)
+            .where(
+                ChatStreamRun.session_id == session_id,
+                ChatStreamRun.assistant_message_id == assistant_message_id,
+            )
+            .order_by(ChatStreamRun.created_at.desc())
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalars().first()

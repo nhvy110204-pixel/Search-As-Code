@@ -234,7 +234,7 @@ def test_cold_archive_roundtrip_sha_and_stub(db):
 
     # Idempotent rerun: no second archive, no new object.
     stats2 = archive_cold_sessions(db, cold_after_days=90, storage=storage, now=NOW)
-    assert stats2["archived_sessions"] == 0 and stats2["skipped_sessions"] == 1
+    assert stats2["archived_sessions"] == 0 and stats2["scanned"] == 0
     assert len(list(db.scalars(select(SessionEventArchive)).all())) == 1
     assert len(storage.objects) == 1
 
@@ -242,6 +242,85 @@ def test_cold_archive_roundtrip_sha_and_stub(db):
     storage.objects[archive.archive_key] = b"tampered"
     with pytest.raises(ValueError, match="sha256 mismatch"):
         load_archived_session_events(archive, storage=storage)
+
+
+def test_archive_batch_advances_past_first_hundred_sessions(db):
+    session_ids = []
+    for index in range(105):
+        session_id = _session(db)
+        _event(
+            db, session_id, 1, "message.user",
+            {"message_id": f"user-{index}", "content": f"q-{index}"},
+            created_at=OLD,
+        )
+        session_ids.append(session_id)
+    db.commit()
+    storage = FakeStorage()
+
+    first = archive_cold_sessions(
+        db, cold_after_days=90, limit_sessions=100, storage=storage, now=NOW
+    )
+    second = archive_cold_sessions(
+        db, cold_after_days=90, limit_sessions=100, storage=storage, now=NOW
+    )
+
+    assert first["archived_sessions"] == 100
+    assert second["archived_sessions"] == 5
+    assert len(list(db.scalars(select(SessionEventArchive)).all())) == 105
+
+
+def test_archive_reopened_session_archives_new_uncovered_events(db):
+    session_id = _seed_cold_session(db)
+    storage = FakeStorage()
+    first = archive_cold_sessions(
+        db, cold_after_days=90, storage=storage, now=NOW
+    )
+    assert first["archived_sessions"] == 1
+
+    resumed_at = NOW + timedelta(days=100)
+    _event(
+        db, session_id, 6, "message.user",
+        {"message_id": "u-new", "content": "new question"},
+        created_at=NOW,
+    )
+    db.commit()
+    second = archive_cold_sessions(
+        db, cold_after_days=90, storage=storage, now=resumed_at
+    )
+
+    assert second["archived_sessions"] == 1
+    archives = list(db.scalars(
+        select(SessionEventArchive)
+        .where(SessionEventArchive.session_id == session_id)
+        .order_by(SessionEventArchive.seq_from)
+    ).all())
+    assert [(row.seq_from, row.seq_to) for row in archives] == [(1, 5), (6, 6)]
+
+
+def test_projector_rehydrates_archived_branch_events(db):
+    from app.services.chat.event_projector import load_recent_session_events
+
+    session_id = _seed_cold_session(db)
+    storage = FakeStorage()
+    archive_cold_sessions(
+        db, cold_after_days=90, storage=storage, now=NOW
+    )
+
+    projected_events = load_recent_session_events(
+        db,
+        session_id,
+        branch_message_ids=["u1", "a1"],
+        storage=storage,
+    )
+
+    messages = [
+        row for row in projected_events
+        if row["event_type"] in ("message.user", "message.assistant")
+    ]
+    assert [(row["payload"]["message_id"], row["payload"]["content"]) for row in messages] == [
+        ("u1", "hello"),
+        ("a1", "answer"),
+    ]
 
 
 def test_cold_archive_dry_run_writes_nothing(db):
@@ -303,10 +382,12 @@ def test_beat_schedule_and_routes_registered():
         assert routes[name]["queue"] == settings.CELERY_INGESTION_QUEUE
 
     beat = celery_app.conf.beat_schedule
+    from celery.schedules import crontab
+
     assert beat["backfill-session-events"]["task"].endswith("backfill_session_events_task")
     assert beat["backfill-session-events"]["schedule"] == 3600.0
-    assert beat["archive-cold-session-events"]["schedule"] == 86400.0
-    assert beat["purge-session-event-payloads"]["schedule"] == 90000.0
+    assert beat["archive-cold-session-events"]["schedule"] == crontab(hour=0, minute=0)
+    assert beat["purge-session-event-payloads"]["schedule"] == crontab(hour=1, minute=0)
 
 
 def test_backfill_task_wrapper_uses_own_session(engine, db, monkeypatch):

@@ -420,6 +420,7 @@ class ChatStreamOutcomeHandler:
         if not events:
             return
         try:
+            from app.observability.metrics import SESSION_EVENT_WRITES_TOTAL
             from app.services.chat.session_events import append_session_events
 
             begin_nested = getattr(db, "begin_nested", None)
@@ -438,7 +439,14 @@ class ChatStreamOutcomeHandler:
                     run_id=prepared.run_id,
                     events=events,
                 )
+            SESSION_EVENT_WRITES_TOTAL.labels(path="settle", result="success").inc()
         except Exception as exc:
+            try:
+                from app.observability.metrics import SESSION_EVENT_WRITES_TOTAL
+
+                SESSION_EVENT_WRITES_TOTAL.labels(path="settle", result="failure").inc()
+            except Exception:
+                pass
             logger.warning(
                 "Failed to append session events run_id=%s session_id=%s "
                 "error_type=%s (chat outcome unaffected)",
@@ -528,13 +536,23 @@ class ChatStreamOutcomeHandler:
                 }
             )
 
-        # Phase B: exactly one checkpoint event per compacting chat
-        # turn (prepared carries it only for chat mode; grounded
-        # prepares leave it None and emit nothing here).
+        # Exactly one checkpoint event per compacting turn, on every path
+        # (grounded and Thường, trigger/manual/overflow alike): prepared
+        # carries the payload whenever prepare-time compaction produced a
+        # block. Legacy payloads without ``reason`` are normalised to
+        # ``trigger``; overflow-recovery checkpoints arrive via the middle
+        # events (runner session_events) instead and keep their reason.
         _checkpoint = getattr(prepared, "history_checkpoint", None)
         if isinstance(_checkpoint, dict) and _checkpoint:
+            _checkpoint_payload = dict(_checkpoint)
+            if not _checkpoint_payload.get("reason"):
+                _checkpoint_payload["reason"] = "trigger"
+            if not _checkpoint_payload.get("content"):
+                _checkpoint_payload["content"] = _checkpoint_payload.get("summary") or ""
+            if not _checkpoint_payload.get("summary"):
+                _checkpoint_payload["summary"] = _checkpoint_payload.get("content") or ""
             events.append(
-                {"event_type": "history.checkpoint", "payload": dict(_checkpoint)}
+                {"event_type": "history.checkpoint", "payload": _checkpoint_payload}
             )
 
         if getattr(prepared, "scope_decision", None):

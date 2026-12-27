@@ -33,6 +33,7 @@ _PASSTHROUGH_TYPES = {
     "sandbox.approval",
     "agent.question",
     "message.delta",
+    "message.reset",
     "message.done",
     "error",
 }

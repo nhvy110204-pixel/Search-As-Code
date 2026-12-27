@@ -16,6 +16,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
+from app.core.llm.retry import is_context_overflow_error
 from app.services.llm.gateway import prepare_gateway_call
 from app.services.agent.prompts import load_prompt
 from app.shared.text_content import extract_text_content
@@ -1210,6 +1211,8 @@ async def _semantically_unsupported_markers(
             unsupported_occurrences,
         )
     except Exception as exc:
+        if is_context_overflow_error(exc):
+            raise
         logger.warning(
             "Citation entailment check failed; keeping physically validated sources",
             extra={"error_type": type(exc).__name__},

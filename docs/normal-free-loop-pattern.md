@@ -499,6 +499,59 @@ chưa đọc archive (phiên hồi sinh sau khi bị stub sẽ dựa vào fallba
 `seq` giữa chừng của phiên đang hoạt động; chưa có UI tra cứu archive;
 migration `c9d8e7f6a5b4` mới tạo file, chưa áp lên DB nào.
 
+**Compaction production — overflow recovery + `/compact` + checkpoint
+mọi đường (đã triển khai, chưa commit):** ba khía cạnh cuối để compaction
+đạt parity với hai dự án mẫu. (1) *Overflow recovery:* classifier thuần
+`is_context_overflow_error` (`app/core/llm/retry.py`) nhận diện lỗi tràn
+context theo họ `INVALID_REQUEST` (400/413/422) + cụm provider (OpenAI
+"maximum context length"/`context_length_exceeded`, Anthropic "prompt is
+too long", Google "input token count exceeds the maximum number of
+tokens", và biến thể tương tự), đi qua cả chuỗi `__cause__`. Điểm nối duy
+nhất bao quát grounded lẫn Thường là `AgentLoopRunner._run_scoped`: chụp
+values đầu lượt, dispatch chạy trong `run_with_overflow_recovery`
+(`app/services/chat/compaction_recovery.py`); khi gặp overflow thật và cờ
+`HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED` (mặc định bật) đang mở,
+hệ thống ép nén lịch sử ngay (`compact_history_entries_async`: giữ cặp
+mới nhất nguyên văn, phần cũ qua LLM summarizer cắt từ config
+`history_compaction_summarize` do `stream.py` tiêm theo cùng caller/cap
+như compaction ở prepare, lỗi thì fallback extractive), khôi phục values
+đầu lượt với lịch sử đã nén, gọi lại **đúng một lần**; lần hai vẫn
+overflow hoặc khối nén không nhỏ hơn phần cũ thì trả lỗi gốc, không lặp,
+không nuốt lỗi. Lượt thường không tốn thêm gì (rebuild chỉ chạy sau
+overflow thật). Checkpoint của recovery đi vào `session_events` ở settle
+với `reason: "overflow_recovery"`. (2) *Slash `/compact` thật:* lệnh
+`compact` trong `app/services/agent/commands.py` đã available (áp dụng
+`normal`/`chat`/`plan`, không `citation_mode`), DTO `chat.py` mở rộng
+Literal/pattern để gửi được `commands=["compact"]`; `prepare_stream` phân
+giải lệnh **trước** khi dựng lịch sử và truyền `force_compact` +
+`reason="manual_compact"` xuống preparer (cửa sổ ép nén: cặp mới nhất
+nguyên văn, mọi phần cũ vào khối nén; lịch sử chỉ có cặp mới nhất thì log
+`nothing_to_compact` và trả lời bình thường). Lượt vẫn trả lời câu hỏi từ
+lịch sử đã nén như thường lệ, không dừng ở bước nén. Frontend: hàng
+`/compact` trong menu `+` (InputBar) bỏ khoá, parser/type của store và
+`api.ts` nhận thêm `compact` để lệnh bấm được và gửi đi thật. (3)
+*Checkpoint event đầy đủ ở mọi đường:* payload
+`history.checkpoint` giờ luôn đủ `{content, summary,
+covered_through_id, covered_count, version, reason}` với
+`reason ∈ trigger|manual_compact|overflow_recovery` (preparer ghi reason
+theo đường tạo khối; outcome chuẩn hoá payload thiếu reason thành
+`trigger` để tương thích event cũ), và **mọi** lượt tạo khối nén đều phát
+đúng một event tại settle — grounded lẫn Thường (cache-hit cũng ghi kèm
+khi prepare đã nén); realtime head của đường chat và settle dùng chung
+`missing_session_events` để không trùng. Projector phía đọc: checkpoint
+bao phủ xa nhất **thay thế** mọi message tới hết `covered_through_id`
+(đứng ở đầu bản chiếu), các message sau giữ nguyên văn; checkpoint cũ
+không có `covered_through_id` giữ nguyên vị trí tương đối như trước.
+Giới hạn còn lại của đợt này: recovery chỉ bao quát các đường lỗi nổi lên
+tới `_run_scoped` (free loop, planner/reasoner của grounded) — overflow
+bị nuốt trong finalizer/facet pipeline (trả refusal/fallback legacy như
+hiện nay) và các lời gọi phụ (`_run_meta_answer`, direct-RAG fallback)
+chưa được bọc recovery; compaction recovery nén trên bản entries trong
+bộ nhớ chứ không ghi `chat_history_checkpoints` (lượt sau preparer tự nén
+lại từ DB như thường); một lượt vừa trigger vừa overflow có thể có hai
+event checkpoint (trigger ở realtime head + overflow ở settle) —
+projector luôn chọn bản bao phủ xa nhất nên ngữ nghĩa chiếu không đổi.
+
 Giới hạn còn lại: chưa có slash `/chat` hay DTO/frontend (mode chọn qua
 field `mode` sẵn có); anchor bị hủy mới ở mức
 "nearest FAILED + text/tool_records đã lưu được tới thời điểm settle":

@@ -271,6 +271,11 @@ class Settings(BaseSettings):
     HISTORY_COMPACTION_PROMPT_VERSION: str = "v1"
     HISTORY_COMPACTION_TIMEOUT_SECONDS: float = 30.0
     HISTORY_COMPACTION_MAX_OUTPUT_TOKENS: int = 1800
+    # Overflow recovery: when the provider rejects a turn for exceeding the
+    # model context window (real window smaller than our token estimate),
+    # force-compact history once and retry the turn's main model call.
+    # Only ever triggers on a genuine overflow error; off restores legacy.
+    HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED: bool = True
     # Pha 2 (compaction-checkpoint prod plan): off = legacy metadata_ store;
     # on = chat_history_checkpoints table with legacy dual-read/migrate-on-read.
     HISTORY_CHECKPOINT_TABLE_ENABLED: bool = False

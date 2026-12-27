@@ -41,6 +41,80 @@ def is_retryable(error: LLMError) -> bool:
     return error.code in _RETRYABLE_CODES
 
 
+#: Provider phrases for "input exceeds the model context window". Matched
+#: case-insensitively against the (redacted) error message / provider body.
+#: OpenAI/compat: "maximum context length" / code ``context_length_exceeded``;
+#: Anthropic: "prompt is too long"; Google: "input token count exceeds the
+#: maximum number of tokens"; plus common cross-provider variants.
+_CONTEXT_OVERFLOW_PHRASES = (
+    "maximum context length",
+    "context_length_exceeded",
+    "context length exceeded",
+    "exceeds maximum context",
+    "exceed context limit",
+    "prompt is too long",
+    "input token count exceeds",
+    "exceeds the maximum number of tokens",
+    "too many tokens",
+    "maximum number of tokens that can be processed",
+    "exceeds the maximum allowed input",
+    "input exceeds the maximum",
+)
+
+
+def _error_text_of(exc: BaseException) -> str:
+    parts: list[str] = []
+    message = getattr(exc, "message", None)
+    if isinstance(message, str) and message:
+        parts.append(message)
+    parts.append(str(exc))
+    for attr in ("body", "param"):
+        value = getattr(exc, attr, None)
+        if value:
+            parts.append(str(value))
+    response = getattr(exc, "response", None)
+    if response is not None:
+        parts.append(str(response))
+    return " ".join(parts).lower()
+
+
+def _overflow_candidate(exc: BaseException) -> bool:
+    """One exception in a chain: INVALID_REQUEST-family + overflow phrase."""
+    if isinstance(exc, LLMError):
+        # Structured errors must be the 400/422 family (or an explicit 413);
+        # a phrase in some other code (e.g. a 500 quoting the words) is not
+        # treated as a context overflow.
+        if exc.code != LLMFailureCode.INVALID_REQUEST and exc.status_code != 413:
+            return False
+    else:
+        status = _status_code_of(exc)
+        if status is not None and status not in {400, 413, 422}:
+            return False
+        if status == 413:
+            return True
+    text = _error_text_of(exc)
+    return any(phrase in text for phrase in _CONTEXT_OVERFLOW_PHRASES)
+
+
+def is_context_overflow_error(exc: BaseException | None) -> bool:
+    """True when ``exc`` (or anything it wraps) is a context-length overflow.
+
+    Pure classifier: walks the ``__cause__``/``__context__`` chain (agent
+    loop errors wrap the provider ``LLMError`` as their cause) and requires
+    both the invalid-request family and a known provider overflow phrase.
+    Ordinary 400s (bad tools, bad params, ...) return False.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _overflow_candidate(current):
+            return True
+        nxt = current.__cause__ or current.__context__
+        current = nxt if isinstance(nxt, BaseException) else None
+    return False
+
+
 def _status_code_of(exc: BaseException) -> int | None:
     for candidate in (exc, getattr(exc, "response", None), getattr(exc, "body", None)):
         if candidate is None:
@@ -336,6 +410,7 @@ __all__ = [
     "RetryPolicy",
     "call_with_fallback_routes",
     "compute_backoff_delay",
+    "is_context_overflow_error",
     "is_retryable",
     "map_provider_error",
     "run_with_retry",

@@ -221,7 +221,7 @@ def test_registry_unknown_and_unavailable_ids():
 def test_list_commands_shape():
     payload = list_commands()
     assert [c["id"] for c in payload["commands"]] == [
-        "explain", "compare", "find", "table", "sac", "plan",
+        "explain", "compare", "find", "table", "compact", "sac", "plan",
     ]
     assert [c["id"] for c in payload["unavailable"]] == [
         "goal", "browser", "debug", "terminal",

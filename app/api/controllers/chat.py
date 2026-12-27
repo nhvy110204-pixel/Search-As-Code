@@ -5,14 +5,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.dependencies.auth import get_current_user
 from app.config.settings import settings
 from app.core.database import SessionLocal, get_db
-from app.models.chat_session import ChatSession
 from app.models.user import User
 from app.schemas.dto.chat import ChatStreamRequest, SessionEventsResponse
 from app.services.agent.commands import list_commands
@@ -23,6 +21,7 @@ from app.services.agent.runtime.interaction import (
 )
 from app.services.chat.providers import ChatCompletionProvider, OpenAIChatCompletionProvider
 from app.services.chat.stream import ChatStreamService
+from app.services.chat.session_event_service import list_session_events_for_owner
 from app.services.chat.stream_state import stream_state_manager
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
@@ -151,52 +150,20 @@ def list_session_events(
     exist or belongs to another user is a 404 (never a 403, so existence
     is not leaked).
     """
-    session = db.execute(
-        select(ChatSession).where(
-            ChatSession.id == session_id,
-            ChatSession.user_id == current_user.id,
-        )
-    ).scalars().first()
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Chat session not found",
-        )
-    from app.services.chat.session_events import list_session_events as _list_events
-    if isinstance(assistant_message_id, uuid.UUID):
-        from app.models.chat_stream_run import ChatStreamRun
-        matching_run = db.execute(
-            select(ChatStreamRun.id).where(
-                ChatStreamRun.session_id == session_id,
-                ChatStreamRun.assistant_message_id == assistant_message_id,
-            ).order_by(ChatStreamRun.created_at.desc()).limit(1)
-        ).scalar_one_or_none()
-        if matching_run is None or (isinstance(run_id, uuid.UUID) and run_id != matching_run):
-            return {"session_id": session_id, "events": []}
-        run_id = matching_run
-
     # Direct (non-FastAPI) calls see the Query() defaults; normalise so the
     # handler is testable without the framework plumbing.
-    rows = _list_events(
+    result = list_session_events_for_owner(
         db,
         session_id=session_id,
+        user_id=current_user.id,
         run_id=run_id if isinstance(run_id, uuid.UUID) else None,
+        assistant_message_id=(
+            assistant_message_id if isinstance(assistant_message_id, uuid.UUID) else None
+        ),
         after_seq=after_seq if isinstance(after_seq, int) else 0,
         limit=limit if isinstance(limit, int) else 200,
     )
-    return {
-        "session_id": session_id,
-        "events": [
-            {
-                "seq": row.seq,
-                "event_type": row.event_type,
-                "run_id": row.run_id,
-                "payload": row.payload or {},
-                "created_at": row.created_at,
-            }
-            for row in rows
-        ],
-    }
+    return result
 
 
 @router.post("/stream/{run_id}/cancel", status_code=status.HTTP_204_NO_CONTENT)

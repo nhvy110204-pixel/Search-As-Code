@@ -5,7 +5,11 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app.core.logger import service_boundary
 from app.models.session_event import SessionEvent
+from app.repositories.session_event import SessionEventRepository
+from app.repositories.session_event_archive import SessionEventArchiveRepository
+from app.services.chat.session_event_lifecycle import load_archived_session_events
 
 
 def project_event_messages(events: list[Any], branch_ids: list[str]) -> list[dict[str, str]] | None:
@@ -117,9 +121,10 @@ def shadow_compare(db: Any, session_id: Any, history: list[Any]) -> str:
 #     the log (same statuses, no result_summary) projects its status as
 #     the ToolMessage content.
 # Checkpoint events (phase B): the preparer records a
-# ``history.checkpoint`` payload when it compacts history for a chat
-# turn and the outcome settle emits it once; the projector places it
-# after its ``covered_through_id`` in the branch chain. Control events
+# ``history.checkpoint`` payload when it compacts history for any-mode
+# turn and the outcome settle emits it once; the most-covering
+# checkpoint replaces every message up to its ``covered_through_id``
+# (standing at the head) and later messages stay verbatim. Control events
 # (loop.*, turn.*, scope.*, cache.hit, tool.step/tool.dispatch
 # bookkeeping) are skipped.
 
@@ -169,20 +174,69 @@ def _event_run_id(event: Any) -> str:
 
 
 def _event_as_dict(row: Any) -> dict[str, Any]:
+    if isinstance(row, dict):
+        return {
+            "event_type": str(row.get("event_type") or ""),
+            "payload": row.get("payload") or {},
+            "run_id": row.get("run_id"),
+            "seq": row.get("seq"),
+            "created_at": row.get("created_at"),
+        }
     return {
         "event_type": row.event_type,
         "payload": row.payload or {},
-        "run_id": str(row.run_id) if getattr(row, "run_id", None) else None,
+        "run_id": getattr(row, "run_id", None),
         "seq": row.seq,
+        "created_at": getattr(row, "created_at", None),
     }
 
 
+def _archived_events(
+    db: Any,
+    session_id: Any,
+    *,
+    after_seq: int | None = None,
+    storage: Any | None = None,
+) -> list[dict[str, Any]]:
+    archives = SessionEventArchiveRepository(db).list_complete_for_session(
+        session_id, after_seq=after_seq
+    )
+    events: list[dict[str, Any]] = []
+    for archive in archives:
+        events.extend(
+            load_archived_session_events(archive, storage=storage)
+        )
+    return events
+
+
+def _event_seq(event: Any) -> int | None:
+    raw = event.get("seq") if isinstance(event, dict) else getattr(event, "seq", None)
+    return int(raw) if isinstance(raw, (int, float)) else None
+
+
+def _event_payload(event: Any) -> dict[str, Any]:
+    raw = event.get("payload") if isinstance(event, dict) else getattr(event, "payload", None)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _event_type(event: Any) -> str:
+    raw = event.get("event_type") if isinstance(event, dict) else getattr(event, "event_type", "")
+    return str(raw or "")
+
+
+def _event_is_archived_stub(event: Any) -> bool:
+    payload = _event_payload(event)
+    return bool(payload.get("archived"))
+
+
+@service_boundary("Load Recent Session Events")
 def load_recent_session_events(
     db: Any,
     session_id: Any,
     *,
     limit: int = 600,
     branch_message_ids: list[Any] | None = None,
+    storage: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Most recent projector-relevant events of a session, ascending by seq.
 
@@ -202,6 +256,7 @@ def load_recent_session_events(
     across branches). ``None`` keeps the legacy session-wide read.
     """
     if branch_message_ids is not None:
+        event_repository = SessionEventRepository(db)
         branch: list[str] = []
         seen_branch: set[str] = set()
         for raw in branch_message_ids or []:
@@ -211,27 +266,32 @@ def load_recent_session_events(
                 branch.append(text)
         if not branch:
             return []
+        archived_events = _archived_events(db, session_id, storage=storage)
         by_seq: dict[Any, Any] = {}
 
         def _collect(rows: Any) -> None:
             for row in rows or []:
-                seq = getattr(row, "seq", None)
-                by_seq[seq if seq is not None else id(row)] = row
+                seq = _event_seq(row)
+                key = seq if seq is not None else id(row)
+                previous = by_seq.get(key)
+                if previous is not None and not _event_is_archived_stub(previous):
+                    if _event_is_archived_stub(row):
+                        continue
+                by_seq[key] = row
 
-        message_rows = list(db.execute(
-            select(SessionEvent)
-            .where(
-                SessionEvent.session_id == session_id,
-                SessionEvent.event_type.in_(["message.user", "message.assistant"]),
-                SessionEvent.payload["message_id"].as_string().in_(branch),
-            )
-            .order_by(SessionEvent.seq.asc())
-        ).scalars().all())
+        message_rows = event_repository.list_branch_messages(session_id, branch)
         _collect(message_rows)
+        archived_message_rows = [
+            event for event in archived_events
+            if _event_type(event) in ("message.user", "message.assistant")
+            and str(_event_payload(event).get("message_id") or "") in seen_branch
+        ]
+        message_rows.extend(archived_message_rows)
+        _collect(archived_message_rows)
         run_ids: list[Any] = []
         seen_runs: set[str] = set()
         for row in message_rows:
-            run_id = getattr(row, "run_id", None)
+            run_id = row.get("run_id") if isinstance(row, dict) else getattr(row, "run_id", None)
             if run_id and str(run_id) not in seen_runs:
                 seen_runs.add(str(run_id))
                 run_ids.append(run_id)
@@ -241,63 +301,111 @@ def load_recent_session_events(
             "compaction.checkpoint", "message.system",
         )
         if run_ids:
-            _collect(list(db.execute(
-                select(SessionEvent)
-                .where(
-                    SessionEvent.session_id == session_id,
-                    SessionEvent.run_id.in_(run_ids),
-                    SessionEvent.event_type.in_(_branch_side_types),
-                )
-                .order_by(SessionEvent.seq.asc())
-            ).scalars().all()))
+            _collect(event_repository.list_for_runs(
+                session_id, run_ids, _branch_side_types
+            ))
+        for event in archived_events:
+            event_type = _event_type(event)
+            payload = _event_payload(event)
+            run_id = str(event.get("run_id") or "")
+            seq = _event_seq(event)
+            is_run_event = event_type in _branch_side_types and run_id in seen_runs
+            is_checkpoint = (
+                event_type in ("history.checkpoint", "checkpoint.created", "compaction.checkpoint")
+                and str(payload.get("covered_through_id") or "") in seen_branch
+            )
+            is_runless_side_event = (
+                event_type in _branch_side_types
+                and not run_id
+                and bool(message_rows)
+                and seq is not None
+                and min((_event_seq(row) or 0) for row in message_rows)
+                <= seq
+                <= max((_event_seq(row) or 0) for row in message_rows)
+            )
+            if is_run_event or is_checkpoint or is_runless_side_event:
+                _collect([event])
         # Checkpoint events anchored to a covered branch message, even
         # when their run is not among the branch messages' runs (e.g. a
         # compaction settled on a turn whose own messages are newer than
         # the selected history window).
-        _collect(list(db.execute(
-            select(SessionEvent)
-            .where(
-                SessionEvent.session_id == session_id,
-                SessionEvent.event_type.in_(
-                    ("history.checkpoint", "checkpoint.created", "compaction.checkpoint")
-                ),
-                SessionEvent.payload["covered_through_id"].as_string().in_(branch),
-            )
-            .order_by(SessionEvent.seq.asc())
-        ).scalars().all()))
+        _collect(event_repository.list_checkpoints_for_messages(session_id, branch))
         if message_rows:
-            seqs = [row.seq for row in message_rows if isinstance(row.seq, (int, float))]
+            seqs = [
+                _event_seq(row)
+                for row in message_rows
+                if _event_seq(row) is not None
+            ]
             if seqs:
-                _collect(list(db.execute(
-                    select(SessionEvent)
-                    .where(
-                        SessionEvent.session_id == session_id,
-                        SessionEvent.run_id.is_(None),
-                        SessionEvent.seq >= min(seqs),
-                        SessionEvent.seq <= max(seqs),
-                        SessionEvent.event_type.in_(_branch_side_types),
-                    )
-                    .order_by(SessionEvent.seq.asc())
-                ).scalars().all()))
+                _collect(event_repository.list_runless_events_between(
+                    session_id,
+                    seq_from=min(seqs),
+                    seq_to=max(seqs),
+                    event_types=_branch_side_types,
+                ))
         rows = sorted(
             by_seq.values(),
-            key=lambda r: (r.seq if isinstance(r.seq, (int, float)) else 0),
+            key=lambda row: _event_seq(row) or 0,
         )
         cap = max(1, int(limit or 600))
         if len(rows) > cap:
             rows = rows[-cap:]
         return [_event_as_dict(row) for row in rows]
-    rows = list(db.execute(
-        select(SessionEvent)
-        .where(
-            SessionEvent.session_id == session_id,
-            SessionEvent.event_type.in_(PROJECTOR_EVENT_TYPES),
-        )
-        .order_by(SessionEvent.seq.desc())
-        .limit(max(1, int(limit)))
-    ).scalars().all())
-    rows.reverse()
-    return [_event_as_dict(row) for row in rows]
+    rows = SessionEventRepository(db).list_recent_projector_events(
+        session_id, event_types=PROJECTOR_EVENT_TYPES, limit=limit
+    )
+    archived_events = _archived_events(db, session_id, storage=storage)
+    by_seq: dict[int, Any] = {}
+    for row in [*archived_events, *reversed(rows)]:
+        if _event_type(row) not in PROJECTOR_EVENT_TYPES:
+            continue
+        seq = _event_seq(row)
+        if seq is None:
+            continue
+        previous = by_seq.get(seq)
+        if previous is not None and not _event_is_archived_stub(previous):
+            if _event_is_archived_stub(row):
+                continue
+        by_seq[seq] = row
+    latest = sorted(by_seq.values(), key=lambda event: _event_seq(event) or 0)[-max(1, int(limit)):]
+    return [_event_as_dict(row) for row in latest]
+
+
+@service_boundary("List Session Events With Archives")
+def list_session_events_with_archives(
+    db: Any,
+    session_id: Any,
+    *,
+    run_id: Any = None,
+    after_seq: int = 0,
+    limit: int = 200,
+    storage: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Return one seq-ordered page across hot rows and verified archives."""
+    hot_rows = SessionEventRepository(db).list_after_seq(
+        session_id,
+        after_seq=int(after_seq or 0),
+        run_id=run_id,
+        limit=int(limit),
+        include_archived_stubs=False,
+    )
+    archived_events = _archived_events(
+        db, session_id, after_seq=int(after_seq or 0), storage=storage
+    )
+    by_seq: dict[int, dict[str, Any]] = {}
+    for event in archived_events:
+        seq = _event_seq(event)
+        if seq is None or seq <= int(after_seq or 0):
+            continue
+        if run_id is not None and str(event.get("run_id") or "") != str(run_id):
+            continue
+        by_seq[seq] = event
+    for row in hot_rows:
+        seq = _event_seq(row)
+        if seq is not None and seq not in by_seq:
+            by_seq[seq] = _event_as_dict(row)
+    ordered = [by_seq[seq] for seq in sorted(by_seq)[:max(1, int(limit))]]
+    return [_event_as_dict(event) for event in ordered]
 
 
 def _projector_args(raw: Any) -> dict[str, Any]:
@@ -371,9 +479,10 @@ def project_messages_from_events(
       are projected, in exactly that order; tool events attach via the
       run of their assistant message (falling back to the next
       assistant in seq order for run-less/backfilled events), and the
-      single most-covering ``history.checkpoint`` (see below) is placed
-      right after its ``covered_through_id`` (or at the head when that
-      id is outside the selected window);
+      single most-covering ``history.checkpoint`` (see below) replaces
+      every message up to its ``covered_through_id`` and stands at the
+      head (later messages stay verbatim; when that id is outside the
+      selected window it also stands at the head, replacing nothing);
     * otherwise messages are walked along ``parent_message_id`` payload
       links (roots sorted by seq, children after their parent), with
       messages lacking a parent falling back to seq order among roots.
@@ -384,7 +493,9 @@ def project_messages_from_events(
     than invented into a turn. Checkpoint events: in branch mode only
     the checkpoint covering the most branch messages is projected
     (later compactions fold earlier ones in, mirroring the preparer's
-    single-slot checkpoint); unanchored mode keeps every checkpoint in
+    single-slot checkpoint) and it replaces the covered span; unanchored
+    mode does the same replacement when a checkpoint names a covered
+    message in the projection, otherwise it keeps every checkpoint in
     seq-relative position. Everything else (``loop.*``/``turn.*``/
     ``scope.*``/``cache.hit``) is control/telemetry: skipped.
     """
@@ -424,17 +535,22 @@ def project_messages_from_events(
     for record in by_seq:
         if record["event_type"] not in ("message.user", "message.assistant"):
             continue
-        message_id = str(record["payload"].get("message_id") or "")
+        payload = record["payload"]
+        if payload.get("archived") or payload.get("purged"):
+            continue
+        message_id = str(payload.get("message_id") or "")
         if not message_id or message_id in nodes_by_id:
             continue
         parent_raw = (
-            record["payload"].get("parent_message_id")
-            or record["payload"].get("parent_id")
+            payload.get("parent_message_id")
+            or payload.get("parent_id")
         )
+        raw_content = payload.get("content")
         node = {
             "message_id": message_id,
             "role": "user" if record["event_type"] == "message.user" else "assistant",
-            "content": record["payload"].get("content"),
+            "content": raw_content,
+            "has_content": isinstance(raw_content, str),
             "parent_id": str(parent_raw) if parent_raw else None,
             "run_id": record["run_id"],
             "sort_seq": record["sort_seq"],
@@ -452,6 +568,8 @@ def project_messages_from_events(
         ordered: list[dict[str, Any]] = [
             nodes_by_id[mid] for mid in branch if mid in nodes_by_id
         ]
+        if len(ordered) != len(branch):
+            return []
     else:
         children: dict[str, list[dict[str, Any]]] = {}
         roots: list[dict[str, Any]] = []
@@ -552,6 +670,14 @@ def project_messages_from_events(
     checkpoint_records = [
         r for r in by_seq if r["event_type"] in _CHECKPOINT_EVENT_TYPES
     ]
+    # Index in ``ordered`` up to (and including) which the winning
+    # checkpoint replaces messages: nodes at or before it are dropped
+    # from the projection and the checkpoint stands at the head instead.
+    # -1 = no covering checkpoint (legacy insert-in-place behaviour).
+    # Legacy checkpoint payloads without ``reason`` are treated as
+    # trigger compactions here — coverage, not reason, drives replacement.
+    covered_cutoff = -1
+    ordered_index = {node["message_id"]: i for i, node in enumerate(ordered)}
     if checkpoint_records:
         if branch is not None:
             included: list[dict[str, Any]] = []
@@ -570,10 +696,7 @@ def project_messages_from_events(
                     covered = str(record["payload"].get("covered_through_id") or "")
                     idx = branch_index.get(covered, -1)
                     if idx < 0 and covered in ordered_ids:
-                        idx = next(
-                            (i for i, n in enumerate(ordered) if n["message_id"] == covered),
-                            -1,
-                        )
+                        idx = ordered_index.get(covered, -1)
                     return (idx, record["sort_seq"], record["pos"])
 
                 best = max(included, key=_coverage)
@@ -581,27 +704,52 @@ def project_messages_from_events(
                 if text:
                     covered = str(best["payload"].get("covered_through_id") or "")
                     if covered in ordered_ids:
-                        insert_at = next(
-                            i for i, n in enumerate(ordered) if n["message_id"] == covered
-                        ) + 1
+                        # The checkpoint replaces every message up to and
+                        # including covered_through_id; later messages
+                        # stay verbatim after it.
+                        covered_cutoff = ordered_index[covered]
+                        checkpoint_blocks.append((0, text))
                     elif covered and covered in branch_index:
                         # Covered span fell outside the selected window:
                         # the checkpoint stands at the head (legacy slot).
-                        insert_at = 0
+                        checkpoint_blocks.append((0, text))
                     else:
-                        insert_at = 0
-                    checkpoint_blocks.append((insert_at, text))
+                        checkpoint_blocks.append((0, text))
         else:
-            for record in checkpoint_records:
-                text = _checkpoint_text(record["payload"])
-                if not text:
-                    continue
-                insert_at = len(ordered)
-                for idx, node in enumerate(ordered):
-                    if node["sort_seq"] > record["sort_seq"]:
-                        insert_at = idx
-                        break
-                checkpoint_blocks.append((insert_at, text))
+            covering = [
+                record
+                for record in checkpoint_records
+                if str(record["payload"].get("covered_through_id") or "") in ordered_index
+                and _checkpoint_text(record["payload"])
+            ]
+            if covering:
+                def _covering_key(record: dict[str, Any]) -> tuple[int, float, int]:
+                    covered = str(record["payload"].get("covered_through_id") or "")
+                    return (ordered_index.get(covered, -1), record["sort_seq"], record["pos"])
+
+                best = max(covering, key=_covering_key)
+                covered_cutoff = ordered_index[
+                    str(best["payload"].get("covered_through_id") or "")
+                ]
+                checkpoint_blocks.append((0, _checkpoint_text(best["payload"])))
+            else:
+                for record in checkpoint_records:
+                    text = _checkpoint_text(record["payload"])
+                    if not text:
+                        continue
+                    insert_at = len(ordered)
+                    for idx, node in enumerate(ordered):
+                        if node["sort_seq"] > record["sort_seq"]:
+                            insert_at = idx
+                            break
+                    checkpoint_blocks.append((insert_at, text))
+
+    if covered_cutoff >= 0:
+        ordered = ordered[covered_cutoff + 1:]
+        ordered_ids = {node["message_id"] for node in ordered}
+
+    if any(not node.get("has_content") for node in ordered):
+        return []
 
     checkpoints_at: dict[int, list[str]] = {}
     for insert_at, text in checkpoint_blocks:

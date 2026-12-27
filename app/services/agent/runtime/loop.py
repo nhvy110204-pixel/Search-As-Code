@@ -19,6 +19,7 @@ Invariants carried over from the graph/stream path (do not weaken):
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -28,6 +29,7 @@ from typing import Any, Protocol
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from app.config.settings import settings
+from app.core.llm.retry import is_context_overflow_error
 from app.core.llm.types import LLMError
 from app.core.llm.usage_tracking import (
     TokenUsageCollector,
@@ -78,7 +80,13 @@ from app.services.agent.runtime.sse_payloads import (
     retrieval_preview_payload as _retrieval_preview_payload,
     safe_debug_text,
 )
-from app.services.agent.runtime.state import AgentRunState
+from app.services.agent.runtime.state import (
+    AgentRunState,
+    ConversationSlice,
+    MetricsAccumulator,
+    SearchProgress,
+    SynthesisState,
+)
 from app.services.agent.runtime.stream_bus import StreamBus
 from app.services.agent.steps.citation_support import _missing_answer_facets
 from app.services.agent.steps.finalizer_repairs import (
@@ -435,55 +443,150 @@ class AgentLoopRunner:
         with token_usage_scope(_collector):
             return await self._run_scoped(run_state, config, _collector)
 
+    def _snapshot_run_values(self, run_state: AgentRunState) -> dict[str, Any]:
+        """Turn-start values copy for overflow-recovery restore.
+
+        Every value is deep-copied except the realtime session-event sink
+        (it holds a session factory / live writer, not turn data) and the
+        already-frozen mode snapshot object, both referenced as-is.
+        """
+        snapshot: dict[str, Any] = {}
+        for key, value in (run_state.values or {}).items():
+            if key in {"_session_event_sink", "mode_snapshot"}:
+                snapshot[key] = value
+                continue
+            try:
+                snapshot[key] = copy.deepcopy(value)
+            except Exception:
+                snapshot[key] = value
+        return snapshot
+
+    def _restore_run_values(
+        self, run_state: AgentRunState, snapshot: dict[str, Any]
+    ) -> None:
+        restored: dict[str, Any] = {}
+        for key, value in snapshot.items():
+            if key in {"_session_event_sink", "mode_snapshot"}:
+                restored[key] = value
+                continue
+            try:
+                restored[key] = copy.deepcopy(value)
+            except Exception:
+                restored[key] = value
+        run_state.values.clear()
+        run_state.values.update(restored)
+        run_state.conversation = ConversationSlice()
+        run_state.search = SearchProgress()
+        run_state.synthesis = SynthesisState()
+        run_state.metrics = MetricsAccumulator()
+        run_state.is_complete = False
+        run_state.sync_from_values()
+
     async def _run_scoped(
         self, run_state: AgentRunState, config: Any, collector: TokenUsageCollector
     ) -> AgentRunState:
         try:
-            if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
-                # §3.6: freeze the mode snapshot for this run; later turns
-                # resolve their own snapshot, this one never mutates.
-                try:
-                    snapshot = ModeRouter().resolve_for_state(run_state.values)
-                except Exception:
-                    logger.warning("Mode resolution failed; continuing without snapshot", exc_info=True)
-                else:
-                    run_state.mode_snapshot = snapshot
-                    run_state.values["mode_snapshot"] = snapshot.to_dict()
-                    run_state.values["agent_mode"] = snapshot.mode_id
-            if self._is_free_loop(run_state):
-                # Mode Thường (FREE_LOOP): one append-only conversation, no
-                # planner/facet/citation stages at all. See
-                # docs/normal-free-loop-pattern.md §3.
-                await self._run_free_loop(run_state, config)
+            from app.services.chat.compaction_recovery import (
+                compact_history_entries_async,
+                run_with_overflow_recovery,
+            )
+
+            _snapshot = self._snapshot_run_values(run_state)
+            _overflow_tool_result_cache: dict[tuple[str, str], ToolResult] = {}
+            _overflow_tool_cache_replay = False
+            _summarizer = None
+            if isinstance(config, dict):
+                _cfg = config.get("configurable")
+                if isinstance(_cfg, dict):
+                    _candidate = _cfg.get("history_compaction_summarize")
+                    if callable(_candidate):
+                        _summarizer = _candidate
+
+            async def _operation(rebuilt: Any = None) -> AgentRunState:
+                nonlocal _overflow_tool_cache_replay
+                if rebuilt is not None:
+                    _overflow_tool_cache_replay = True
+                    _entries, _checkpoint = rebuilt
+                    self._restore_run_values(run_state, _snapshot)
+                    _values = run_state.values
+                    _values["conversation_history"] = _entries
+                    _values["history_checkpoint"] = dict(_checkpoint)
+                    _history_events = list(_values.get("history_events") or [])
+                    _history_events.append({
+                        "event_type": "history.checkpoint",
+                        "payload": dict(_checkpoint),
+                    })
+                    _values["history_events"] = _history_events
+                    # The realtime head was already committed with the
+                    # failed attempt; drop it from the sink replay so the
+                    # retry does not duplicate turn.started/message.user.
+                    _sink = _values.get("_session_event_sink")
+                    if isinstance(_sink, (list, tuple)) and len(_sink) == 2:
+                        _values["_session_event_sink"] = (_sink[0], [])
+                run_state.values["_overflow_tool_result_cache"] = (
+                    _overflow_tool_result_cache
+                )
+                run_state.values["_overflow_tool_cache_replay"] = (
+                    _overflow_tool_cache_replay
+                )
                 run_state.sync_from_values()
-                self._emit(
-                    "run.completed",
-                    {
-                        "status": "completed",
-                        "validated": bool(
-                            run_state.synthesis.validated_final_answer
-                        ),
-                    },
+                result = await self._dispatch_run(run_state, config)
+                if rebuilt is not None:
+                    _cp = dict(rebuilt[1])
+                    _events = run_state.values.get("session_events")
+                    if not isinstance(_events, list):
+                        _events = []
+                        run_state.values["session_events"] = _events
+                    _events.append({
+                        "event_type": "history.checkpoint",
+                        "payload": _cp,
+                    })
+                    logger.info(
+                        "history overflow recovery completed run_id=%s reason=overflow_recovery",
+                        run_state.identity.run_id,
+                    )
+                return result
+
+            async def _rebuild() -> Any:
+                _entries = copy.deepcopy(_snapshot.get("conversation_history") or [])
+                return await compact_history_entries_async(
+                    _entries,
+                    llm_summarize=_summarizer, reason="overflow_recovery",
                 )
-                return run_state
-            await self._search_loop(run_state, config)
-            if run_state.values.get("plan_review_decision") not in (None, "", "approved"):
-                # The plan was rejected or the review wait timed out: the
-                # turn stops before any retrieval happens and answers with
-                # the notice the gate already wrote into ``final_answer``.
-                # No synthesis, no memory extraction - nothing was learned.
-                notice = str(run_state.values.get("final_answer") or "")
-                run_state.synthesis.final_answer = notice
-                run_state.synthesis.validated_final_answer = notice
-                if notice:
-                    self._emit("message.delta", {"content": notice})
-                self._emit(
-                    "run.completed",
-                    {"status": "completed", "validated": False},
-                )
-                return run_state
-            await self._synthesis_loop(run_state, config)
-            await self._memory_extraction_step(run_state, config)
+
+            return await run_with_overflow_recovery(
+                _operation,
+                rebuild=_rebuild,
+                enabled=bool(
+                    getattr(settings, "HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED", True)
+                ),
+            )
+        finally:
+            run_state.values["token_usage"] = collector.totals()
+            run_state.values["token_usage_records"] = [
+                dict(vars(record)) for record in collector.records
+            ]
+            self._bus.mark_closed()
+
+    async def _dispatch_run(
+        self, run_state: AgentRunState, config: Any
+    ) -> AgentRunState:
+        if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
+            # §3.6: freeze the mode snapshot for this run; later turns
+            # resolve their own snapshot, this one never mutates.
+            try:
+                snapshot = ModeRouter().resolve_for_state(run_state.values)
+            except Exception:
+                logger.warning("Mode resolution failed; continuing without snapshot", exc_info=True)
+            else:
+                run_state.mode_snapshot = snapshot
+                run_state.values["mode_snapshot"] = snapshot.to_dict()
+                run_state.values["agent_mode"] = snapshot.mode_id
+        if self._is_free_loop(run_state):
+            # Mode Thường (FREE_LOOP): one append-only conversation, no
+            # planner/facet/citation stages at all. See
+            # docs/normal-free-loop-pattern.md §3.
+            await self._run_free_loop(run_state, config)
             run_state.sync_from_values()
             self._emit(
                 "run.completed",
@@ -495,12 +598,35 @@ class AgentLoopRunner:
                 },
             )
             return run_state
-        finally:
-            run_state.values["token_usage"] = collector.totals()
-            run_state.values["token_usage_records"] = [
-                dict(vars(record)) for record in collector.records
-            ]
-            self._bus.mark_closed()
+        await self._search_loop(run_state, config)
+        if run_state.values.get("plan_review_decision") not in (None, "", "approved"):
+            # The plan was rejected or the review wait timed out: the
+            # turn stops before any retrieval happens and answers with
+            # the notice the gate already wrote into ``final_answer``.
+            # No synthesis, no memory extraction - nothing was learned.
+            notice = str(run_state.values.get("final_answer") or "")
+            run_state.synthesis.final_answer = notice
+            run_state.synthesis.validated_final_answer = notice
+            if notice:
+                self._emit("message.delta", {"content": notice})
+            self._emit(
+                "run.completed",
+                {"status": "completed", "validated": False},
+            )
+            return run_state
+        await self._synthesis_loop(run_state, config)
+        await self._memory_extraction_step(run_state, config)
+        run_state.sync_from_values()
+        self._emit(
+            "run.completed",
+            {
+                "status": "completed",
+                "validated": bool(
+                    run_state.synthesis.validated_final_answer
+                ),
+            },
+        )
+        return run_state
 
     # -- FREE_LOOP (mode Thường) --------------------------------------------
     def _is_free_loop(self, run_state: AgentRunState) -> bool:
@@ -546,6 +672,17 @@ class AgentLoopRunner:
         """
         ctx.turn_number = round_number
         mounted_set = set(mounted)
+        cached_tool_results = ctx.extras.get("overflow_tool_result_cache")
+        reuse_cached_results = bool(
+            ctx.extras.get("overflow_tool_cache_replay")
+            and isinstance(cached_tool_results, dict)
+        )
+
+        def _cache_key(action: dict[str, Any]) -> tuple[str, str]:
+            return (
+                str(action["canonical"]),
+                json.dumps(action.get("args") or {}, sort_keys=True, default=str),
+            )
 
         async def _segment(indices: list[int]) -> dict[int, ToolResult]:
             results: dict[int, ToolResult] = {}
@@ -570,6 +707,8 @@ class AgentLoopRunner:
                         success=False,
                         metadata={"error_type": "ValidationError", "tool": canonical},
                     )
+                elif reuse_cached_results and _cache_key(act) in cached_tool_results:
+                    results[idx] = cached_tool_results[_cache_key(act)]
                 else:
                     to_run.append(idx)
             if to_run:
@@ -587,6 +726,8 @@ class AgentLoopRunner:
                 batch_results = await registry.execute_batch(requests, ctx)
                 for idx, batch_result in zip(to_run, batch_results):
                     results[idx] = batch_result
+                    if isinstance(cached_tool_results, dict):
+                        cached_tool_results[_cache_key(actions[idx])] = batch_result
             return results
 
         sandbox_idx: int | None = None
@@ -916,6 +1057,13 @@ class AgentLoopRunner:
                     "payload": {"call_id": str(act["tool_call_id"]), "name": act["canonical"]},
                 })
             ctx.extras["session_event_dispatch"] = record_dispatch
+        if isinstance(values.get("_overflow_tool_result_cache"), dict):
+            ctx.extras["overflow_tool_result_cache"] = values[
+                "_overflow_tool_result_cache"
+            ]
+            ctx.extras["overflow_tool_cache_replay"] = bool(
+                values.get("_overflow_tool_cache_replay")
+            )
         if self._bus is not None:
             # Same host-side hook tool_calling uses (ask.user events).
             ctx.extras["emit_event"] = self._bus.publish
@@ -1042,6 +1190,10 @@ class AgentLoopRunner:
                     values["final_answer"] = "".join(answer_parts)
                 raise
             except Exception as exc:
+                if is_context_overflow_error(exc):
+                    if round_live_emitted:
+                        self._emit("message.reset", {})
+                    raise
                 if _is_llm_failure(exc):
                     if answer_parts or (native_supported and text_parts):
                         if native_supported and text_parts:
@@ -1608,6 +1760,8 @@ class AgentLoopRunner:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if is_context_overflow_error(exc):
+                    raise
                 if _is_llm_failure(exc):
                     if _has_valid_selected_evidence(run_state):
                         # Graceful degradation: answer from collected evidence.
@@ -1802,7 +1956,9 @@ class AgentLoopRunner:
                     partial = await finalize_facets(run_state.values, config)
             except (StreamCancelled, asyncio.CancelledError):
                 raise
-            except Exception:
+            except Exception as exc:
+                if is_context_overflow_error(exc):
+                    raise
                 logger.warning(
                     "Facet pipeline failed; falling back to legacy finalizer run_id=%s",
                     run_state.identity.run_id,

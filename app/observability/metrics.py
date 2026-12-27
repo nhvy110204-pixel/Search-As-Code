@@ -139,6 +139,36 @@ SESSION_EVENT_PROJECTOR_BUILD_SECONDS = Histogram(
     buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, float("inf")),
 )
 
+HISTORY_COMPACTION_TOTAL = Counter(
+    "history_compaction_total",
+    "History compaction outcomes by implementation and result",
+    ["method", "result"],
+)
+
+HISTORY_CHECKPOINT_IO_ERRORS_TOTAL = Counter(
+    "history_checkpoint_io_errors_total",
+    "History checkpoint persistence errors by operation",
+    ["operation"],
+)
+
+OVERFLOW_RECOVERY_TOTAL = Counter(
+    "overflow_recovery_total",
+    "Context overflow recovery attempts by result",
+    ["result"],
+)
+
+SESSION_EVENT_WRITES_TOTAL = Counter(
+    "session_event_writes_total",
+    "Session event writes by path and result",
+    ["path", "result"],
+)
+
+SESSION_EVENT_LIFECYCLE_TOTAL = Counter(
+    "session_event_lifecycle_total",
+    "Session event lifecycle task outcomes",
+    ["operation", "result"],
+)
+
 # Ingestion pipeline metrics
 UPLOAD_REQUESTS_TOTAL = Counter(
     'upload_requests_total',

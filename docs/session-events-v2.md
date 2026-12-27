@@ -9,14 +9,16 @@ that turn; settlement retains the in-memory events where available.
 
 * `SESSION_EVENT_REALTIME_ENABLED` defaults to true. Set it to false to
   return free-loop turns to the V1 settle-time writer.
-* `HISTORY_EVENT_PROJECTOR_ENABLED` defaults to false. When enabled, the
-  chat path compares event-derived content, tool records, tool order and
-  citations with the existing branch history. It logs match, mismatch or
-  incomplete. Live prompts and the grounded path remain unchanged.
+* `HISTORY_EVENT_PROJECTOR_ENABLED` defaults to true for the free-loop chat
+  path. When enabled, history is projected from session events; empty,
+  incomplete, or failed projections fall back to the existing branch history.
+  Shadow comparison still records event-derived content, tool records, tool
+  order, and citations. Grounded modes remain unchanged.
 
-The projector comparison is intentionally shadow-only. Older turns may be
-incomplete until backfilled. Event sequence is per session and branch selection
-continues to follow message parent IDs.
+Older turns may be incomplete until backfilled. Event sequence is per session
+and branch selection continues to follow message parent IDs. Archived events
+are rehydrated from sha256-verified cold archives for both chat projection and
+the session-events API.
 
 ## Maintenance
 
@@ -40,6 +42,9 @@ archives are sha256-verified gzip JSONL indexed in
 `session_event_archives`; read them back with
 `load_archived_session_events`. Retention deletes rows only for
 soft-deleted sessions past `SESSION_EVENT_PAYLOAD_RETENTION_DAYS`.
+The archive task runs at 00:00 UTC and payload purge at 01:00 UTC via
+Celery crontab schedules. Lifecycle task results and partial failures are
+exposed through `session_event_lifecycle_total`.
 
 ## Recovery boundaries
 

@@ -55,4 +55,13 @@ class SessionEvent(UUIDMixin, Base):
             "session_id", "seq", name="uq_session_events_session_id_seq"
         ),
         Index("ix_session_events_session_event_type", "session_id", "event_type"),
+        Index("ix_session_events_created_at", "created_at"),
+        Index(
+            "ix_session_events_payload_message_id",
+            text("(payload ->> 'message_id')"),
+        ),
+        Index(
+            "ix_session_events_payload_covered_through_id",
+            text("(payload ->> 'covered_through_id')"),
+        ),
     )

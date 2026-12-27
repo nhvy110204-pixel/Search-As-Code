@@ -23,6 +23,9 @@ from app.repositories.agent_tool_call import AgentToolCallRepository
 from app.repositories.user_memory import UserMemoryRepository
 from app.repositories.memory_event import MemoryEventRepository
 from app.repositories.system_config import SystemConfigRepository
+from app.repositories.chat_history_checkpoint import ChatHistoryCheckpointRepository
+from app.repositories.session_event import SessionEventRepository
+from app.repositories.session_event_archive import SessionEventArchiveRepository
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,9 @@ class UnitOfWork(AbstractContextManager):
         self.user_memories = UserMemoryRepository(self.db)
         self.memory_events = MemoryEventRepository(self.db)
         self.system_configs = SystemConfigRepository(self.db)
+        self.chat_history_checkpoints = ChatHistoryCheckpointRepository(self.db)
+        self.session_events = SessionEventRepository(self.db)
+        self.session_event_archives = SessionEventArchiveRepository(self.db)
 
     def __call__(self):
         return self

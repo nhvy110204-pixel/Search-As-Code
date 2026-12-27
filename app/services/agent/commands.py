@@ -86,6 +86,14 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         ),
         citation_mode=None,
     ),
+    "compact": CommandDefinition(
+        id="compact",
+        label="Compact",
+        detail="Thu gọn lịch sử hội thoại cũ rồi trả lời tiếp từ lịch sử đã nén.",
+        instruction="",
+        citation_mode=None,
+        applicable_modes=("normal", "chat", "plan"),
+    ),
     "sac": CommandDefinition(
         id="sac",
         label="SaC sâu",

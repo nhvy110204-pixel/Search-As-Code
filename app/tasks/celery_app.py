@@ -1,5 +1,6 @@
 from celery import Celery
 from celery.app.amqp import Queue
+from celery.schedules import crontab
 from app.config.settings import settings
 from app.core.logger import configure_utf8_stdio
 
@@ -55,11 +56,11 @@ celery_app.conf.update(
         },
         "archive-cold-session-events": {
             "task": "app.tasks.session_event_tasks.archive_cold_session_events_task",
-            "schedule": 86400.0,
+            "schedule": crontab(hour=0, minute=0),
         },
         "purge-session-event-payloads": {
             "task": "app.tasks.session_event_tasks.purge_session_event_payloads_task",
-            "schedule": 90000.0,  # offset 1h from the archive run
+            "schedule": crontab(hour=1, minute=0),
         }
     },
     

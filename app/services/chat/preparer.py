@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from app.config.settings import settings
 from app.core.database import SessionLocal
 from app.core.llm.context_window import resolve_effective_context_window
+from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
 from app.core.utils import count_tokens
 from app.models.chat_history_checkpoint import ChatHistoryCheckpoint
@@ -271,6 +272,8 @@ class ChatStreamPreparer:
         parent_id: uuid.UUID | None,
         *,
         include_interrupted_assistant_anchor: bool = False,
+        force_compact: bool = False,
+        compaction_reason: str = "trigger",
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         self.last_history_checkpoint = None
         history = self._load_branch_history(session_id, parent_id)
@@ -283,10 +286,11 @@ class ChatStreamPreparer:
             if message.role in {MessageRole.USER, MessageRole.ASSISTANT}
         ]
         total_tokens = sum(count_tokens(message.content or "") for message in usable)
-        if total_tokens > self._compaction_trigger_tokens(session_id):
+        if force_compact or total_tokens > self._compaction_trigger_tokens(session_id):
             try:
                 return self._build_compacted_context(
-                    usable, current_message, total_tokens, anchor=anchor
+                    usable, current_message, total_tokens, anchor=anchor,
+                    force_compact=force_compact, reason=compaction_reason,
                 )
             except Exception:
                 # Fail-safe: compaction must never break the request; fall
@@ -297,6 +301,7 @@ class ChatStreamPreparer:
                 )
         return self._build_truncated_context(history, current_message, anchor=anchor)
 
+    @service_boundary("Build Chat Conversation Context")
     async def build_conversation_context_async(
         self,
         session_id: uuid.UUID,
@@ -306,22 +311,26 @@ class ChatStreamPreparer:
         llm_summarize: Any = None,
         include_interrupted_assistant_anchor: bool = False,
         record_history_checkpoint: bool = False,
+        force_compact: bool = False,
+        compaction_reason: str = "trigger",
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         """Async twin of ``build_conversation_context``.
 
-        When the token trigger fires and an ``llm_summarize(system, human)``
-        awaitable is supplied, older history is compacted into an LLM
-        structured checkpoint (DB-persisted, fold-in on later calls); any
-        failure falls back to the deterministic extractive block. Without
-        a summarizer (or under the trigger) behaviour is identical to the
-        synchronous method.
+        When the token trigger fires (or ``force_compact`` is set — manual
+        ``/compact`` / overflow recovery) and an
+        ``llm_summarize(system, human)`` awaitable is supplied, older
+        history is compacted into an LLM structured checkpoint
+        (DB-persisted, fold-in on later calls); any failure falls back to
+        the deterministic extractive block. Without a summarizer (or under
+        the trigger) behaviour is identical to the synchronous method.
 
-        Phase B: with ``record_history_checkpoint`` (chat mode only, set
-        by ``prepare_stream``), a compaction records
-        ``self.last_history_checkpoint`` — the payload the outcome
-        settle emits once as ``history.checkpoint``. The attribute is
-        reset on every build; grounded callers never set the flag and
-        never read it, so their behaviour is unchanged.
+        A compaction records ``self.last_history_checkpoint`` — the payload
+        the outcome settle emits once as ``history.checkpoint`` — for every
+        mode (grounded and Thường alike); ``compaction_reason`` tags it
+        ``trigger`` (default) / ``manual_compact`` / ``overflow_recovery``.
+        The attribute is reset on every build. ``record_history_checkpoint``
+        is retained for call-site compatibility; checkpoint capture is on
+        by default for all callers now.
         """
         self.last_history_checkpoint = None
         history = self._load_branch_history(session_id, parent_id)
@@ -334,22 +343,49 @@ class ChatStreamPreparer:
             if message.role in {MessageRole.USER, MessageRole.ASSISTANT}
         ]
         total_tokens = sum(count_tokens(message.content or "") for message in usable)
-        if total_tokens > self._compaction_trigger_tokens(session_id):
+        if force_compact or total_tokens > self._compaction_trigger_tokens(session_id):
             try:
-                selected, older = self._select_compaction_window(usable, current_message)
+                if force_compact:
+                    selected, older = self._select_forced_compaction_window(usable)
+                else:
+                    selected, older = self._select_compaction_window(usable, current_message)
+                if not older:
+                    if force_compact:
+                        logger.info(
+                            "nothing_to_compact session_id=%s reason=%s",
+                            session_id, compaction_reason,
+                        )
+                    return self._build_truncated_context(
+                        history, current_message, anchor=anchor
+                    )
                 block: str | None = None
                 if llm_summarize is not None and older:
                     block = await self._llm_compacted_block(session_id, older, llm_summarize)
+                from app.observability.metrics import HISTORY_COMPACTION_TOTAL
+
                 if not block:
                     block = ContextCompactor.compact_block(older) if older else ""
+                    HISTORY_COMPACTION_TOTAL.labels(
+                        method="extractive",
+                        result="fallback" if llm_summarize is not None else "success",
+                    ).inc()
+                else:
+                    HISTORY_COMPACTION_TOTAL.labels(
+                        method="llm", result="success"
+                    ).inc()
                 result = self._assemble_compacted_context(
                     selected, older, current_message, block, total_tokens,
-                    anchor=anchor,
+                    anchor=anchor, reason=compaction_reason,
                 )
                 if not record_history_checkpoint:
                     self.last_history_checkpoint = None
                 return result
             except Exception:
+                from app.observability.metrics import HISTORY_COMPACTION_TOTAL
+
+                HISTORY_COMPACTION_TOTAL.labels(
+                    method="truncation", result="fallback"
+                ).inc()
                 logger.warning(
                     "History compaction failed; falling back to truncation",
                     exc_info=True,
@@ -404,13 +440,47 @@ class ChatStreamPreparer:
         current_message: str,
         total_tokens: int,
         anchor: Any = None,
+        *,
+        force_compact: bool = False,
+        reason: str = "trigger",
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-        selected, older = self._select_compaction_window(usable_history, current_message)
+        if force_compact:
+            selected, older = self._select_forced_compaction_window(usable_history)
+            if not older:
+                logger.info("nothing_to_compact reason=%s", reason)
+                return self._build_truncated_context(
+                    usable_history, current_message, anchor=anchor
+                )
+        else:
+            selected, older = self._select_compaction_window(usable_history, current_message)
         compacted_block = ContextCompactor.compact_block(older) if older else ""
         return self._assemble_compacted_context(
             selected, older, current_message, compacted_block, total_tokens,
-            anchor=anchor,
+            anchor=anchor, reason=reason,
         )
+
+    @staticmethod
+    def _select_forced_compaction_window(
+        usable_history: list[ChatMessage],
+    ) -> tuple[list[ChatMessage], list[ChatMessage]]:
+        """Forced split (manual ``/compact`` / overflow recovery).
+
+        Unlike the trigger window (budget-sized verbatim tail), a forced
+        compaction always keeps exactly the newest completed pair verbatim
+        (or the single newest message when history does not end with a
+        pair) and compacts everything older — ``older`` is empty only when
+        history holds nothing beyond that newest pair, which is the
+        ``nothing_to_compact`` case.
+        """
+        if not usable_history:
+            return [], []
+        if (
+            len(usable_history) >= 2
+            and usable_history[-1].role == MessageRole.ASSISTANT
+            and usable_history[-2].role == MessageRole.USER
+        ):
+            return list(usable_history[-2:]), list(usable_history[:-2])
+        return list(usable_history[-1:]), list(usable_history[:-1])
 
     def _select_compaction_window(
         self,
@@ -460,6 +530,7 @@ class ChatStreamPreparer:
         compacted_block: str,
         total_tokens: int = 0,
         anchor: Any = None,
+        reason: str = "trigger",
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         try:
             from app.observability.metrics import MEMORY_COMPACTION_TOKENS_SAVED
@@ -478,9 +549,9 @@ class ChatStreamPreparer:
         messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
         history_context: list[dict[str, Any]] = []
         if older and compacted_block:
-            # Phase B checkpoint capture (chat path reads it via
-            # ``last_history_checkpoint``); covered span is exactly the
-            # older window the block replaced.
+            # Checkpoint capture for the settle-time ``history.checkpoint``
+            # event (every mode reads it via ``last_history_checkpoint``);
+            # covered span is exactly the older window the block replaced.
             covered_id = getattr(older[-1], "id", None)
             self.last_history_checkpoint = {
                 "content": compacted_block,
@@ -490,6 +561,7 @@ class ChatStreamPreparer:
                 "version": str(
                     getattr(settings, "HISTORY_COMPACTION_PROMPT_VERSION", "v1") or "v1"
                 ),
+                "reason": reason or "trigger",
             }
         if older:
             messages.append(
@@ -571,7 +643,7 @@ class ChatStreamPreparer:
 
     @staticmethod
     def _legacy_checkpoint_payload(db, session_id: uuid.UUID, version: str) -> dict[str, Any] | None:
-        row = db.get(ChatSession, session_id)
+        row = UnitOfWork(db).chat_sessions.get_chat_session(session_id)
         meta = getattr(row, "metadata_", None) if row else None
         payload = meta.get("history_compaction") if isinstance(meta, dict) else None
         if not isinstance(payload, dict):
@@ -624,12 +696,9 @@ class ChatStreamPreparer:
             "covered_count": covered_count,
             "version": str(version),
         }
-        row = db.get(ChatHistoryCheckpoint, session_id)
-        if row is None:
-            db.add(ChatHistoryCheckpoint(session_id=session_id, **values))
-        else:
-            for field, value in values.items():
-                setattr(row, field, value)
+        UnitOfWork(db).chat_history_checkpoints.save_checkpoint(
+            session_id, values
+        )
 
     @classmethod
     def _write_checkpoint_to_table(
@@ -664,8 +733,15 @@ class ChatStreamPreparer:
                 try:
                     if self._checkpoint_table_enabled():
                         try:
-                            table_row = db.get(ChatHistoryCheckpoint, session_id)
+                            table_row = UnitOfWork(
+                                db
+                            ).chat_history_checkpoints.get_for_session(session_id)
                         except Exception:
+                            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+                            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
+                                operation="read"
+                            ).inc()
                             logger.debug(
                                 "Checkpoint table read failed; falling back to legacy",
                                 exc_info=True,
@@ -686,6 +762,11 @@ class ChatStreamPreparer:
                         try:
                             self._write_checkpoint_to_table(db, session_id, version, legacy)
                         except Exception:
+                            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+                            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
+                                operation="write"
+                            ).inc()
                             logger.debug(
                                 "Compaction checkpoint migrate-on-read failed",
                                 exc_info=True,
@@ -697,6 +778,11 @@ class ChatStreamPreparer:
                         return legacy
                     return self._legacy_checkpoint_payload(db, session_id, version)
                 except Exception:
+                    from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+                    HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
+                        operation="read"
+                    ).inc()
                     logger.debug("Compaction checkpoint read failed", exc_info=True)
                     try:
                         db.rollback()
@@ -704,6 +790,9 @@ class ChatStreamPreparer:
                         pass
                     return None
         except Exception:
+            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="read").inc()
             logger.debug("Compaction checkpoint read failed", exc_info=True)
             return None
 
@@ -724,7 +813,7 @@ class ChatStreamPreparer:
                     if self._checkpoint_table_enabled():
                         self._write_checkpoint_to_table(db, session_id, version, payload)
                         return
-                    row = db.get(ChatSession, session_id)
+                    row = UnitOfWork(db).chat_sessions.get_chat_session(session_id)
                     if row is None:
                         return
                     meta = dict(row.metadata_) if isinstance(row.metadata_, dict) else {}
@@ -736,12 +825,20 @@ class ChatStreamPreparer:
                     row.metadata_ = meta
                     db.commit()
                 except Exception:
+                    from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+                    HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
+                        operation="write"
+                    ).inc()
                     logger.debug("Compaction checkpoint write failed", exc_info=True)
                     try:
                         db.rollback()
                     except Exception:
                         pass
         except Exception:
+            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
+
+            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="write").inc()
             logger.debug("Compaction checkpoint write failed", exc_info=True)
 
     def _compaction_transcript(self, messages: list[ChatMessage]) -> str:

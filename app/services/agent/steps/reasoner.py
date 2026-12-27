@@ -6,6 +6,7 @@ from typing import Optional
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_core.runnables import RunnableConfig
 from app.config.settings import settings
+from app.core.llm.retry import is_context_overflow_error
 from app.services.agent.steps.agent_state import AgentState
 from app.services.llm.gateway import prepare_gateway_call
 from app.shared.enums import StopReason
@@ -96,6 +97,8 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
                 response_parts.append(chunk.delta_text)
         response_text = "".join(response_parts)
     except Exception as e:
+        if is_context_overflow_error(e):
+            raise
         model_call_failed = True
         response_text = f"LLM error: {str(e)}"
         logger.error("Lỗi khi gọi mô hình qua LLMGateway: %s", str(e), exc_info=True)

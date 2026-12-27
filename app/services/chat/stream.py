@@ -698,6 +698,25 @@ class ChatStreamService:
                 timeout_value=float(getattr(settings, "HISTORY_COMPACTION_TIMEOUT_SECONDS", 30.0) or 30.0),
             )
 
+        # Manual /compact: force history compaction on this turn regardless
+        # of the trigger (the turn still answers its question from the
+        # compacted history). Resolved here, before assembly, from the same
+        # structured command fields the later registry resolution uses;
+        # a user-disabled /compact behaves as if never sent.
+        _early_preferences = _user_turn_preferences(user)
+        _early_command_ids = payload.commands or (
+            [payload.command] if payload.command else []
+        )
+        _manual_compact = any(
+            d.id == "compact"
+            for d in _resolve_turn_commands(
+                _early_command_ids,
+                _early_preferences["disabled_commands"],
+                requested_mode
+                or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
+            )
+        )
+
         messages, conversation_history = await self.preparer.build_conversation_context_async(
             payload.session_id,
             content,
@@ -712,10 +731,12 @@ class ChatStreamService:
             # other mode keeps the COMPLETED-only history (and the
             # provider messages are never touched by the anchor).
             include_interrupted_assistant_anchor=(requested_mode == "chat"),
-            # Phase B: only the chat path records a compaction
-            # checkpoint for the settle-time history.checkpoint event;
-            # grounded prepares are byte-identical to before.
-            record_history_checkpoint=(requested_mode == "chat"),
+            # Every mode records a compaction checkpoint for the
+            # settle-time history.checkpoint event (trigger, manual
+            # /compact and overflow recovery alike).
+            record_history_checkpoint=True,
+            force_compact=_manual_compact,
+            compaction_reason="manual_compact" if _manual_compact else "trigger",
         )
         # Phase B branch anchoring: branch ids come from the entries
         # the preparer just selected (its parent-chain walk), so no
@@ -727,12 +748,12 @@ class ChatStreamService:
             if isinstance(entry, dict) and entry.get("message_id")
         ]
         _history_checkpoint: dict[str, Any] | None = None
+        _candidate_checkpoint = getattr(
+            self.preparer, "last_history_checkpoint", None
+        )
+        if isinstance(_candidate_checkpoint, dict) and _candidate_checkpoint:
+            _history_checkpoint = dict(_candidate_checkpoint)
         if requested_mode == "chat":
-            _candidate_checkpoint = getattr(
-                self.preparer, "last_history_checkpoint", None
-            )
-            if isinstance(_candidate_checkpoint, dict) and _candidate_checkpoint:
-                _history_checkpoint = dict(_candidate_checkpoint)
             if payload.parent_id is not None and conversation_history and not _branch_message_ids:
                 logger.warning(
                     "History branch ids undeterminable for projector session_id=%s; "
@@ -1003,6 +1024,15 @@ class ChatStreamService:
                                 ),
                                 "content": content,
                             }},
+                            *(
+                                [{
+                                    "schema_version": 2,
+                                    "event_type": "history.checkpoint",
+                                    "payload": dict(_history_checkpoint),
+                                }]
+                                if _history_checkpoint
+                                else []
+                            ),
                             {"schema_version": 2, "event_type": "cache.hit", "payload": {}},
                             {"schema_version": 2, "event_type": "message.assistant", "payload": {
                                 "message_id": str(assistant_message.id),
@@ -1198,9 +1228,7 @@ class ChatStreamService:
                 ),
                 parent_message_id=payload.parent_id,
                 history_checkpoint=(
-                    dict(_history_checkpoint)
-                    if requested_mode == "chat" and _history_checkpoint
-                    else None
+                    dict(_history_checkpoint) if _history_checkpoint else None
                 ),
             ),
             prepare_started_at,
@@ -2562,11 +2590,44 @@ class ChatStreamService:
                     head,
                 )
             _anchor_holder["run_state"] = run_state
+
+            async def _overflow_compaction_summarize(system: str, human: str) -> str:
+                # Overflow-recovery summarizer (loop.py reads it from the
+                # runner config): same gateway route + caller + caps as the
+                # prepare-time compaction summarizer. Only invoked after a
+                # genuine provider context-overflow, never on normal turns.
+                from app.services.llm.gateway import get_llm_gateway
+
+                async def _call() -> str:
+                    _result = await get_llm_gateway().complete_once(
+                        [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": human},
+                        ],
+                        user_llm_config=personal_llm_config,
+                        legacy_api_keys=decrypted_keys,
+                        reasoning_effort=(personal_llm_config or {}).get("reasoning_effort"),
+                        caller="chat.history_compaction",
+                        max_tokens=int(
+                            getattr(settings, "HISTORY_COMPACTION_MAX_OUTPUT_TOKENS", 1800) or 1800
+                        ),
+                        temperature=0,
+                    )
+                    return str(_result.content or "")
+
+                return await asyncio.wait_for(
+                    _call(),
+                    timeout=float(
+                        getattr(settings, "HISTORY_COMPACTION_TIMEOUT_SECONDS", 30.0) or 30.0
+                    ),
+                )
+
             runner_config = {
                 "configurable": {
                     "thread_id": str(prepared.sac_task_id or prepared.run_id),
                     "user_api_keys": decrypted_keys,
                     "user_llm_config": personal_llm_config,
+                    "history_compaction_summarize": _overflow_compaction_summarize,
                 },
                 "callbacks": [langfuse_callback] if langfuse_callback else [],
             }
@@ -2657,6 +2718,12 @@ class ChatStreamService:
                     and bus_event.payload.get("status") == "completed"
                 ):
                     validating_completed_at = time.perf_counter()
+                if bus_event.type == "message.reset":
+                    buffered_delta.clear()
+                    first_content_at = None
+                    for sse_event in adapter.adapt(bus_event):
+                        yield sse_event
+                    continue
                 if bus_event.type == "message.delta":
                     if first_content_at is None:
                         first_content_at = time.perf_counter()

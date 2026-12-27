@@ -55,9 +55,15 @@ class RealtimeSessionEvents:
                 events=[{**event, "schema_version": 2} for event in events],
             )
             db.commit()
+            from app.observability.metrics import SESSION_EVENT_WRITES_TOTAL
+
+            SESSION_EVENT_WRITES_TOTAL.labels(path="realtime", result="success").inc()
             return True
         except Exception:
             db.rollback()
+            from app.observability.metrics import SESSION_EVENT_WRITES_TOTAL
+
+            SESSION_EVENT_WRITES_TOTAL.labels(path="realtime", result="failure").inc()
             logger.exception("Realtime session event write failed run_id=%s", self.run_id)
             return False
         finally:

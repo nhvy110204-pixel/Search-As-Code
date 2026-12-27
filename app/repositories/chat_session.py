@@ -15,6 +15,13 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
     def get_chat_session(self, id: uuid.UUID) -> Optional[ChatSession]:
         return self.get(id=id)
 
+    def get_for_owner(self, session_id: uuid.UUID, user_id: uuid.UUID) -> Optional[ChatSession]:
+        stmt = select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == user_id,
+        )
+        return self.db.execute(stmt).scalars().first()
+
     def list_chat_sessions(
         self,
         page: int = 1,

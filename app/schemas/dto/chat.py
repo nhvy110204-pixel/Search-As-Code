@@ -30,10 +30,10 @@ class ChatStreamRequest(BaseModel):
     )
     command: Optional[str] = Field(
         None,
-        pattern=r"^(explain|compare|find|table|sac|plan)$",
+        pattern=r"^(explain|compare|find|table|sac|plan|compact)$",
         description="Lệnh người dùng chọn cho lượt này (backend là nguồn sự thật qua GET /chat/commands); bỏ trống = trả lời thường. Frontend gửi trường cấu trúc này mỗi lượt (backend không parse tiền tố lệnh trong nội dung tin nhắn)",
     )
-    commands: Optional[list[Literal["explain", "compare", "find", "table", "sac", "plan"]]] = Field(
+    commands: Optional[list[Literal["explain", "compare", "find", "table", "sac", "plan", "compact"]]] = Field(
         None,
         max_length=3,
         description="Danh sách lệnh gộp cho lượt này (tối đa 3, khử trùng và sắp theo thứ tự registry ở backend); ưu tiên hơn 'command' đơn lẻ khi được gửi",

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +23,8 @@ from sqlalchemy.sql.elements import TextClause
 from app.api.controllers.chat import list_session_events as list_events_handler
 from app.models.chat_session import ChatSession
 from app.models.session_event import SessionEvent
+from app.models.session_event_archive import SessionEventArchive
+from app.services.chat.session_event_lifecycle import LocalArchiveStorage, archive_cold_sessions
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.services.chat.session_events import append_session_events
 from app.shared.enums import ChatStreamStatus, TaskStatus
@@ -386,6 +388,14 @@ _DDL = [
         run_id CHAR(32), seq INTEGER NOT NULL, event_type VARCHAR(64) NOT NULL,
         payload JSON NOT NULL, schema_version INTEGER NOT NULL,
         created_at DATETIME NOT NULL, UNIQUE(session_id, seq))""",
+    """CREATE TABLE session_event_archives (
+        id CHAR(32) PRIMARY KEY, session_id CHAR(32) NOT NULL,
+        archive_key VARCHAR(512) NOT NULL UNIQUE, storage_backend VARCHAR(32) NOT NULL,
+        sha256 VARCHAR(64) NOT NULL, bytes INTEGER NOT NULL,
+        event_count INTEGER NOT NULL, seq_from INTEGER NOT NULL,
+        seq_to INTEGER NOT NULL, archived_at DATETIME NOT NULL,
+        status VARCHAR(32) NOT NULL, created_at DATETIME NOT NULL,
+        updated_at DATETIME NOT NULL, UNIQUE(session_id, seq_from, seq_to))""",
 ]
 
 
@@ -475,3 +485,63 @@ def test_list_session_events_order_filters_and_ownership(_event_db):
             db=_event_db,
         )
     assert excinfo.value.status_code == 404
+
+
+def test_list_session_events_rehydrates_archives_and_merges_hot_rows(
+    _event_db, monkeypatch, tmp_path
+):
+    from app.config.settings import settings
+
+    owner_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    _seed(
+        _event_db,
+        user_id=owner_id,
+        session_id=session_id,
+        rows=[
+            (1, "message.user", None),
+            (2, "message.assistant", None),
+        ],
+    )
+    old = datetime.now(timezone.utc) - timedelta(days=200)
+    for row in _event_db.query(SessionEvent).filter(
+        SessionEvent.session_id == session_id
+    ):
+        row.created_at = old
+        if row.seq == 1:
+            row.payload = {"message_id": "u1", "content": "old question"}
+        else:
+            row.payload = {"message_id": "a1", "content": "old answer"}
+    _event_db.commit()
+
+    monkeypatch.setattr(settings, "SESSION_EVENT_ARCHIVE_ROOT", str(tmp_path))
+    archive_cold_sessions(
+        _event_db,
+        cold_after_days=90,
+        storage=LocalArchiveStorage(tmp_path),
+        now=datetime.now(timezone.utc),
+    )
+    hot = SessionEvent(
+        id=uuid.uuid4(),
+        session_id=session_id,
+        run_id=None,
+        seq=3,
+        event_type="message.user",
+        payload={"message_id": "u2", "content": "new question"},
+        schema_version=1,
+        created_at=datetime.now(timezone.utc),
+    )
+    _event_db.add(hot)
+    _event_db.commit()
+
+    result = list_events_handler(
+        session_id,
+        current_user=SimpleNamespace(id=owner_id),
+        db=_event_db,
+        limit=10,
+    )
+
+    assert [event["seq"] for event in result["events"]] == [1, 2, 3]
+    assert result["events"][0]["payload"]["content"] == "old question"
+    assert result["events"][1]["payload"]["content"] == "old answer"
+    assert result["events"][2]["payload"]["content"] == "new question"

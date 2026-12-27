@@ -40,10 +40,12 @@ from typing import Any
 from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.logger import service_boundary
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
 from app.models.session_event import SessionEvent
 from app.models.session_event_archive import SessionEventArchive
+from app.repositories.session_event import SessionEventRepository
 from app.services.chat.session_events import append_session_events
 
 logger = logging.getLogger(__name__)
@@ -143,6 +145,7 @@ def _parse_archive_bytes(data: bytes) -> list[dict[str, Any]]:
     return events
 
 
+@service_boundary("Load Archived Session Events")
 def load_archived_session_events(
     archive_row: Any,
     *,
@@ -206,6 +209,7 @@ def _backfill_candidate_ids(db: Any, limit_sessions: int) -> list[Any]:
     return fresh + [s for s in rest if str(s) not in seen]
 
 
+@service_boundary("Backfill Missing Session Events")
 def backfill_missing_session_events(
     db: Any,
     *,
@@ -290,6 +294,7 @@ def archive_key(session_id: Any, seq_from: int, seq_to: int) -> str:
     return f"{session_id}/seq_{int(seq_from):020d}-{int(seq_to):020d}.jsonl.gz"
 
 
+@service_boundary("Archive One Session")
 def archive_one_session(
     db: Any,
     session_id: Any,
@@ -394,6 +399,7 @@ def archive_one_session(
     return result
 
 
+@service_boundary("Archive Cold Session Events")
 def archive_cold_sessions(
     db: Any,
     *,
@@ -406,11 +412,23 @@ def archive_cold_sessions(
     """Archive every session idle past ``cold_after_days`` (bounded batch).
     Per-session failures are counted, rolled back, and never stop the batch."""
     cutoff = _now(now) - timedelta(days=int(cold_after_days))
+    covered_to = (
+        select(func.max(SessionEventArchive.seq_to))
+        .where(
+            SessionEventArchive.session_id == SessionEvent.session_id,
+            SessionEventArchive.status == "complete",
+        )
+        .correlate(SessionEvent)
+        .scalar_subquery()
+    )
     candidate_ids = list(
         db.scalars(
             select(SessionEvent.session_id)
             .group_by(SessionEvent.session_id)
-            .having(func.max(SessionEvent.created_at) < cutoff)
+            .having(
+                func.max(SessionEvent.created_at) < cutoff,
+                func.max(SessionEvent.seq) > func.coalesce(covered_to, 0),
+            )
             .order_by(SessionEvent.session_id)
             .limit(int(limit_sessions))
         ).all()
@@ -456,6 +474,7 @@ def archive_cold_sessions(
 
 # --------------------------------------------------------------------- purge
 
+@service_boundary("Purge Heavy Session Event Payloads")
 def purge_heavy_payloads(
     db: Any,
     *,
@@ -463,27 +482,27 @@ def purge_heavy_payloads(
     dry_run: bool = False,
     now: datetime | None = None,
     batch_size: int = _BATCH,
+    max_batches: int = 200,
 ) -> dict[str, int]:
     """Stub payloads of ``loop.*``/``tool.*`` events older than retention."""
     cutoff = _now(now) - timedelta(days=int(retention_days))
-    heavy = or_(
-        SessionEvent.event_type.like("loop.%"),
-        SessionEvent.event_type.like("tool.%"),
-    )
-    ids = list(
-        db.scalars(
-            select(SessionEvent.id)
-            .where(heavy, SessionEvent.created_at < cutoff)
-            .order_by(SessionEvent.created_at, SessionEvent.id)
-        ).all()
-    )
+    repository = SessionEventRepository(db)
     purged = 0
-    for start in range(0, len(ids), int(batch_size)):
-        chunk_ids = ids[start:start + int(batch_size)]
-        rows = list(
-            db.scalars(select(SessionEvent).where(SessionEvent.id.in_(chunk_ids))).all()
+    candidates = 0
+    batches = 0
+    cursor_created_at = None
+    cursor_id = None
+    while max_batches <= 0 or batches < max_batches:
+        rows = repository.list_heavy_payloads_before(
+            cutoff,
+            limit=batch_size,
+            after_created_at=cursor_created_at,
+            after_id=cursor_id,
         )
-        changed = False
+        if not rows:
+            break
+        batches += 1
+        candidates += len(rows)
         for row in rows:
             if _is_stub(row.payload):
                 continue
@@ -491,14 +510,16 @@ def purge_heavy_payloads(
             if not dry_run:
                 row.payload = {"purged": True}
                 flag_modified(row, "payload")
-                changed = True
-        if changed and not dry_run:
+        if not dry_run:
             db.commit()
+        cursor_created_at = rows[-1].created_at
+        cursor_id = rows[-1].id
     if dry_run:
         db.rollback()
-    return {"payloads_purged": purged, "candidates": len(ids)}
+    return {"payloads_purged": purged, "candidates": candidates}
 
 
+@service_boundary("Delete Soft-Deleted Session Events")
 def delete_soft_deleted_session_events(
     db: Any,
     *,
@@ -506,16 +527,19 @@ def delete_soft_deleted_session_events(
     dry_run: bool = False,
     now: datetime | None = None,
     batch_size: int = _BATCH,
+    limit_sessions: int = 1000,
 ) -> dict[str, int]:
     """Delete event rows only for soft-deleted sessions past retention."""
     cutoff = _now(now) - timedelta(days=int(retention_days))
     session_ids = list(
         db.scalars(
-            select(ChatSession.id).where(
+            select(ChatSession.id)
+            .where(
                 ChatSession.is_deleted.is_(True),
                 ChatSession.deleted_at.is_not(None),
                 ChatSession.deleted_at < cutoff,
             )
+            .limit(int(limit_sessions))
         ).all()
     )
     deleted = 0
@@ -538,6 +562,7 @@ def delete_soft_deleted_session_events(
     return {"soft_deleted_sessions": len(session_ids), "rows_deleted": deleted}
 
 
+@service_boundary("Purge Session Events")
 def purge_session_events(
     db: Any,
     *,

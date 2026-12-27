@@ -9,6 +9,7 @@ from langchain_core.runnables import RunnableConfig
 
 from app.config.settings import settings
 from app.core.database import SessionLocal
+from app.core.llm.retry import is_context_overflow_error
 from app.services.agent.runtime.db import run_db_task
 from app.shared.text_content import sanitize_user_facing_content
 from app.models.document import Document
@@ -142,6 +143,8 @@ async def _finalize_compute_answer(
             "evidence_issues": [],
         }
     except Exception as e:
+        if is_context_overflow_error(e):
+            raise
         logger.error("Failed to generate compute answer in finalizer: %s", e, exc_info=True)
         refusal_msg = build_proactive_refusal(project_files, response_language)
         return {
@@ -496,6 +499,8 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         }
         
     except Exception as e:
+        if is_context_overflow_error(e):
+            raise
         logger.error("Failed to generate grounded answer in finalizer: %s", e, exc_info=True)
         refusal_msg = build_proactive_refusal(project_files, response_language)
         return {

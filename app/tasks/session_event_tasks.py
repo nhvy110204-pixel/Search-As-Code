@@ -15,10 +15,24 @@ global failures roll back and propagate typed (DatabaseTask session scope).
 """
 import logging
 
+from app.config.settings import settings
+from app.observability.metrics import SESSION_EVENT_LIFECYCLE_TOTAL
 from app.tasks.celery_app import celery_app
 from app.tasks.ingestion_tasks import DatabaseTask
+from app.services.chat.session_event_lifecycle import (
+    archive_cold_sessions,
+    backfill_missing_session_events,
+    purge_session_events,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _record_lifecycle_result(operation: str, stats: dict) -> None:
+    result = "partial_failure" if int(stats.get("errors", 0) or 0) else "success"
+    SESSION_EVENT_LIFECYCLE_TOTAL.labels(
+        operation=operation, result=result
+    ).inc()
 
 
 @celery_app.task(
@@ -28,12 +42,17 @@ logger = logging.getLogger(__name__)
     max_retries=2,
 )
 def backfill_session_events_task(self, limit_sessions: int = 50) -> dict:
-    from app.services.chat.session_event_lifecycle import (
-        backfill_missing_session_events,
-    )
-
-    with self.session_scope() as db:
-        stats = backfill_missing_session_events(db, limit_sessions=int(limit_sessions))
+    try:
+        with self.session_scope() as db:
+            stats = backfill_missing_session_events(
+                db, limit_sessions=int(limit_sessions)
+            )
+    except Exception:
+        SESSION_EVENT_LIFECYCLE_TOTAL.labels(
+            operation="backfill", result="failure"
+        ).inc()
+        raise
+    _record_lifecycle_result("backfill", stats)
     logger.info("Session event backfill done: %s", stats)
     return stats
 
@@ -50,18 +69,28 @@ def archive_cold_session_events_task(
     limit_sessions: int = 100,
     dry_run: bool = False,
 ) -> dict:
-    from app.config.settings import settings
-    from app.services.chat.session_event_lifecycle import archive_cold_sessions
-
     if not settings.SESSION_EVENT_ARCHIVE_ENABLED and not dry_run:
         stats = {"enabled": False, "archived_sessions": 0, "errors": 0}
+        SESSION_EVENT_LIFECYCLE_TOTAL.labels(
+            operation="archive", result="disabled"
+        ).inc()
         logger.info("Cold archive disabled by SESSION_EVENT_ARCHIVE_ENABLED: %s", stats)
         return stats
     days = settings.SESSION_EVENT_COLD_AFTER_DAYS if cold_after_days is None else int(cold_after_days)
-    with self.session_scope() as db:
-        stats = archive_cold_sessions(
-            db, cold_after_days=days, limit_sessions=int(limit_sessions), dry_run=bool(dry_run)
-        )
+    try:
+        with self.session_scope() as db:
+            stats = archive_cold_sessions(
+                db,
+                cold_after_days=days,
+                limit_sessions=int(limit_sessions),
+                dry_run=bool(dry_run),
+            )
+    except Exception:
+        SESSION_EVENT_LIFECYCLE_TOTAL.labels(
+            operation="archive", result="failure"
+        ).inc()
+        raise
+    _record_lifecycle_result("archive", stats)
     logger.info("Cold session event archive done: %s", stats)
     return stats
 
@@ -78,20 +107,24 @@ def purge_session_event_payloads_task(
     dry_run: bool = False,
     delete_rows: bool = True,
 ) -> dict:
-    from app.config.settings import settings
-    from app.services.chat.session_event_lifecycle import purge_session_events
-
     days = (
         settings.SESSION_EVENT_PAYLOAD_RETENTION_DAYS
         if payload_retention_days is None
         else int(payload_retention_days)
     )
-    with self.session_scope() as db:
-        stats = purge_session_events(
-            db,
-            retention_days=days,
-            dry_run=bool(dry_run),
-            delete_rows=bool(delete_rows),
-        )
+    try:
+        with self.session_scope() as db:
+            stats = purge_session_events(
+                db,
+                retention_days=days,
+                dry_run=bool(dry_run),
+                delete_rows=bool(delete_rows),
+            )
+    except Exception:
+        SESSION_EVENT_LIFECYCLE_TOTAL.labels(
+            operation="purge", result="failure"
+        ).inc()
+        raise
+    _record_lifecycle_result("purge", stats)
     logger.info("Session event payload purge done: %s", stats)
     return stats

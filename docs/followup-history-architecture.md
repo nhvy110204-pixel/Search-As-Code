@@ -147,6 +147,32 @@ When tokens exceed the trigger and `HISTORY_COMPACTION_LLM_ENABLED` is on:
   extractive compaction — compaction must never break the request.
 - Output cap `HISTORY_COMPACTION_MAX_OUTPUT_TOKENS` (1800); block cap
   `HISTORY_COMPACTION_MAX_CHARS` (8000), tail-keeping.
+- **Overflow recovery** (`HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED`,
+  default on): our token estimate can be lower than the provider's real
+  window, so a turn can still be rejected as too long below the trigger.
+  `is_context_overflow_error` (`app/core/llm/retry.py`) classifies such
+  failures (INVALID_REQUEST family + provider phrasing — OpenAI "maximum
+  context length"/`context_length_exceeded`, Anthropic "prompt is too
+  long", Google "input token count exceeds…"), and the agent runner's
+  `_run_scoped` force-compacts history once (newest pair verbatim, older
+  span via the same LLM summarizer/extractive fallback) and retries the
+  turn exactly once; a second overflow, or a block that is not smaller,
+  surfaces the original error. The recovery checkpoint is emitted at
+  settle with `reason: "overflow_recovery"`. Normal turns pay nothing —
+  the rebuild only runs after a genuine overflow.
+- **Manual `/compact`**: the `compact` slash command (available for
+  `normal`/`chat`/`plan`, no citation suggestion; DTO `commands`/`command`
+  accept it) forces compaction at prepare time regardless of the trigger
+  (`force_compact` + `reason: "manual_compact"`), then the turn answers
+  its question from the compacted history as usual. History holding only
+  the newest pair logs `nothing_to_compact` and answers normally.
+- **Checkpoint events on every path**: any turn that produces a compacted
+  block — grounded or Thường, trigger/manual/overflow — emits exactly one
+  `history.checkpoint` session event at settle with the full payload
+  `{content, summary, covered_through_id, covered_count, version, reason}`
+  (legacy payloads without `reason` read as `trigger`). The event-log
+  projector replaces every message up to `covered_through_id` with the
+  most-covering checkpoint and keeps later messages verbatim.
 
 The synchronous `build_conversation_context` path is unchanged for non-stream
 callers/tests; the async variant (`build_conversation_context_async`) is what
@@ -223,6 +249,7 @@ directive (today's behaviour).
 | `HISTORY_COMPACTION_PROMPT_VERSION` | `"v1"` | DB checkpoint version; bump to invalidate after prompt edits |
 | `HISTORY_COMPACTION_TIMEOUT_SECONDS` | `30.0` | Summarizer call timeout → extractive fallback |
 | `HISTORY_COMPACTION_MAX_OUTPUT_TOKENS` | `1800` | Summary output cap |
+| `HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED` | `True` | On provider context-overflow, force-compact history and retry the turn once; off restores legacy error behaviour |
 | `HISTORY_CHECKPOINT_TABLE_ENABLED` | `False` | On: `chat_history_checkpoints` table with legacy dual-read/migrate-on-read; off: legacy `metadata_` slot (env-only, not runtime-config) |
 | `HISTORY_SUMMARY_TRIGGER_TOKENS` | `12000` | Legacy ceiling for the trigger (effective trigger never exceeds it) |
 | `HISTORY_BUDGET_RATIO` | `0.35` | Window-relative history budget ratio (DeepTutor-style) |
@@ -296,6 +323,11 @@ here): `facet_plan_system.txt` prompt pin mismatch (×2 tests) and
 - Compaction summarizer routing follows the gateway call pattern of the
   caller (no separate summarizer model config yet, unlike the harness
   per-model policies).
+- Overflow recovery wraps the runner dispatch (`_run_scoped`); overflows
+  swallowed inside the finalizer/facet pipeline (legacy refusal/fallback)
+  and auxiliary calls (meta answer, direct-RAG fallback) are not retried,
+  and the recovery compaction is in-memory only (not written to the
+  checkpoint table — the next turn's preparer re-compacts from the DB).
 - The checkpoint is a single latest slot per session (older covered-through
   generations are overwritten, not kept addressable). With
   `HISTORY_CHECKPOINT_TABLE_ENABLED` off (default) that slot is still the
