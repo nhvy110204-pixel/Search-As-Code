@@ -272,6 +272,7 @@ class ChatStreamPreparer:
         *,
         include_interrupted_assistant_anchor: bool = False,
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        self.last_history_checkpoint = None
         history = self._load_branch_history(session_id, parent_id)
         anchor = self._maybe_load_anchor(
             session_id, parent_id, include_interrupted_assistant_anchor
@@ -304,6 +305,7 @@ class ChatStreamPreparer:
         *,
         llm_summarize: Any = None,
         include_interrupted_assistant_anchor: bool = False,
+        record_history_checkpoint: bool = False,
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         """Async twin of ``build_conversation_context``.
 
@@ -313,7 +315,15 @@ class ChatStreamPreparer:
         failure falls back to the deterministic extractive block. Without
         a summarizer (or under the trigger) behaviour is identical to the
         synchronous method.
+
+        Phase B: with ``record_history_checkpoint`` (chat mode only, set
+        by ``prepare_stream``), a compaction records
+        ``self.last_history_checkpoint`` — the payload the outcome
+        settle emits once as ``history.checkpoint``. The attribute is
+        reset on every build; grounded callers never set the flag and
+        never read it, so their behaviour is unchanged.
         """
+        self.last_history_checkpoint = None
         history = self._load_branch_history(session_id, parent_id)
         anchor = self._maybe_load_anchor(
             session_id, parent_id, include_interrupted_assistant_anchor
@@ -332,10 +342,13 @@ class ChatStreamPreparer:
                     block = await self._llm_compacted_block(session_id, older, llm_summarize)
                 if not block:
                     block = ContextCompactor.compact_block(older) if older else ""
-                return self._assemble_compacted_context(
+                result = self._assemble_compacted_context(
                     selected, older, current_message, block, total_tokens,
                     anchor=anchor,
                 )
+                if not record_history_checkpoint:
+                    self.last_history_checkpoint = None
+                return result
             except Exception:
                 logger.warning(
                     "History compaction failed; falling back to truncation",
@@ -370,6 +383,7 @@ class ChatStreamPreparer:
             entry: dict[str, Any] = {
                 "role": message.role.value,
                 "content": message.content or "",
+                "message_id": str(message.id),
                 "citations": self._validated_citation_metadata(message),
             }
             # FREE_LOOP projector input (docs/normal-free-loop-pattern.md):
@@ -463,6 +477,20 @@ class ChatStreamPreparer:
 
         messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
         history_context: list[dict[str, Any]] = []
+        if older and compacted_block:
+            # Phase B checkpoint capture (chat path reads it via
+            # ``last_history_checkpoint``); covered span is exactly the
+            # older window the block replaced.
+            covered_id = getattr(older[-1], "id", None)
+            self.last_history_checkpoint = {
+                "content": compacted_block,
+                "summary": compacted_block,
+                "covered_through_id": str(covered_id) if covered_id else None,
+                "covered_count": len(older),
+                "version": str(
+                    getattr(settings, "HISTORY_COMPACTION_PROMPT_VERSION", "v1") or "v1"
+                ),
+            }
         if older:
             messages.append(
                 {"role": MessageRole.SYSTEM.value, "content": compacted_block}
@@ -471,6 +499,7 @@ class ChatStreamPreparer:
                 entry = {
                     "role": message.role.value,
                     "content": ContextCompactor.compact_message(message),
+                    "message_id": str(message.id),
                     "citations": self._validated_citation_metadata(message),
                 }
                 self._with_tool_metadata(entry, message)
@@ -480,6 +509,7 @@ class ChatStreamPreparer:
             entry = {
                 "role": message.role.value,
                 "content": message.content or "",
+                "message_id": str(message.id),
                 "citations": self._validated_citation_metadata(message),
             }
             self._with_tool_metadata(entry, message)
@@ -886,6 +916,7 @@ class ChatStreamPreparer:
         entry: dict[str, Any] = {
             "role": MessageRole.ASSISTANT.value,
             "content": message.content or "",
+            "message_id": str(getattr(message, "id", "") or ""),
             "citations": self._validated_citation_metadata(message),
             "_interrupted": True,
         }

@@ -397,6 +397,36 @@ trước, trần `CHAT_HISTORY_LIMIT × 20`) rồi truyền qua
 `PreparedChatStream.history_events` → run values — lưu ý loader theo
 phiên tuyến tính theo `seq` chứ **chưa lọc theo branch `parent_id`**,
 nên session rẽ nhánh có thể báo mismatch (đúng bản chất shadow để đo).
+
+**Pha B — cutover Thường sang đọc log làm nguồn chính (đã triển khai,
+chưa commit ở đợt subagent; main agent hoàn thiện + kiểm chứng):**
+ba điểm còn thiếu của pha A được xử lý tận gốc. (1) *Neo thư tự theo
+branch:* mọi `message.user`/`message.assistant` giờ mang
+`parent_message_id` lấy từ chính hàng đã persist tại điểm settle
+(outcome) và cache-hit; projector nhận thêm `branch_message_ids`
+(chuỗi parent mà preparer đã chọn cho lượt này, không walk lại) để chỉ
+chiếu đúng nhánh theo đúng thứ tự hội thoại, kể cả khi `seq` settle
+lệch thời gian; thiếu branch không xác định được thì fallback bản cũ,
+không đoán. (2) *Checkpoint event thật:* đường chat ghi nhận
+`last_history_checkpoint` khi compaction xảy ra (summary/covered-
+through/count/version) và settle phát đúng một `history.checkpoint`;
+projector chiếu nó thành message ngữ cảnh tại vị trí tương đối (over-
+lapping windows chỉ giữ checkpoint bao phủ xa nhất). (3) *Cutover:*
+`HISTORY_EVENT_PROJECTOR_ENABLED` mặc định **True** cho riêng mode
+Thường — free loop dùng bản từ log, rỗng/lỗi/không xác định branch thì
+fallback tức thì về bản cũ; shadow-compare vẫn chạy song song để
+metrics tiếp tục có dữ liệu sau cutover, và tắt cờ là kill-switch về
+đường cũ không cần redeploy. Grounded/Tài liệu không đọc cờ này.
+Backfill script cũng đã sửa lỗi thứ tự theo chuỗi `parent_id` (trước
+đây sắp theo `created_at` làm user/assistant bị đảo ở các phiên có
+timestamp lệch) và ghi kèm `parent_message_id`; đã chạy lại trên DB
+dev (xoá events backfill cũ sai thứ tự rồi backfill lại, idempotent).
+Kiểm chứng live: hai lượt Thường liên tiếp (180 USD → follow-up 360
+USD) đều đúng, log xác nhận lượt hai dùng bản chiếu từ log
+(`cutover using log projection`). Giới hạn còn lại: payload v1 vẫn
+cắt 8000 ký tự; loader branch lọc theo message_id của lượt hiện tại
+nên các phiên rẽ nhánh sâu vẫn dựa vào fallback khi branch không xác
+định sạch; projector cũ từ `tool_records` giữ song song làm fallback.
 Backfill: `scripts/backfill_session_events.py` (`--dry-run`,
 `--limit-sessions`, in `scanned/sessions_backfilled/skipped_existing/
 messages/events`) tạo tối thiểu `turn.started`/`message.user`/

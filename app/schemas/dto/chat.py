@@ -136,6 +136,13 @@ class PreparedChatStream:
     # the free loop's shadow-compare / event-projector cutover. Empty
     # for every other mode and for legacy constructors.
     history_events: list[dict[str, Any]] = field(default_factory=list)
+    # Phase B: branch chain (conversation order) the preparer selected
+    # for this turn, current turn's user parent, and the compaction
+    # checkpoint payload to emit once as ``history.checkpoint`` at
+    # settle (chat mode only; empty/None for grounded/legacy paths).
+    branch_message_ids: list[str] = field(default_factory=list)
+    parent_message_id: uuid.UUID | None = None
+    history_checkpoint: dict[str, Any] | None = None
 
 
 # --- Session event log v1 (shadow) lookup -----------------------------------

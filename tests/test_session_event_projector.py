@@ -154,6 +154,34 @@ def test_projector_projects_synthetic_result_events_as_status_content():
     assert [t.content for t in tools] == ["ABORTED_BEFORE_DISPATCH"]
 
 
+def test_projector_branch_ids_order_and_filter():
+    # Events arrive in settle order (assistant before its user); branch ids
+    # from the preparer dictate the conversation order and membership.
+    events = [
+        _ev(1, "message.assistant", message_id="a1", parent_message_id="u1", content="A1"),
+        _ev(2, "message.user", message_id="u1", parent_message_id=None, content="Q1"),
+        _ev(3, "message.assistant", message_id="a9", parent_message_id="u9", content="OTHER-BRANCH"),
+        _ev(4, "message.user", message_id="u9", parent_message_id=None, content="OTHER-Q"),
+    ]
+    projected = project_messages_from_events(events, branch_message_ids=["u1", "a1"])
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", "A1"),
+    ]
+
+
+def test_projector_parent_chain_orders_settled_events():
+    events = [
+        _ev(1, "message.assistant", message_id="a1", parent_message_id="u1", content="A1"),
+        _ev(2, "message.user", message_id="u1", parent_message_id=None, content="Q1"),
+    ]
+    projected = project_messages_from_events(events)
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", "A1"),
+    ]
+
+
 def test_projector_places_checkpoint_event_in_relative_position():
     events = [
         _ev(1, "message.user", message_id="u1", content="Q1"),

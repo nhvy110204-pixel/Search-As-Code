@@ -116,12 +116,12 @@ def shadow_compare(db: Any, session_id: Any, history: list[Any]) -> str:
 #     ``ABORTED_BEFORE_DISPATCH``; a synthetic ``tool.result`` already in
 #     the log (same statuses, no result_summary) projects its status as
 #     the ToolMessage content.
-# Checkpoint/summary events: no producer emits one today (compaction
-# lives in the preparer, not the log), so in practice there is nothing to
-# project — the recognised types below are honoured if/when a producer
-# appears, in their relative position, and are otherwise absent (nothing
-# is invented). Control events (loop.*, turn.*, scope.*, cache.hit,
-# tool.step/tool.dispatch bookkeeping) are skipped.
+# Checkpoint events (phase B): the preparer records a
+# ``history.checkpoint`` payload when it compacts history for a chat
+# turn and the outcome settle emits it once; the projector places it
+# after its ``covered_through_id`` in the branch chain. Control events
+# (loop.*, turn.*, scope.*, cache.hit, tool.step/tool.dispatch
+# bookkeeping) are skipped.
 
 _CHECKPOINT_EVENT_TYPES = frozenset({
     "history.checkpoint",
@@ -163,14 +163,130 @@ def _event_fields(event: Any) -> tuple[str, dict[str, Any], Any]:
     )
 
 
-def load_recent_session_events(db: Any, session_id: Any, *, limit: int = 600) -> list[dict[str, Any]]:
+def _event_run_id(event: Any) -> str:
+    raw = event.get("run_id") if isinstance(event, dict) else getattr(event, "run_id", None)
+    return str(raw) if raw else ""
+
+
+def _event_as_dict(row: Any) -> dict[str, Any]:
+    return {
+        "event_type": row.event_type,
+        "payload": row.payload or {},
+        "run_id": str(row.run_id) if getattr(row, "run_id", None) else None,
+        "seq": row.seq,
+    }
+
+
+def load_recent_session_events(
+    db: Any,
+    session_id: Any,
+    *,
+    limit: int = 600,
+    branch_message_ids: list[Any] | None = None,
+) -> list[dict[str, Any]]:
     """Most recent projector-relevant events of a session, ascending by seq.
 
     ``limit`` bounds the read (the caller derives it from the same
     per-session budget the legacy history uses); the newest events win,
     so a long session still projects its recent tail. Returned as plain
     dicts so they can travel through ``PreparedChatStream``/run values.
+
+    Phase B: when ``branch_message_ids`` is given, only events belonging
+    to that branch are returned — the ``message.*`` rows whose
+    ``payload.message_id`` is in the branch, the tool/checkpoint events
+    of the runs those messages settled under, checkpoint events whose
+    ``covered_through_id`` is in the branch, and run-less (backfilled)
+    tool/checkpoint events inside the branch messages' seq range.
+    An explicitly empty branch returns ``[]`` (branch undeterminable:
+    the caller falls back to the legacy projector rather than guessing
+    across branches). ``None`` keeps the legacy session-wide read.
     """
+    if branch_message_ids is not None:
+        branch: list[str] = []
+        seen_branch: set[str] = set()
+        for raw in branch_message_ids or []:
+            text = str(raw or "")
+            if text and text not in seen_branch:
+                seen_branch.add(text)
+                branch.append(text)
+        if not branch:
+            return []
+        by_seq: dict[Any, Any] = {}
+
+        def _collect(rows: Any) -> None:
+            for row in rows or []:
+                seq = getattr(row, "seq", None)
+                by_seq[seq if seq is not None else id(row)] = row
+
+        message_rows = list(db.execute(
+            select(SessionEvent)
+            .where(
+                SessionEvent.session_id == session_id,
+                SessionEvent.event_type.in_(["message.user", "message.assistant"]),
+                SessionEvent.payload["message_id"].as_string().in_(branch),
+            )
+            .order_by(SessionEvent.seq.asc())
+        ).scalars().all())
+        _collect(message_rows)
+        run_ids: list[Any] = []
+        seen_runs: set[str] = set()
+        for row in message_rows:
+            run_id = getattr(row, "run_id", None)
+            if run_id and str(run_id) not in seen_runs:
+                seen_runs.add(str(run_id))
+                run_ids.append(run_id)
+        _branch_side_types = (
+            "tool.call", "tool.result", "tool.dispatch",
+            "history.checkpoint", "checkpoint.created",
+            "compaction.checkpoint", "message.system",
+        )
+        if run_ids:
+            _collect(list(db.execute(
+                select(SessionEvent)
+                .where(
+                    SessionEvent.session_id == session_id,
+                    SessionEvent.run_id.in_(run_ids),
+                    SessionEvent.event_type.in_(_branch_side_types),
+                )
+                .order_by(SessionEvent.seq.asc())
+            ).scalars().all()))
+        # Checkpoint events anchored to a covered branch message, even
+        # when their run is not among the branch messages' runs (e.g. a
+        # compaction settled on a turn whose own messages are newer than
+        # the selected history window).
+        _collect(list(db.execute(
+            select(SessionEvent)
+            .where(
+                SessionEvent.session_id == session_id,
+                SessionEvent.event_type.in_(
+                    ("history.checkpoint", "checkpoint.created", "compaction.checkpoint")
+                ),
+                SessionEvent.payload["covered_through_id"].as_string().in_(branch),
+            )
+            .order_by(SessionEvent.seq.asc())
+        ).scalars().all()))
+        if message_rows:
+            seqs = [row.seq for row in message_rows if isinstance(row.seq, (int, float))]
+            if seqs:
+                _collect(list(db.execute(
+                    select(SessionEvent)
+                    .where(
+                        SessionEvent.session_id == session_id,
+                        SessionEvent.run_id.is_(None),
+                        SessionEvent.seq >= min(seqs),
+                        SessionEvent.seq <= max(seqs),
+                        SessionEvent.event_type.in_(_branch_side_types),
+                    )
+                    .order_by(SessionEvent.seq.asc())
+                ).scalars().all()))
+        rows = sorted(
+            by_seq.values(),
+            key=lambda r: (r.seq if isinstance(r.seq, (int, float)) else 0),
+        )
+        cap = max(1, int(limit or 600))
+        if len(rows) > cap:
+            rows = rows[-cap:]
+        return [_event_as_dict(row) for row in rows]
     rows = list(db.execute(
         select(SessionEvent)
         .where(
@@ -181,15 +297,7 @@ def load_recent_session_events(db: Any, session_id: Any, *, limit: int = 600) ->
         .limit(max(1, int(limit)))
     ).scalars().all())
     rows.reverse()
-    return [
-        {
-            "event_type": row.event_type,
-            "payload": row.payload or {},
-            "run_id": str(row.run_id) if getattr(row, "run_id", None) else None,
-            "seq": row.seq,
-        }
-        for row in rows
-    ]
+    return [_event_as_dict(row) for row in rows]
 
 
 def _projector_args(raw: Any) -> dict[str, Any]:
@@ -250,110 +358,300 @@ def project_messages_from_events(
     *,
     registry: Any = None,
     native_supported: bool = True,
+    branch_message_ids: list[Any] | None = None,
 ) -> list[Any]:
-    """Project session events (any order; sorted by ``seq``) to messages.
+    """Project session events to messages, anchored to the branch chain.
 
-    Returns LangChain ``HumanMessage``/``AIMessage``/``ToolMessage``
-    (plus ``SystemMessage`` for checkpoint/system events when present).
-    Tool calls are buffered per turn and attached to the next
-    ``message.assistant``; calls never followed by an assistant message
-    are dropped rather than invented into a turn (settlement normally
-    writes both the synthetic result and the assistant anchor).
+    Ordering (phase B): ``seq`` is *recording* order, not conversation
+    order — an assistant can settle before its user event lands when
+    turns race. Messages are therefore ordered by the branch chain:
+
+    * when ``branch_message_ids`` is given (the cutover path, ids in
+      conversation order from the preparer), only messages in that list
+      are projected, in exactly that order; tool events attach via the
+      run of their assistant message (falling back to the next
+      assistant in seq order for run-less/backfilled events), and the
+      single most-covering ``history.checkpoint`` (see below) is placed
+      right after its ``covered_through_id`` (or at the head when that
+      id is outside the selected window);
+    * otherwise messages are walked along ``parent_message_id`` payload
+      links (roots sorted by seq, children after their parent), with
+      messages lacking a parent falling back to seq order among roots.
+
+    Tool calls attach to their assistant by run_id when known, else to
+    the next assistant message in seq order (the pre-phase-B rule);
+    calls never followed by an assistant message are dropped rather
+    than invented into a turn. Checkpoint events: in branch mode only
+    the checkpoint covering the most branch messages is projected
+    (later compactions fold earlier ones in, mirroring the preparer's
+    single-slot checkpoint); unanchored mode keeps every checkpoint in
+    seq-relative position. Everything else (``loop.*``/``turn.*``/
+    ``scope.*``/``cache.hit``) is control/telemetry: skipped.
     """
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-    indexed: list[tuple[int, Any]] = []
+    records: list[dict[str, Any]] = []
     for position, event in enumerate(events or []):
-        _etype, _payload, seq = _event_fields(event)
-        sort_seq = seq if isinstance(seq, (int, float)) else None
-        indexed.append((sort_seq if sort_seq is not None else float("inf"), position, event))
-    indexed.sort(key=lambda item: (item[0], item[1]))
-
-    projected: list[Any] = []
-    pending: list[dict[str, Any]] = []          # tool.call payloads, in order
-    pending_by_id: dict[str, dict[str, Any]] = {}
-    results_by_id: dict[str, dict[str, Any]] = {}
-    dispatched_ids: set[str] = set()
-
-    def _drop_pending() -> None:
-        pending.clear()
-        pending_by_id.clear()
-        results_by_id.clear()
-        dispatched_ids.clear()
-
-    for _sort_seq, _pos, event in indexed:
-        event_type, payload, _seq = _event_fields(event)
+        event_type, payload, seq = _event_fields(event)
         if not isinstance(payload, dict):
             payload = {}
-        if event_type == "message.user":
-            _drop_pending()
-            content = payload.get("content")
-            projected.append(HumanMessage(content=content if isinstance(content, str) else str(content or "")))
-        elif event_type == "tool.call":
-            call_id = str(payload.get("call_id") or "").strip()
-            name = str(payload.get("name") or "").strip()
-            if not call_id or not name:
-                continue
-            if call_id in pending_by_id:
-                pending_by_id[call_id].update(payload)
-                continue
-            record = dict(payload)
-            pending.append(record)
-            pending_by_id[call_id] = record
-        elif event_type == "tool.dispatch":
-            call_id = str(payload.get("call_id") or "").strip()
-            if call_id:
-                dispatched_ids.add(call_id)
-        elif event_type == "tool.result":
-            call_id = str(payload.get("call_id") or "").strip()
-            if call_id:
-                results_by_id[call_id] = payload
-        elif event_type in _CHECKPOINT_EVENT_TYPES:
-            _drop_pending()
-            text = ""
-            for key in ("content", "summary", "text"):
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    text = value
-                    break
-            if text:
-                projected.append(SystemMessage(content=text))
-        elif event_type == "message.assistant":
-            content = payload.get("content")
-            content = content if isinstance(content, str) else str(content or "")
-            if not native_supported or not pending:
-                projected.append(AIMessage(content=content))
-                _drop_pending()
-                continue
-            tool_calls: list[dict[str, Any]] = []
-            tool_messages: list[Any] = []
-            for record in pending:
-                call_id = str(record.get("call_id") or "")
-                name = str(record.get("name") or "")
-                args = _projector_args(record.get("args"))
-                wire = _projector_wire_name(registry, name)
-                tool_calls.append({"name": wire, "args": args, "id": call_id, "type": "tool_call"})
-                result_payload = results_by_id.get(call_id) or {}
-                tool_messages.append(
-                    ToolMessage(
-                        content=_tool_result_text(
-                            result_payload,
-                            call_id=call_id,
-                            dispatched=call_id in dispatched_ids,
-                        ),
-                        tool_call_id=call_id,
-                        name=wire,
-                        additional_kwargs={
-                            "tool_call_args": args,
-                            "native_tool_call": True,
-                        },
-                    )
+        sort_seq = seq if isinstance(seq, (int, float)) else float("inf")
+        records.append({
+            "event_type": event_type,
+            "payload": payload,
+            "seq": seq if isinstance(seq, (int, float)) else None,
+            "sort_seq": sort_seq,
+            "pos": position,
+            "run_id": _event_run_id(event),
+        })
+    by_seq = sorted(records, key=lambda r: (r["sort_seq"], r["pos"]))
+
+    branch: list[str] | None = None
+    if branch_message_ids is not None:
+        branch = []
+        seen_branch: set[str] = set()
+        for raw in branch_message_ids or []:
+            text_id = str(raw or "")
+            if text_id and text_id not in seen_branch:
+                seen_branch.add(text_id)
+                branch.append(text_id)
+        if not branch:
+            return []
+
+    # --- message nodes (first event per message_id wins) -------------------
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    nodes: list[dict[str, Any]] = []
+    for record in by_seq:
+        if record["event_type"] not in ("message.user", "message.assistant"):
+            continue
+        message_id = str(record["payload"].get("message_id") or "")
+        if not message_id or message_id in nodes_by_id:
+            continue
+        parent_raw = (
+            record["payload"].get("parent_message_id")
+            or record["payload"].get("parent_id")
+        )
+        node = {
+            "message_id": message_id,
+            "role": "user" if record["event_type"] == "message.user" else "assistant",
+            "content": record["payload"].get("content"),
+            "parent_id": str(parent_raw) if parent_raw else None,
+            "run_id": record["run_id"],
+            "sort_seq": record["sort_seq"],
+            "pos": record["pos"],
+        }
+        nodes_by_id[message_id] = node
+        nodes.append(node)
+
+    run_to_assistant: dict[str, str] = {}
+    for node in nodes:
+        if node["role"] == "assistant" and node["run_id"]:
+            run_to_assistant.setdefault(node["run_id"], node["message_id"])
+
+    if branch is not None:
+        ordered: list[dict[str, Any]] = [
+            nodes_by_id[mid] for mid in branch if mid in nodes_by_id
+        ]
+    else:
+        children: dict[str, list[dict[str, Any]]] = {}
+        roots: list[dict[str, Any]] = []
+        for node in nodes:
+            parent_id = node["parent_id"]
+            if parent_id and parent_id in nodes_by_id and parent_id != node["message_id"]:
+                children.setdefault(parent_id, []).append(node)
+            else:
+                roots.append(node)
+        for siblings in children.values():
+            siblings.sort(key=lambda n: (n["sort_seq"], n["pos"]))
+        roots.sort(key=lambda n: (n["sort_seq"], n["pos"]))
+        ordered = []
+        visited: set[str] = set()
+
+        def _walk(node: dict[str, Any]) -> None:
+            if node["message_id"] in visited:
+                return
+            visited.add(node["message_id"])
+            ordered.append(node)
+            for child in children.get(node["message_id"], []):
+                _walk(child)
+
+        for root in roots:
+            _walk(root)
+        for node in sorted(nodes, key=lambda n: (n["sort_seq"], n["pos"])):
+            if node["message_id"] not in visited:
+                _walk(node)
+
+    ordered_ids = {node["message_id"] for node in ordered}
+    branch_index = {mid: idx for idx, mid in enumerate(branch or [])}
+
+    # --- tool calls: assign each call to its assistant ----------------------
+    assistant_in_seq: list[str] = [
+        str(r["payload"].get("message_id") or "")
+        for r in by_seq
+        if r["event_type"] == "message.assistant" and r["payload"].get("message_id")
+    ]
+    # Seq position of each record for the "next assistant" fallback.
+    seq_rank = {id(r): idx for idx, r in enumerate(by_seq)}
+    next_assistant_by_rank: list[str | None] = [None] * (len(by_seq) + 1)
+    upcoming: str | None = None
+    for idx in range(len(by_seq) - 1, -1, -1):
+        next_assistant_by_rank[idx] = upcoming
+        if by_seq[idx]["event_type"] == "message.assistant":
+            mid = str(by_seq[idx]["payload"].get("message_id") or "")
+            if mid:
+                upcoming = mid
+
+    dispatched_ids: set[str] = set()
+    results_by_id: dict[str, dict[str, Any]] = {}
+    for record in by_seq:
+        call_id = str(record["payload"].get("call_id") or "").strip()
+        if not call_id:
+            continue
+        if record["event_type"] == "tool.dispatch":
+            dispatched_ids.add(call_id)
+        elif record["event_type"] == "tool.result":
+            results_by_id[call_id] = record["payload"]
+
+    calls_by_assistant: dict[str, list[dict[str, Any]]] = {}
+    seen_calls: dict[str, dict[str, Any]] = {}
+    for record in by_seq:
+        if record["event_type"] != "tool.call":
+            continue
+        payload = record["payload"]
+        call_id = str(payload.get("call_id") or "").strip()
+        name = str(payload.get("name") or "").strip()
+        if not call_id or not name:
+            continue
+        if call_id in seen_calls:
+            seen_calls[call_id].update(payload)
+            continue
+        assistant_id = ""
+        if record["run_id"] and record["run_id"] in run_to_assistant:
+            assistant_id = run_to_assistant[record["run_id"]]
+        else:
+            nxt = next_assistant_by_rank[seq_rank[id(record)]]
+            assistant_id = nxt or ""
+        entry = dict(payload)
+        entry["_sort_seq"] = record["sort_seq"]
+        entry["_pos"] = record["pos"]
+        seen_calls[call_id] = entry
+        if assistant_id:
+            calls_by_assistant.setdefault(assistant_id, []).append(entry)
+    for call_list in calls_by_assistant.values():
+        call_list.sort(key=lambda c: (c.get("_sort_seq", 0), c.get("_pos", 0)))
+
+    # --- checkpoint events ---------------------------------------------------
+    def _checkpoint_text(payload: dict[str, Any]) -> str:
+        for key in ("content", "summary", "text"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    checkpoint_blocks: list[tuple[int, str]] = []  # (insert index, text)
+    checkpoint_records = [
+        r for r in by_seq if r["event_type"] in _CHECKPOINT_EVENT_TYPES
+    ]
+    if checkpoint_records:
+        if branch is not None:
+            included: list[dict[str, Any]] = []
+            for record in checkpoint_records:
+                payload = record["payload"]
+                covered = str(payload.get("covered_through_id") or "")
+                run_assistant = run_to_assistant.get(record["run_id"], "")
+                if (
+                    (covered and covered in branch_index)
+                    or (run_assistant and run_assistant in ordered_ids)
+                    or (covered and covered in ordered_ids)
+                ):
+                    included.append(record)
+            if included:
+                def _coverage(record: dict[str, Any]) -> tuple[int, float, int]:
+                    covered = str(record["payload"].get("covered_through_id") or "")
+                    idx = branch_index.get(covered, -1)
+                    if idx < 0 and covered in ordered_ids:
+                        idx = next(
+                            (i for i, n in enumerate(ordered) if n["message_id"] == covered),
+                            -1,
+                        )
+                    return (idx, record["sort_seq"], record["pos"])
+
+                best = max(included, key=_coverage)
+                text = _checkpoint_text(best["payload"])
+                if text:
+                    covered = str(best["payload"].get("covered_through_id") or "")
+                    if covered in ordered_ids:
+                        insert_at = next(
+                            i for i, n in enumerate(ordered) if n["message_id"] == covered
+                        ) + 1
+                    elif covered and covered in branch_index:
+                        # Covered span fell outside the selected window:
+                        # the checkpoint stands at the head (legacy slot).
+                        insert_at = 0
+                    else:
+                        insert_at = 0
+                    checkpoint_blocks.append((insert_at, text))
+        else:
+            for record in checkpoint_records:
+                text = _checkpoint_text(record["payload"])
+                if not text:
+                    continue
+                insert_at = len(ordered)
+                for idx, node in enumerate(ordered):
+                    if node["sort_seq"] > record["sort_seq"]:
+                        insert_at = idx
+                        break
+                checkpoint_blocks.append((insert_at, text))
+
+    checkpoints_at: dict[int, list[str]] = {}
+    for insert_at, text in checkpoint_blocks:
+        checkpoints_at.setdefault(max(0, min(insert_at, len(ordered))), []).append(text)
+
+    # --- assemble -------------------------------------------------------------
+    projected: list[Any] = []
+
+    def _emit_checkpoints(index: int) -> None:
+        for text in checkpoints_at.get(index, []):
+            projected.append(SystemMessage(content=text))
+
+    for idx, node in enumerate(ordered):
+        _emit_checkpoints(idx)
+        content = node["content"]
+        content = content if isinstance(content, str) else str(content or "")
+        if node["role"] == "user":
+            projected.append(HumanMessage(content=content))
+            continue
+        calls = calls_by_assistant.get(node["message_id"], []) if native_supported else []
+        if not calls:
+            projected.append(AIMessage(content=content))
+            continue
+        tool_calls: list[dict[str, Any]] = []
+        tool_messages: list[Any] = []
+        for entry in calls:
+            call_id = str(entry.get("call_id") or "")
+            name = str(entry.get("name") or "")
+            args = _projector_args(entry.get("args"))
+            wire = _projector_wire_name(registry, name)
+            tool_calls.append({"name": wire, "args": args, "id": call_id, "type": "tool_call"})
+            result_payload = results_by_id.get(call_id) or {}
+            tool_messages.append(
+                ToolMessage(
+                    content=_tool_result_text(
+                        result_payload,
+                        call_id=call_id,
+                        dispatched=call_id in dispatched_ids,
+                    ),
+                    tool_call_id=call_id,
+                    name=wire,
+                    additional_kwargs={
+                        "tool_call_args": args,
+                        "native_tool_call": True,
+                    },
                 )
-            projected.append(AIMessage(content=content, tool_calls=tool_calls))
-            projected.extend(tool_messages)
-            _drop_pending()
-        # Everything else (turn.*, loop.*, scope.*, cache.hit, ...) is
-        # control/telemetry for the projector: skipped on purpose.
+            )
+        projected.append(AIMessage(content=content, tool_calls=tool_calls))
+        projected.extend(tool_messages)
+    _emit_checkpoints(len(ordered))
     return projected
 
 
@@ -480,6 +778,7 @@ def shadow_compare_projected(
     native_supported: bool = True,
     max_messages: int | None = None,
     record_metrics: bool = True,
+    branch_message_ids: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Build the event projection, compare it, record metrics, return both.
 
@@ -492,7 +791,8 @@ def shadow_compare_projected(
 
     started = _time.perf_counter()
     projected = project_messages_from_events(
-        events, registry=registry, native_supported=native_supported
+        events, registry=registry, native_supported=native_supported,
+        branch_message_ids=branch_message_ids,
     )
     build_seconds = _time.perf_counter() - started
     result = compare_projected_messages(

@@ -275,12 +275,14 @@ class Settings(BaseSettings):
     # on = chat_history_checkpoints table with legacy dual-read/migrate-on-read.
     HISTORY_CHECKPOINT_TABLE_ENABLED: bool = False
     SESSION_EVENT_REALTIME_ENABLED: bool = True
-    # Phase A cutover switch: off = free loop keeps projecting history from
-    # chat_messages tool_records (default). On (with fallback to the old
-    # projection when the log is empty/unusable) the free loop builds its
-    # opening messages from session_events instead — see
-    # docs/normal-free-loop-pattern.md §6.
-    HISTORY_EVENT_PROJECTOR_ENABLED: bool = False
+    # Phase B cutover switch (mode Thường/chat only): on by default —
+    # the free loop builds its opening messages from session_events,
+    # falling back to the legacy chat_messages projection whenever the
+    # log is empty/unusable or the branch cannot be determined.
+    # Kill-switch: set False (env/runtime config) to return to the
+    # legacy projection immediately, no redeploy. Grounded modes never
+    # read this flag. See docs/normal-free-loop-pattern.md §6.
+    HISTORY_EVENT_PROJECTOR_ENABLED: bool = True
     # Phase A shadow-compare: on by default because it never changes the
     # messages sent to the model — it only builds/project-compares the
     # event-log projection, records Prometheus metrics and logs mismatches.

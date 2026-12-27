@@ -802,23 +802,35 @@ class AgentLoopRunner:
             registry=registry,
             native_supported=native_supported,
         )
-        # Phase A (docs/normal-free-loop-pattern.md §6): shadow-compare
-        # the legacy projection above against the same history rebuilt
-        # from the session event log, and — only behind
-        # HISTORY_EVENT_PROJECTOR_ENABLED (default off) — cut over to
-        # the log projection, falling back to the legacy one whenever
-        # the log is empty or unusable. The comparison never changes
-        # the messages sent while the cutover flag is off; it is also
-        # bounded to the newest CHAT_HISTORY_LIMIT messages, the same
-        # budget the legacy branch history uses.
+        # Phase B cutover (docs/normal-free-loop-pattern.md §6):
+        # shadow-compare the legacy projection above against the same
+        # history rebuilt from the session event log (metrics keep
+        # flowing after cutover), and behind
+        # HISTORY_EVENT_PROJECTOR_ENABLED (default on) use the log
+        # projection, falling back to the legacy one whenever the log
+        # is empty/unusable or the branch is undeterminable. The
+        # comparison is bounded to the newest CHAT_HISTORY_LIMIT
+        # messages, the same budget the legacy branch history uses.
         _history_projected: list[Any] = _legacy_projected
         _history_events = list(values.get("history_events") or [])
+        # Phase B cutover (default on in settings; kill-switch off ->
+        # legacy projection immediately). Grounded modes never reach
+        # this free-loop code path.
         _projector_enabled = get_runtime_bool(
-            "HISTORY_EVENT_PROJECTOR_ENABLED", False
+            "HISTORY_EVENT_PROJECTOR_ENABLED", True
         )
         _shadow_enabled = get_runtime_bool(
             "HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True
         )
+        # Branch ids supplied by prepare_stream (key always present on
+        # the stream path). Present-but-empty means the branch could
+        # not be determined cleanly -> legacy fallback, never guess
+        # across branches. Absent (legacy/direct constructors) keeps
+        # the phase-A parent-chain/seq ordering inside the projector.
+        _branch_ids_provided = "branch_message_ids" in values
+        _branch_message_ids: list[str] = [
+            str(mid) for mid in (values.get("branch_message_ids") or []) if mid
+        ]
         if _history_events and (_shadow_enabled or _projector_enabled):
             try:
                 from app.services.chat.event_projector import shadow_compare_projected
@@ -835,20 +847,31 @@ class AgentLoopRunner:
                     registry=registry,
                     native_supported=native_supported,
                     max_messages=_compare_limit or None,
+                    branch_message_ids=(
+                        _branch_message_ids if _branch_ids_provided else None
+                    ),
                 )
                 _event_projected = _shadow.get("projected_messages") or []
                 if _shadow_enabled and not _shadow.get("matched"):
                     logger.warning(
                         "history event projector shadow mismatch run_id=%s "
-                        "kinds=%s old_len=%s new_len=%s build_ms=%.1f",
+                        "kinds=%s old_len=%s new_len=%s build_ms=%.1f cutover=%s",
                         run_state.identity.run_id,
                         [d.get("kind") for d in (_shadow.get("differences") or [])[:3]],
                         _shadow.get("old_length"),
                         _shadow.get("new_length"),
                         float(_shadow.get("build_seconds") or 0.0) * 1000,
+                        bool(_projector_enabled),
                     )
                 if _projector_enabled:
-                    if _event_projected:
+                    if _branch_ids_provided and not _branch_message_ids:
+                        logger.warning(
+                            "history event projector branch undeterminable; "
+                            "falling back to legacy projection run_id=%s",
+                            run_state.identity.run_id,
+                        )
+                        _history_projected = _legacy_projected
+                    elif _event_projected:
                         _history_projected = list(_event_projected)
                         logger.info(
                             "history event projector cutover using log projection run_id=%s messages=%s",
@@ -860,6 +883,7 @@ class AgentLoopRunner:
                             "history event projector produced no messages; falling back to legacy projection run_id=%s",
                             run_state.identity.run_id,
                         )
+                        _history_projected = _legacy_projected
             except Exception as exc:
                 logger.warning(
                     "history event projector failed; falling back to legacy projection run_id=%s error_type=%s",
@@ -868,8 +892,8 @@ class AgentLoopRunner:
                 )
                 _history_projected = _legacy_projected
         elif _projector_enabled and not _history_events and _legacy_projected:
-            logger.info(
-                "history event projector enabled but no session events; using legacy projection run_id=%s",
+            logger.warning(
+                "history event projector enabled but no session events; falling back to legacy projection run_id=%s",
                 run_state.identity.run_id,
             )
         messages.extend(_history_projected)

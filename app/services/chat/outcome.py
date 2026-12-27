@@ -471,6 +471,8 @@ class ChatStreamOutcomeHandler:
         assistant_message_id = getattr(prepared, "assistant_message_id", None)
 
         user_content: Any = None
+        user_row = None
+        user_parent_id: Any = getattr(prepared, "parent_message_id", None)
         if user_message_id is not None:
             try:
                 user_row = uow.chat_messages.get(user_message_id)
@@ -478,6 +480,19 @@ class ChatStreamOutcomeHandler:
                 user_row = None
             if user_row is not None:
                 user_content = getattr(user_row, "content", None)
+                # Phase B branch anchoring: the persisted row is the
+                # source of truth for the conversation chain.
+                user_parent_id = getattr(user_row, "parent_id", user_parent_id)
+        assistant_parent_id: Any = user_message_id
+        if assistant_message_id is not None:
+            try:
+                _assistant_row = uow.chat_messages.get(assistant_message_id)
+            except Exception:
+                _assistant_row = None
+            if _assistant_row is not None:
+                assistant_parent_id = getattr(
+                    _assistant_row, "parent_id", assistant_parent_id
+                )
         if user_content is None:
             messages = getattr(prepared, "messages", None) or []
             if messages:
@@ -505,9 +520,21 @@ class ChatStreamOutcomeHandler:
                     "event_type": "message.user",
                     "payload": {
                         "message_id": str(user_message_id),
+                        "parent_message_id": (
+                            str(user_parent_id) if user_parent_id else None
+                        ),
                         "content": str(user_content),
                     },
                 }
+            )
+
+        # Phase B: exactly one checkpoint event per compacting chat
+        # turn (prepared carries it only for chat mode; grounded
+        # prepares leave it None and emit nothing here).
+        _checkpoint = getattr(prepared, "history_checkpoint", None)
+        if isinstance(_checkpoint, dict) and _checkpoint:
+            events.append(
+                {"event_type": "history.checkpoint", "payload": dict(_checkpoint)}
             )
 
         if getattr(prepared, "scope_decision", None):
@@ -591,6 +618,9 @@ class ChatStreamOutcomeHandler:
                 str(assistant_message_id)
                 if assistant_message_id is not None
                 else None
+            ),
+            "parent_message_id": (
+                str(assistant_parent_id) if assistant_parent_id else None
             ),
             "tool_records_count": tool_records_count,
         }

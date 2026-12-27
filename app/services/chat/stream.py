@@ -712,7 +712,33 @@ class ChatStreamService:
             # other mode keeps the COMPLETED-only history (and the
             # provider messages are never touched by the anchor).
             include_interrupted_assistant_anchor=(requested_mode == "chat"),
+            # Phase B: only the chat path records a compaction
+            # checkpoint for the settle-time history.checkpoint event;
+            # grounded prepares are byte-identical to before.
+            record_history_checkpoint=(requested_mode == "chat"),
         )
+        # Phase B branch anchoring: branch ids come from the entries
+        # the preparer just selected (its parent-chain walk), so no
+        # second walk/query is needed. Empty with a parent/history is
+        # "branch undeterminable" downstream (legacy fallback).
+        _branch_message_ids: list[str] = [
+            str(entry.get("message_id"))
+            for entry in (conversation_history or [])
+            if isinstance(entry, dict) and entry.get("message_id")
+        ]
+        _history_checkpoint: dict[str, Any] | None = None
+        if requested_mode == "chat":
+            _candidate_checkpoint = getattr(
+                self.preparer, "last_history_checkpoint", None
+            )
+            if isinstance(_candidate_checkpoint, dict) and _candidate_checkpoint:
+                _history_checkpoint = dict(_candidate_checkpoint)
+            if payload.parent_id is not None and conversation_history and not _branch_message_ids:
+                logger.warning(
+                    "History branch ids undeterminable for projector session_id=%s; "
+                    "legacy projection will be used",
+                    payload.session_id,
+                )
         # Phase A event projector (mode Thường only): load a bounded
         # recent window of projector-relevant session events and carry
         # them on the prepared stream. The free loop builds its opening
@@ -726,7 +752,7 @@ class ChatStreamService:
         # further compares only the newest CHAT_HISTORY_LIMIT messages.
         _history_events: list[dict[str, Any]] = []
         if requested_mode == "chat" and (
-            get_runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", False)
+            get_runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", True)
             or get_runtime_bool("HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True)
         ):
             try:
@@ -736,8 +762,14 @@ class ChatStreamService:
                     200,
                     int(getattr(settings, "CHAT_HISTORY_LIMIT", 30) or 30) * 20,
                 )
+                # Phase B: branch-filtered load (messages in the current
+                # branch + tool/checkpoint events of their runs). An
+                # empty branch list loads nothing — the free loop then
+                # falls back to the legacy projection instead of
+                # guessing across branches.
                 _history_events = load_recent_session_events(
-                    self.db, payload.session_id, limit=_event_limit
+                    self.db, payload.session_id, limit=_event_limit,
+                    branch_message_ids=list(_branch_message_ids),
                 )
             except Exception:
                 logger.warning(
@@ -964,11 +996,20 @@ class ChatStreamService:
                                 "assistant_message_id": str(assistant_message.id),
                             }},
                             {"schema_version": 2, "event_type": "message.user", "payload": {
-                                "message_id": str(user_message.id), "content": content,
+                                "message_id": str(user_message.id),
+                                "parent_message_id": (
+                                    str(user_message.parent_id)
+                                    if getattr(user_message, "parent_id", None) else None
+                                ),
+                                "content": content,
                             }},
                             {"schema_version": 2, "event_type": "cache.hit", "payload": {}},
                             {"schema_version": 2, "event_type": "message.assistant", "payload": {
                                 "message_id": str(assistant_message.id),
+                                "parent_message_id": str(
+                                    getattr(assistant_message, "parent_id", None)
+                                    or user_message.id
+                                ),
                                 "content": cached_answer["content"],
                                 "execution_mode": "semantic_cache",
                             }},
@@ -1152,6 +1193,15 @@ class ChatStreamService:
                 chat_mode_policy=_chat_mode_policy,
                 scope_decision=_scope_event if requested_mode == "chat" else None,
                 history_events=_history_events if requested_mode == "chat" else [],
+                branch_message_ids=(
+                    list(_branch_message_ids) if requested_mode == "chat" else []
+                ),
+                parent_message_id=payload.parent_id,
+                history_checkpoint=(
+                    dict(_history_checkpoint)
+                    if requested_mode == "chat" and _history_checkpoint
+                    else None
+                ),
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -2257,6 +2307,16 @@ class ChatStreamService:
             # Phase A: recent session events for the free loop's
             # shadow-compare / event-projector cutover (empty elsewhere).
             "history_events": list(getattr(prepared, "history_events", None) or []),
+            # Phase B: branch chain + checkpoint for the free-loop
+            # projector / settle-time history.checkpoint emission.
+            "branch_message_ids": list(
+                getattr(prepared, "branch_message_ids", None) or []
+            ),
+            "parent_message_id": (
+                str(prepared.parent_message_id)
+                if getattr(prepared, "parent_message_id", None) else None
+            ),
+            "history_checkpoint": getattr(prepared, "history_checkpoint", None),
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []
             ),
@@ -2478,9 +2538,23 @@ class ChatStreamService:
                         }},
                         {"event_type": "message.user", "payload": {
                             "message_id": str(prepared.user_message_id),
+                            "parent_message_id": (
+                                str(prepared.parent_message_id)
+                                if getattr(prepared, "parent_message_id", None) else None
+                            ),
                             "content": directive_text,
                         }},
                     ]
+                    # Phase B checkpoint: emitted realtime with the head;
+                    # the settle builder emits the same payload and the
+                    # outcome reconciliation drops the duplicate, so it
+                    # lands exactly once per compacting chat turn.
+                    _prepared_checkpoint = getattr(prepared, "history_checkpoint", None)
+                    if isinstance(_prepared_checkpoint, dict) and _prepared_checkpoint:
+                        head.append({
+                            "event_type": "history.checkpoint",
+                            "payload": dict(_prepared_checkpoint),
+                        })
                     if getattr(prepared, "scope_decision", None):
                         head.append({"event_type": "scope.decision", "payload": prepared.scope_decision})
                 run_state.values["_session_event_sink"] = (

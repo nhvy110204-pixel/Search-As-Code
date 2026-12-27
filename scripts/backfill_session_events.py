@@ -163,6 +163,10 @@ def build_backfill_events(
                 "message.user",
                 {
                     "message_id": str(user.id),
+                    "parent_message_id": (
+                        str(user.parent_id)
+                        if getattr(user, "parent_id", None) else None
+                    ),
                     "content": getattr(user, "content", "") or "",
                     "backfilled": True,
                 },
@@ -192,6 +196,11 @@ def build_backfill_events(
                 "message.assistant",
                 {
                     "message_id": str(assistant.id),
+                    "parent_message_id": (
+                        str(assistant.parent_id)
+                        if getattr(assistant, "parent_id", None)
+                        else (str(user.id) if user is not None else None)
+                    ),
                     "content": getattr(assistant, "content", "") or "",
                     "tool_records_count": len(_tool_records(assistant)),
                     "backfilled": True,
