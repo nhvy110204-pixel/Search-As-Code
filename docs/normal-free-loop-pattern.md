@@ -347,15 +347,83 @@ Migration `a7c3e9d2f401` đã được main agent áp lên DB dev hiện tại v
 bằng một lượt Thường thật (chuỗi seq 1..9 đầy đủ từ `turn.started` tới
 `turn.finished`).
 
+**Projector từ event log — pha A: shadow-compare + backfill + chuẩn bị
+cutover (đã triển khai, chưa commit; CHƯA cutover mặc định):**
+`app/services/chat/event_projector.py` có thêm projector LangChain thật
+`project_messages_from_events(events, registry=, native_supported=)`:
+sắp xếp theo `seq`, bỏ qua event điều khiển (`loop.*`/`turn.*`/
+`scope.*`/`cache.hit`), mỗi lượt thành một `AIMessage` kèm cặp
+`tool_call`/`ToolMessage` dựng từ `tool.call`/`tool.result` trước nó —
+khớp ngữ nghĩa `project_tool_history` (route không native bỏ cặp tool;
+args chuẩn hoá qua cùng `_args_summary` của `tool_records`, kết quả cắt
+4000 ký tự). Cặp lệch được đóng tổng hợp đúng như settle:
+`TOOL_OUTCOME_UNKNOWN` khi đã có `tool.dispatch`, ngược lại
+`ABORTED_BEFORE_DISPATCH`; `tool.result` tổng hợp sẵn có trong log
+chiếu nội dung là status của nó. Checkpoint/summary: **chưa có producer
+nào trong log** (compaction vẫn ở preparer) nên projector bỏ qua —
+chỉ khi xuất hiện các type `history.checkpoint`/`checkpoint.created`/
+`compaction.checkpoint`/`message.system` mới chiếu thành
+`SystemMessage` đúng vị trí tương đối; không bịa thêm. Độ phủ event
+được mở rộng ở outcome builder (điểm settle duy nhất): `message.assistant`
+giờ luôn mang `content` đã settle + `citations` cho **mọi** đường
+(completed/cancelled/failed/disconnected/scope-blocked/meta/fallback),
+không còn phụ thuộc `loop.model_request`; mọi `tool.call` chưa có
+`tool.result` được đóng thêm kết quả tổng hợp trước `message.assistant`
+(payload v1 vẫn bị cắt chuỗi 8000 ký tự ở `append_session_events`, v2
+realtime giữ nguyên văn bản — đáp án >8000 ký tự ở lượt v1 do đó có thể
+lệch content khi so sánh). Helper so sánh
+`compare_projected_messages` normalize `(role, content gộp khoảng
+trắng, tool_calls[(name, args)], tool_call_id)` rồi so theo thứ tự,
+trả `{matched, differences:[{index, kind, detail ngắn không chứa nội
+dung}], old_length, new_length}` với kind `missing_message`/
+`extra_message`/`role_mismatch`/`content_mismatch`/`tool_mismatch`.
+Trong `_run_free_loop`, khi dựng messages đầu lượt (mode Thường, chỉ
+khi đã có events), bản cũ từ `conversation_history` +
+`project_tool_history` vẫn được dùng thật và được shadow-compare với
+bản từ log trên tối đa `CHAT_HISTORY_LIMIT` message mới nhất (cùng ngân
+sách branch history hiện có); lệch thì log warning kèm `run_id` + tối
+đa 3 kind đầu, không log nội dung. Metrics Prometheus
+(`app/observability/metrics.py`): counter
+`session_event_projector_shadow_total{result="match|mismatch"}` và
+histogram `session_event_projector_build_seconds`. Cờ mới
+`HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED=True` (mặc định bật vì chỉ so
+sánh; tắt là bỏ qua hoàn toàn, kể cả việc tải events ở
+`prepare_stream`). Cutover đã nối sẵn nhưng **vẫn mặc định tắt**
+(`HISTORY_EVENT_PROJECTOR_ENABLED=False` giữ nguyên): bật lên thì free
+loop dùng bản từ log làm messages đầu lượt, rỗng/lỗi thì fallback bản
+cũ có log rõ ràng; grounded/Tài liệu không đổi. Events được
+`prepare_stream` tải bounded (chỉ các type projector đọc, mới nhất
+trước, trần `CHAT_HISTORY_LIMIT × 20`) rồi truyền qua
+`PreparedChatStream.history_events` → run values — lưu ý loader theo
+phiên tuyến tính theo `seq` chứ **chưa lọc theo branch `parent_id`**,
+nên session rẽ nhánh có thể báo mismatch (đúng bản chất shadow để đo).
+Backfill: `scripts/backfill_session_events.py` (`--dry-run`,
+`--limit-sessions`, in `scanned/sessions_backfilled/skipped_existing/
+messages/events`) tạo tối thiểu `turn.started`/`message.user`/
+`tool.call`/`tool.result` (suy từ `tool_records`)/`message.assistant`/
+`turn.finished` với `"backfilled": true` cho các message chưa có event,
+idempotent theo message; **chưa chạy lên DB thật trong đợt này** (chỉ
+test fake + `--help`). Ngưỡng cutover đề xuất cho pha B: đạt tối thiểu
+500 lượt shadow liên tiếp `match` trên ≥50 phiên khác nhau, tỉ lệ
+`mismatch` <0,1% trong cửa sổ 7 ngày gần nhất tại
+`session_event_projector_shadow_total`, và 0 mismatch `content`/`tool`
+chưa giải thích được trong 200 lượt gần nhất — khi đó mới cân nhắc bật
+`HISTORY_EVENT_PROJECTOR_ENABLED` mặc định. Phần còn lại cho pha B:
+bật mặc định sau khi đạt ngưỡng + dashboard/alert trên metric;
+loader lọc theo branch (hoặc `run_id` theo chuỗi cha) để hết mismatch
+giả ở session rẽ nhánh; event checkpoint/summary thật từ compaction
+để projector thay được cả khối compacted; quyết định giữ/bỏ đường đọc
+`tool_records` cũ khi đã cutover (hiện giữ song song làm fallback);
+kiểm chứng lại trên DB thật bằng backfill + một lượt Thường thật.
+
 Giới hạn còn lại: chưa có slash `/chat` hay DTO/frontend (mode chọn qua
-field `mode` sẵn có); tool history cho projector vẫn nằm ở
-`metadata_` JSONB của assistant message (bảng `session_events` ở trên là
-log shadow song song, chưa thay projector đọc từ đó); anchor bị hủy mới ở mức
+field `mode` sẵn có); anchor bị hủy mới ở mức
 "nearest FAILED + text/tool_records đã lưu được tới thời điểm settle":
 chỉ một anchor gần nhất, và một lượt bị ASGI cancel trước khi runner
 kịp cập nhật `final_answer` có thể thiếu chunk cuối đang stream dở
-(anchor trọn vẹn theo mẫu Harness — gồm cả cặp kết quả tổng hợp
-`ABORTED_BEFORE_DISPATCH`/`TOOL_OUTCOME_UNKNOWN` — chưa làm); trailing
+(cặp kết quả tổng hợp `ABORTED_BEFORE_DISPATCH`/`TOOL_OUTCOME_UNKNOWN`
+đã có ở tầng event log/projector pha A, nhưng đường anchor cũ vẫn chỉ
+lấy anchor gần nhất như trên); trailing
 snapshot cho checkpoint không làm (lý do ở trên); checkpoint/
 compaction giữ nguyên cơ chế hiện có, không có cơ chế nén riêng cho
 mode Thường; Redis pha 3 không đụng tới. Mặc định vẫn là mode `normal`.

@@ -275,7 +275,16 @@ class Settings(BaseSettings):
     # on = chat_history_checkpoints table with legacy dual-read/migrate-on-read.
     HISTORY_CHECKPOINT_TABLE_ENABLED: bool = False
     SESSION_EVENT_REALTIME_ENABLED: bool = True
+    # Phase A cutover switch: off = free loop keeps projecting history from
+    # chat_messages tool_records (default). On (with fallback to the old
+    # projection when the log is empty/unusable) the free loop builds its
+    # opening messages from session_events instead — see
+    # docs/normal-free-loop-pattern.md §6.
     HISTORY_EVENT_PROJECTOR_ENABLED: bool = False
+    # Phase A shadow-compare: on by default because it never changes the
+    # messages sent to the model — it only builds/project-compares the
+    # event-log projection, records Prometheus metrics and logs mismatches.
+    HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED: bool = True
     # Per-layer recall budgets (PlanPhase injection).
     MEMORY_L1_MAX_TOKENS: int = 800
     MEMORY_L2_MAX_TOKENS: int = 1200

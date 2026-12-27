@@ -131,6 +131,11 @@ class PreparedChatStream:
     # tool filter + scope system message. None = legacy/direct constructors.
     chat_mode_policy: str | None = None
     scope_decision: dict[str, Any] | None = None
+    # Phase A (mode Thường only): recent projector-relevant session
+    # events (plain dicts, seq-ascending) loaded in prepare_stream for
+    # the free loop's shadow-compare / event-projector cutover. Empty
+    # for every other mode and for legacy constructors.
+    history_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 # --- Session event log v1 (shadow) lookup -----------------------------------

@@ -565,11 +565,25 @@ class ChatStreamOutcomeHandler:
                     }
                 )
 
+        # Close any tool call that never got its result (cancelled /
+        # disconnected / failed mid-execution on a non-realtime settle):
+        # settlement semantics already exist for the realtime path —
+        # apply the same synthetic ABORTED_BEFORE_DISPATCH /
+        # TOOL_OUTCOME_UNKNOWN results here so every logged call is
+        # paired. No-op when all calls already have results (including
+        # the realtime path, whose synthetics are already in ``middle``).
+        try:
+            from app.services.chat.session_events import settle_open_tool_calls
+
+            events.extend(settle_open_tool_calls(events))
+        except Exception:
+            logger.debug("Open tool-call settlement skipped", exc_info=True)
+
         tool_records_count = (
             len(tool_records)
             if isinstance(tool_records, list) and tool_records
             else sum(
-                1 for e in middle if e.get("event_type") == "tool.result"
+                1 for e in events if e.get("event_type") == "tool.result"
             )
         )
         assistant_payload: dict[str, Any] = {
@@ -580,11 +594,16 @@ class ChatStreamOutcomeHandler:
             ),
             "tool_records_count": tool_records_count,
         }
-        if isinstance(middle_events, list) and any(
-            e.get("event_type") == "loop.model_request" for e in middle
-        ):
-            assistant_payload["content"] = message_values.get("content") or ""
-            assistant_payload["citations"] = message_values.get("citation_evidence") or []
+        # Phase A coverage: every settle through this handler records the
+        # settled assistant content (previously only realtime free-loop
+        # turns carrying loop.model_request did), so the event projector
+        # can rebuild assistant turns from any settle path — completed,
+        # cancelled, failed, disconnected, scope-blocked, meta, fallback.
+        # v1 payloads are sanitised at append time (8000-char strings);
+        # v2 realtime payloads keep the full text. Citations mirror the
+        # persisted evidence exactly as before.
+        assistant_payload["content"] = message_values.get("content") or ""
+        assistant_payload["citations"] = message_values.get("citation_evidence") or []
         if execution_mode:
             assistant_payload["execution_mode"] = str(execution_mode)
         events.append(

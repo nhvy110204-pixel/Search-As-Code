@@ -713,22 +713,39 @@ class ChatStreamService:
             # provider messages are never touched by the anchor).
             include_interrupted_assistant_anchor=(requested_mode == "chat"),
         )
-        if requested_mode == "chat" and get_runtime_bool(
-            "HISTORY_EVENT_PROJECTOR_ENABLED", False
+        # Phase A event projector (mode Thường only): load a bounded
+        # recent window of projector-relevant session events and carry
+        # them on the prepared stream. The free loop builds its opening
+        # messages from the legacy projection as today, shadow-compares
+        # the log projection against it (metrics + warning log only),
+        # and uses the log projection only when
+        # HISTORY_EVENT_PROJECTOR_ENABLED is on (with legacy fallback).
+        # The read is bounded by the same per-session message budget the
+        # legacy history uses (CHAT_HISTORY_LIMIT messages, ~20 relevant
+        # events per message) so long sessions stay cheap; the free loop
+        # further compares only the newest CHAT_HISTORY_LIMIT messages.
+        _history_events: list[dict[str, Any]] = []
+        if requested_mode == "chat" and (
+            get_runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", False)
+            or get_runtime_bool("HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True)
         ):
-            # Shadow only. Never replace the grounded path or live prompt on a
-            # partial event history.
             try:
-                from app.services.chat.event_projector import shadow_compare
-                with self.db.begin_nested():
-                    branch = self.preparer._load_branch_history(payload.session_id, payload.parent_id)
-                    projection_status = shadow_compare(self.db, payload.session_id, branch)
-                logger.info(
-                    "history event projection session_id=%s status=%s",
-                    payload.session_id, projection_status,
+                from app.services.chat.event_projector import load_recent_session_events
+
+                _event_limit = max(
+                    200,
+                    int(getattr(settings, "CHAT_HISTORY_LIMIT", 30) or 30) * 20,
+                )
+                _history_events = load_recent_session_events(
+                    self.db, payload.session_id, limit=_event_limit
                 )
             except Exception:
-                logger.warning("History event shadow comparison failed", exc_info=True)
+                logger.warning(
+                    "History event load for projector failed session_id=%s",
+                    payload.session_id,
+                    exc_info=True,
+                )
+                _history_events = []
 
         _followup_mode: str | None = None
         _followup_rewritten: str | None = None
@@ -1134,6 +1151,7 @@ class ChatStreamService:
                 scope_block_reason=_scope_block_reason,
                 chat_mode_policy=_chat_mode_policy,
                 scope_decision=_scope_event if requested_mode == "chat" else None,
+                history_events=_history_events if requested_mode == "chat" else [],
             ),
             prepare_started_at,
             prepare_stage_timings_ms,
@@ -2236,6 +2254,9 @@ class ChatStreamService:
             # only inside the free loop (see _run_free_loop).
             "chat_mode_policy": getattr(prepared, "chat_mode_policy", None),
             "conversation_history": prepared.conversation_history or [],
+            # Phase A: recent session events for the free loop's
+            # shadow-compare / event-projector cutover (empty elsewhere).
+            "history_events": list(getattr(prepared, "history_events", None) or []),
             "history_evidence": _history_evidence_hits(
                 prepared.conversation_history or []
             ),

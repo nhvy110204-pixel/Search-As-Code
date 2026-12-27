@@ -797,13 +797,82 @@ class AgentLoopRunner:
             )
         # Projector: prior assistant turns with stored tool_records are
         # rebuilt as tool-call/tool-result pairs (native routes only).
-        messages.extend(
-            project_tool_history(
-                list(values.get("conversation_history") or []),
-                registry=registry,
-                native_supported=native_supported,
-            )
+        _legacy_projected = project_tool_history(
+            list(values.get("conversation_history") or []),
+            registry=registry,
+            native_supported=native_supported,
         )
+        # Phase A (docs/normal-free-loop-pattern.md §6): shadow-compare
+        # the legacy projection above against the same history rebuilt
+        # from the session event log, and — only behind
+        # HISTORY_EVENT_PROJECTOR_ENABLED (default off) — cut over to
+        # the log projection, falling back to the legacy one whenever
+        # the log is empty or unusable. The comparison never changes
+        # the messages sent while the cutover flag is off; it is also
+        # bounded to the newest CHAT_HISTORY_LIMIT messages, the same
+        # budget the legacy branch history uses.
+        _history_projected: list[Any] = _legacy_projected
+        _history_events = list(values.get("history_events") or [])
+        _projector_enabled = get_runtime_bool(
+            "HISTORY_EVENT_PROJECTOR_ENABLED", False
+        )
+        _shadow_enabled = get_runtime_bool(
+            "HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True
+        )
+        if _history_events and (_shadow_enabled or _projector_enabled):
+            try:
+                from app.services.chat.event_projector import shadow_compare_projected
+
+                try:
+                    _compare_limit = int(
+                        getattr(settings, "CHAT_HISTORY_LIMIT", 30) or 30
+                    )
+                except (TypeError, ValueError):
+                    _compare_limit = 30
+                _shadow = shadow_compare_projected(
+                    _legacy_projected,
+                    _history_events,
+                    registry=registry,
+                    native_supported=native_supported,
+                    max_messages=_compare_limit or None,
+                )
+                _event_projected = _shadow.get("projected_messages") or []
+                if _shadow_enabled and not _shadow.get("matched"):
+                    logger.warning(
+                        "history event projector shadow mismatch run_id=%s "
+                        "kinds=%s old_len=%s new_len=%s build_ms=%.1f",
+                        run_state.identity.run_id,
+                        [d.get("kind") for d in (_shadow.get("differences") or [])[:3]],
+                        _shadow.get("old_length"),
+                        _shadow.get("new_length"),
+                        float(_shadow.get("build_seconds") or 0.0) * 1000,
+                    )
+                if _projector_enabled:
+                    if _event_projected:
+                        _history_projected = list(_event_projected)
+                        logger.info(
+                            "history event projector cutover using log projection run_id=%s messages=%s",
+                            run_state.identity.run_id,
+                            len(_history_projected),
+                        )
+                    else:
+                        logger.warning(
+                            "history event projector produced no messages; falling back to legacy projection run_id=%s",
+                            run_state.identity.run_id,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "history event projector failed; falling back to legacy projection run_id=%s error_type=%s",
+                    run_state.identity.run_id,
+                    type(exc).__name__,
+                )
+                _history_projected = _legacy_projected
+        elif _projector_enabled and not _history_events and _legacy_projected:
+            logger.info(
+                "history event projector enabled but no session events; using legacy projection run_id=%s",
+                run_state.identity.run_id,
+            )
+        messages.extend(_history_projected)
         directive = str(values.get("directive") or run_state.identity.directive or "")
         if directive:
             messages.append(HumanMessage(content=directive))
