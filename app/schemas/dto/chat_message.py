@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from app.shared.enums import MessageRole, MessageStatus
 
@@ -30,6 +30,7 @@ class ChatMessageResponse(ChatMessageBase):
     completion_tokens: int
     created_at: datetime
     updated_at: datetime
+    citations: list[dict[str, Any]] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

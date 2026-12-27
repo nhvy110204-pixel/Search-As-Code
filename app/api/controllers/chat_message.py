@@ -14,7 +14,7 @@ from app.schemas.dto.chat_message import (
     ChatMessageResponse,
     ChatMessageUpdate,
 )
-from app.services.chat.chat_message import ChatMessageService
+from app.services.chat.chat_message import ChatMessageService, serialize_chat_message
 from app.shared.enums import MessageRole
 
 router = APIRouter(prefix="/chat-messages", tags=["Chat Messages"])
@@ -50,7 +50,7 @@ def get_chat_message(
     message = service.get_owned(message_id, current_user.id)
     if not message:
         raise HTTPException(status_code=404, detail="Chat message not found")
-    return message
+    return serialize_chat_message(message)
 
 
 @router.get("/", response_model=ChatMessageListResponse)

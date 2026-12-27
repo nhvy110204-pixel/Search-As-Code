@@ -6,6 +6,17 @@ from app.schemas.dto.chat_message import ChatMessageCreate, ChatMessageUpdate, C
 from app.services.core.base import BaseService
 from app.schemas.dto.chat_message import ChatMessageResponse
 from app.core.logger import service_boundary
+from app.shared.enums import MessageRole
+from app.services.agent.runtime.sse_payloads import public_evidence_citations
+
+
+def serialize_chat_message(message: ChatMessage) -> ChatMessageResponse:
+    response = ChatMessageResponse.model_validate(message)
+    metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
+    records = metadata.get("citation_evidence")
+    if message.role == MessageRole.ASSISTANT and isinstance(records, list):
+        response = response.model_copy(update={"citations": public_evidence_citations(records)})
+    return response
 
 
 class ChatMessageService(BaseService[ChatMessage, ChatMessageCreate, ChatMessageUpdate]):
@@ -22,7 +33,7 @@ class ChatMessageService(BaseService[ChatMessage, ChatMessageCreate, ChatMessage
     ) -> ChatMessageListResponse:
         
         messages, total = self.message_repo.list_chat_messages(page=page, page_size=page_size, filters=filters)
-        message_responses = [ChatMessageResponse.model_validate(m) for m in messages]
+        message_responses = [serialize_chat_message(m) for m in messages]
         return ChatMessageListResponse(
             items=message_responses,
             total=total,
@@ -62,7 +73,7 @@ class ChatMessageService(BaseService[ChatMessage, ChatMessageCreate, ChatMessage
             user_id=user_id,
         )
         return ChatMessageListResponse(
-            items=[ChatMessageResponse.model_validate(message) for message in messages],
+            items=[serialize_chat_message(message) for message in messages],
             total=total,
             page=page,
             page_size=page_size,

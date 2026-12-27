@@ -261,6 +261,12 @@ def _meta_prior_evidence(
     ]
 
 
+def _meta_public_citations(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expose only validated prior evidence, retaining its original marker index."""
+    from app.services.agent.runtime.sse_payloads import public_evidence_citations
+    return public_evidence_citations(records)
+
+
 def _is_recoverable_fallback_error(exc: Exception) -> bool:
     if isinstance(exc, HTTPException):
         return False
@@ -911,6 +917,7 @@ class ChatStreamService:
 
         if cached_answer:
             # Cache Hit: Tạo nhanh tin nhắn ở trạng thái COMPLETED trong DB
+            from app.services.agent.runtime.sse_payloads import complete_public_citations
             user_message, assistant_message = self.preparer.prepare_messages_for_cache_hit(
                 payload.session_id,
                 payload.parent_id,
@@ -992,7 +999,10 @@ class ChatStreamService:
                     messages=[],
                     client_request_id=payload.client_request_id,
                     replay_content=cached_answer["content"],
-                    replay_citations=cached_answer.get("citations", []),
+                    replay_citations=complete_public_citations(
+                        cached_answer.get("citations") or [],
+                        cached_answer.get("citation_evidence") or [],
+                    ),
                     replay_prompt_tokens=cached_answer.get("prompt_tokens", 0),
                     replay_completion_tokens=cached_answer.get("completion_tokens", 0),
                     query_hash=query_hash,
@@ -2305,6 +2315,7 @@ class ChatStreamService:
                     _meta_evidence = _meta_prior_evidence(
                         prepared.conversation_history or [], _meta_text
                     )
+                    _meta_citations = _meta_public_citations(_meta_evidence)
                     with timings.measure("meta_response_persistence"):
                         await asyncio.to_thread(
                             self.outcome.mark_completed,
@@ -2332,7 +2343,7 @@ class ChatStreamService:
                         {
                             "message_id": str(prepared.assistant_message_id),
                             "content": _meta_text,
-                            "citations": [],
+                            "citations": _meta_citations,
                             "prompt_tokens": _meta_in,
                             "completion_tokens": _meta_out,
                             "total_tokens": _meta_in + _meta_out,
@@ -2676,6 +2687,10 @@ class ChatStreamService:
                         run_state.values.get("session_events") or []
                     ),
                 )
+            from app.services.agent.runtime.sse_payloads import complete_public_citations
+            public_citations = complete_public_citations(
+                run_state.synthesis.citations, run_state.synthesis.validated_evidence
+            )
             overall_status = (
                 run_state.values.get("citation_overall_status")
                 or run_state.synthesis.citation_overall_status
@@ -2704,7 +2719,7 @@ class ChatStreamService:
                     "query_hash": prepared.query_hash,
                     "project_id": project_id,
                     "language": prepared.response_language,
-                    "citations": run_state.synthesis.citations,
+                    "citations": public_citations,
                     "citation_evidence": cache_evidence,
                     "user_id": str(prepared.user_id),
                     "citation_overall_status": str(
@@ -2731,7 +2746,7 @@ class ChatStreamService:
                                 prepared.query_hash,
                                 project_id,
                                 prepared.response_language,
-                                run_state.synthesis.citations,
+                                public_citations,
                                 cache_evidence,
                                 str(prepared.user_id),
                                 str(getattr(overall_status, "value", overall_status)),
@@ -2761,7 +2776,7 @@ class ChatStreamService:
                         payload={
                             "message_id": str(prepared.assistant_message_id),
                             "content": final_answer,
-                            "citations": run_state.synthesis.citations,
+                            "citations": public_citations,
                             "prompt_tokens": prompt_tokens_done,
                             "completion_tokens": completion_tokens_done,
                             "total_tokens": total_tokens_done,

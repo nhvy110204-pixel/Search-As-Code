@@ -700,6 +700,15 @@ class LLMGateway:
                         emitted_any = True
                         if getattr(chunk, "usage", None):
                             attempt_usage = chunk.usage
+                        # Stamp the route that actually served this attempt
+                        # so callers can distinguish requested vs actual
+                        # provider/model (adapters leave both empty).
+                        if not getattr(chunk, "provider", "") or not getattr(chunk, "model", ""):
+                            chunk = replace(
+                                chunk,
+                                provider=getattr(chunk, "provider", "") or route.provider,
+                                model=getattr(chunk, "model", "") or route.model,
+                            )
                         yield chunk
                     if not emitted_any:
                         raise LLMError(

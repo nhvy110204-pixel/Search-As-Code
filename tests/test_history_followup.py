@@ -599,6 +599,28 @@ def test_meta_prior_evidence_only_keeps_surviving_markers():
     assert _meta_prior_evidence(history, "no markers here") == []
 
 
+def test_meta_public_citations_preserve_original_indexes():
+    from app.services.chat.stream import _meta_public_citations
+
+    evidence = {
+        "evidence_id": "cit-" + "a" * 24,
+        "evidence_index": 3,
+        "document_id": str(uuid.uuid4()),
+        "chunk_id": str(uuid.uuid4()),
+        "source_digest": "b" * 64,
+        "page_index": 5,
+        "page_number": 6,
+        "parser_signature": "parser-v1",
+        "preview_url": "/api/v1/source-preview/documents/example/pages/5",
+    }
+    citations = _meta_public_citations([evidence, {"evidence_index": 4}])
+    assert len(citations) == 1
+    assert citations[0]["evidence_index"] == 3
+    assert citations[0]["document_id"] == evidence["document_id"]
+    assert citations[0]["page_number"] == 6
+    assert citations[0]["preview_url"] == evidence["preview_url"]
+
+
 def test_meta_answer_generated_from_history_without_retrieval(monkeypatch):
     from app.services.chat.stream import ChatStreamService
 

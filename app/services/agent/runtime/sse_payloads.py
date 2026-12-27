@@ -65,6 +65,38 @@ def retrieval_event_payload(
     return payload
 
 
+def public_evidence_citations(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert stored evidence into the same citation shape used by SSE."""
+    citations = []
+    for raw in records:
+        try:
+            record = EvidenceRecord.model_validate(raw)
+        except (TypeError, ValueError):
+            continue
+        citations.append(retrieval_event_payload(
+            record, title=str(raw.get("title") or raw.get("file_name") or "Source document"),
+            score=1.0, snippet="",
+        ))
+    return citations
+
+
+def complete_public_citations(
+    citations: list[dict[str, Any]], evidence: list[Any],
+) -> list[dict[str, Any]]:
+    """Keep public titles and restore validated locators missing from retrieval hits."""
+    result = list(citations)
+    indexes = {item.get("evidence_index") for item in result if isinstance(item, dict)}
+    records = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+        for item in evidence
+    ]
+    for item in public_evidence_citations(records):
+        if item["evidence_index"] not in indexes:
+            result.append(item)
+            indexes.add(item["evidence_index"])
+    return sorted(result, key=lambda item: item.get("evidence_index", 0))
+
+
 def retrieval_preview_payload(hit: dict[str, Any]) -> dict[str, Any] | None:
     """Progress preview for a freshly selected (not yet validated) hit.
 

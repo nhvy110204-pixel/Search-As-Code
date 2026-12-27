@@ -894,6 +894,7 @@ class AgentLoopRunner:
                 })
             text_parts: list[str] = []
             native_calls: list[dict[str, Any]] = []
+            reported_route: tuple[str, str] | None = None
             # Native route: stream each text chunk live (DeepTutor
             # semantics — narration is shown before tools run). Trade-off,
             # accepted and known: a weak model on a native route may print
@@ -908,6 +909,24 @@ class AgentLoopRunner:
                         round_prepared, messages
                     ):
                         self._throw_if_cancelled()
+                        # The gateway can select a fallback route. Record the
+                        # route reported by the stream, never the requested
+                        # route as a substitute for missing response metadata.
+                        actual_provider = str(getattr(chunk, "provider", "") or "")
+                        actual_model = str(getattr(chunk, "model", "") or "")
+                        route_identity = (actual_provider, actual_model)
+                        if (isinstance(session_events, LoopEventBuffer)
+                            and any(route_identity)
+                            and route_identity != reported_route):
+                            session_events.append({
+                                "event_type": "loop.model_response",
+                                "payload": {
+                                    "round": rounds + 1,
+                                    "actual_provider": actual_provider or None,
+                                    "actual_model": actual_model or None,
+                                },
+                            })
+                            reported_route = route_identity
                         if getattr(chunk, "delta_text", ""):
                             delta_text = str(chunk.delta_text)
                             text_parts.append(delta_text)

@@ -88,3 +88,30 @@ async def test_free_loop_emits_realtime_milestones():
     assert kinds[:3] == ["turn.started", "loop.tool_step_frozen", "loop.model_request"]
     assert kinds.index("tool.call") < kinds.index("tool.dispatch") < kinds.index("tool.result")
     assert kinds.count("loop.model_request") == 2
+
+
+@pytest.mark.anyio
+async def test_stream_reported_route_is_recorded_separately_from_request():
+    from test_chat_free_loop import (
+        _CountingHost, _ScriptedGateway, _make_registry,
+        _native_resolver, _run, _run_state,
+    )
+
+    class ReportedGateway(_ScriptedGateway):
+        async def stream(self, prepared, messages):
+            async for chunk in super().stream(prepared, messages):
+                chunk.provider = "google"
+                chunk.model = "gemini-test"
+                yield chunk
+
+    writes = []
+    sink = SimpleNamespace(append=lambda events: writes.extend(events) or True)
+    registry, _ = _make_registry()
+    gateway = ReportedGateway([{"chunks": ["Xin ", "chào"]}])
+    host = _CountingHost(registry, _native_resolver(gateway))
+    state = _run_state()
+    state.values["_session_event_sink"] = (sink, [event("turn.started")])
+    await _run(host, state)
+    responses = [row["payload"] for row in writes if row["event_type"] == "loop.model_response"]
+    assert responses == [{"round": 1, "actual_provider": "google", "actual_model": "gemini-test"}]
+    assert next(row for row in writes if row["event_type"] == "loop.model_request")["payload"]["round"] == 1
