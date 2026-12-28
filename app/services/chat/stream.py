@@ -97,184 +97,44 @@ from app.services.agent.runtime.sse_adapter import SACEventAdapter
 from app.services.agent.runtime.state import AgentRunState, RunIdentity
 from app.services.agent.runtime.stream_bus import AgentEvent, StreamBus
 from app.services.agent.runtime.telemetry import get_telemetry_recorder
+from app.services.chat.stream_preflight import (
+    _history_evidence_hits,
+    _meta_prior_evidence,
+    _meta_public_citations,
+    _resolve_citation_mode,
+    _resolve_turn_commands,
+    _user_turn_preferences,
+    run_meta_answer,
+)
+from app.services.chat.stream_resume import (
+    consume_attachment,
+    consume_db_events,
+    heartbeat_run,
+    is_stale_run,
+    is_stale_timestamp,
+    load_journal_events,
+    persist_stream_events,
+    pump_events,
+    reap_stale_streaming_runs,
+    reclaim_stale_run,
+    reclaim_stale_run_by_id,
+    touch_run,
+    watch_attachment_grace,
+)
+from app.services.chat.stream_runner import (
+    _ANONYMOUS_RUN_KEY_PREFIX,
+    _PENDING_BUDGET_FLUSH_TASKS,
+    TaskBudgetExceeded,
+    _StepUsageAccumulator,
+    _create_native_runner,
+    _delta_text_from_event,
+    _is_recoverable_fallback_error,
+    _register_run_in_rate_limits,
+    _schedule_budget_flush,
+)
 from app.shared.language import detect_response_language
 
 logger = logging.getLogger(__name__)
-
-
-def _user_turn_preferences(user: Any) -> dict[str, Any]:
-    """Slice-H preferences of an already-loaded user object (no DB read).
-
-    Falls back to empty preferences for legacy/fake user objects without
-    a ``metadata_`` mapping, so every existing caller keeps its behaviour.
-    """
-    from app.services.user.preferences_service import preferences_from_user
-
-    return preferences_from_user(user)
-
-
-def _resolve_turn_commands(command_ids, disabled_commands=(), mode_id=None) -> list:
-    """Resolve command ids, dropping any the user disabled in settings.
-
-    A disabled command behaves exactly like an unknown/unavailable id:
-    it contributes no instruction, no citation hint and no exhaustive
-    flag to the turn. Commands not applicable to the turn's mode are
-    dropped the same way (defence in depth behind popup filtering).
-    """
-    disabled = {
-        str(cid).strip().lower()
-        for cid in (disabled_commands or ())
-        if isinstance(cid, str) and cid.strip()
-    }
-    return [
-        d
-        for d in resolve_commands(command_ids, mode_id)
-        if d.id not in disabled
-    ]
-
-
-def _resolve_citation_mode(requested: str | None, command=None, user_default=None) -> str:
-    """Resolve one turn's citation mode (slices F + G + H).
-
-    Priority, highest first: (1) the explicit per-turn request field,
-    (2) the resolved command's ``citation_mode`` suggestion (slice G;
-    ``command`` may be a ``CommandDefinition`` or a command id string),
-    (3) the user's stored ``citation_mode_default`` preference (slice H;
-    only ``"off"``/``"verified"`` count, ``None`` falls through),
-    (4) the ``CITATION_MODE_DEFAULT`` setting (soft-validated: only
-    ``"verified"`` opts in, strange values count as ``"off"``).
-    Anything else falls back to that setting.
-
-    The backend never parses a ``/cite`` (or any) textual command prefix
-    out of the user message — the frontend strips commands/toggles and
-    sends the structured fields on every turn. Session stickiness is
-    therefore a frontend concern by design: there is no backend
-    session mode and no DB column for it.
-    """
-    if isinstance(requested, str):
-        normalized = requested.strip().lower()
-        if normalized in {"off", "verified"}:
-            return normalized
-    if isinstance(command, (list, tuple)):
-        from app.services.agent.commands import merge_command_citation_mode, resolve_commands
-
-        _defs = [c for c in command if not isinstance(c, str)] + resolve_commands(
-            [c for c in command if isinstance(c, str)]
-        )
-        suggestion = merge_command_citation_mode(_defs)
-    else:
-        definition = resolve_command(command) if isinstance(command, str) else command
-        suggestion = getattr(definition, "citation_mode", None)
-    if isinstance(suggestion, str):
-        normalized = suggestion.strip().lower()
-        if normalized in {"off", "verified"}:
-            return normalized
-    if isinstance(user_default, str):
-        normalized = user_default.strip().lower()
-        if normalized in {"off", "verified"}:
-            return normalized
-    from app.services.admin.runtime_config_service import get_runtime_str
-    default = get_runtime_str("CITATION_MODE_DEFAULT", "verified")
-    return "verified" if default.strip().lower() == "verified" else "off"
-
-
-def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
-    latest_assistant = next(
-        (
-            item
-            for item in reversed(history)
-            if isinstance(item, dict)
-            and item.get("role") == "assistant"
-            and not item.get("_interrupted")
-        ),
-        None,
-    )
-    if latest_assistant is None:
-        return []
-    citations = latest_assistant.get("citations")
-    if not isinstance(citations, list):
-        return []
-
-    evidence_by_index: dict[int, dict[str, Any]] = {}
-    for raw_record in citations:
-        try:
-            evidence = EvidenceRecord.model_validate(raw_record)
-        except (TypeError, ValueError):
-            continue
-        evidence_by_index[evidence.evidence_index] = {
-            "id": evidence.evidence_id,
-            "title": "Source document",
-            "score": 1.0,
-            "content": "",
-            "metadata": {
-                "document_id": str(evidence.document_id),
-                "chunk_id": str(evidence.chunk_id),
-                "source_digest": evidence.source_digest,
-                "page_index": evidence.page_index,
-                "page_number": evidence.page_number,
-                "crop": list(evidence.crop) if evidence.crop is not None else None,
-                "parser_signature": evidence.parser_signature,
-                "asset_type": evidence.asset_type,
-                "image_refs": evidence.image_refs,
-                "source_schema_version": 1,
-            },
-        }
-    if not evidence_by_index:
-        return []
-    indexed_hits: list[Any] = [None] * max(evidence_by_index)
-    for evidence_index, hit in evidence_by_index.items():
-        indexed_hits[evidence_index - 1] = hit
-    return indexed_hits
-
-
-def _meta_prior_evidence(
-    history: list[dict[str, Any]], answer: str
-) -> list[dict[str, Any]]:
-    """Prior citation records whose markers survive verbatim in a meta answer.
-
-    Restating prior factual content keeps its original markers; attaching
-    the matching prior records (same evidence indexes) preserves the
-    marker->source mapping for later follow-ups. No new markers are made.
-    """
-    markers = {int(m) for m in re.findall(r"\[(\d+)\]", answer or "")}
-    if not markers:
-        return []
-    latest_assistant = next(
-        (
-            item
-            for item in reversed(history)
-            if isinstance(item, dict)
-            and item.get("role") == "assistant"
-            and not item.get("_interrupted")
-        ),
-        None,
-    )
-    if latest_assistant is None:
-        return []
-    citations = latest_assistant.get("citations")
-    if not isinstance(citations, list):
-        return []
-    return [
-        record
-        for record in citations
-        if isinstance(record, dict) and record.get("evidence_index") in markers
-    ]
-
-
-def _meta_public_citations(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Expose only validated prior evidence, retaining its original marker index."""
-    from app.services.agent.runtime.sse_payloads import public_evidence_citations
-    return public_evidence_citations(records)
-
-
-def _is_recoverable_fallback_error(exc: Exception) -> bool:
-    if isinstance(exc, HTTPException):
-        return False
-    if isinstance(exc, (APIConnectionError, APITimeoutError, InternalServerError, RateLimitError, TimeoutError)):
-        return True
-    if isinstance(exc, RuntimeError) and str(exc).strip().lower() == "graph unavailable":
-        return True
-    return type(exc).__name__ in {"ConnectTimeout", "ReadTimeout", "ConnectError", "RemoteProtocolError"}
 
 
 def _safe_debug_text(value: Any, limit: int = 2000) -> str:
@@ -282,176 +142,6 @@ def _safe_debug_text(value: Any, limit: int = 2000) -> str:
     text = _SECRET_TEXT_PATTERN.sub("[redacted]", text)
     text = _PRIVATE_PATH_PATTERN.sub("[path redacted]", text)
     return text[:limit]
-
-
-class TaskBudgetExceeded(RuntimeError):
-    def __init__(self, message: str, reason: str = "task_budget"):
-        super().__init__(message)
-        self.reason = reason
-
-
-#: Prefix for the synthetic run key of a LangChain event that does not carry
-#: a run id. Every such event gets its **own** key: collapsing them into a
-#: single bucket would silently drop the usage of every call but the first
-#: one (under-billing weakens the quota control).
-_ANONYMOUS_RUN_KEY_PREFIX = "__anonymous_llm_run_"
-
-#: Background budget flushes that are still running. The references are kept
-#: so a flush that outlives the request (e.g. a cancelled stream) is not
-#: garbage collected before it wrote the usage.
-_PENDING_BUDGET_FLUSH_TASKS: set[asyncio.Task] = set()
-
-
-def _schedule_budget_flush(coro) -> asyncio.Task:
-    """Run a budget flush as a background task and keep a strong reference."""
-    task = asyncio.ensure_future(coro)
-    _PENDING_BUDGET_FLUSH_TASKS.add(task)
-    task.add_done_callback(_PENDING_BUDGET_FLUSH_TASKS.discard)
-    return task
-
-
-def _create_native_runner(bus: StreamBus, cancellation: CancellationController) -> AgentLoopRunner:
-    """Build the native runner (Phase 3). Patchable seam for tests.
-
-    ``AGENT_TOOLS_ENABLED=False`` restores the plain NodeHost unchanged
-    (the documented rollback path); otherwise ToolHost delegates to the
-    same nodes and only the flag-gated paths differ.
-    """
-    from app.services.admin.runtime_config_service import get_runtime_bool
-    host = (
-        ToolHost(cancellation=cancellation, bus=bus)
-        if get_runtime_bool("AGENT_TOOLS_ENABLED", True)
-        else NodeHost()
-    )
-    return AgentLoopRunner(
-        host=host, bus=bus, cancellation=cancellation
-    )
-
-
-class _StepUsageAccumulator:
-    """Collects the token usage of the LLM steps of a single stream.
-
-    Phase 0.5: the budget is accounted **per step**, not per event. LangChain
-    can emit ``on_llm_end`` *and* ``on_chat_model_end`` for the very same LLM
-    call, so the usage is tracked per LangChain run id and only the *new*
-    tokens of a run are counted - the same call is never billed twice.
-
-    ``take()`` returns the usage that still has to be written to the budget
-    service and resets the pending counters, so a step is written exactly once.
-    """
-
-    def __init__(self) -> None:
-        self._usage_by_run: dict[str, tuple[int, int]] = {}
-        # Keys of the LLM steps whose usage has not been written yet.
-        self._pending_steps: set[str] = set()
-        self.input_tokens = 0
-        self.output_tokens = 0
-        # True while a budget write for the pending usage is in flight. A
-        # cancelled write still completes in its worker thread, so the
-        # residual flush must not write the same usage a second time.
-        self.write_in_flight = False
-        # Counter for the synthetic keys of events without a run id.
-        self._anonymous_runs = 0
-
-    @property
-    def has_pending_step(self) -> bool:
-        """True when the pending usage belongs to at least one LLM step."""
-        return bool(self._pending_steps)
-
-    def record(
-        self, run_key: str, input_tokens: int, output_tokens: int
-    ) -> tuple[int, int]:
-        """Register the usage of an LLM run and return the newly seen tokens."""
-        if run_key:
-            key = run_key
-        else:
-            # No run id: the event cannot be matched to a previous one, so it
-            # gets its own key and is billed on its own.
-            self._anonymous_runs += 1
-            key = f"{_ANONYMOUS_RUN_KEY_PREFIX}{self._anonymous_runs}__"
-        previous_input, previous_output = self._usage_by_run.get(key, (0, 0))
-        delta_input = max(0, input_tokens - previous_input)
-        delta_output = max(0, output_tokens - previous_output)
-        self._usage_by_run[key] = (
-            max(previous_input, input_tokens),
-            max(previous_output, output_tokens),
-        )
-        self.input_tokens += delta_input
-        self.output_tokens += delta_output
-        if delta_input or delta_output:
-            self._pending_steps.add(key)
-        return delta_input, delta_output
-
-    def take(self) -> tuple[int, int]:
-        """Return the pending usage and reset the accumulator."""
-        pending = (self.input_tokens, self.output_tokens)
-        self.input_tokens = 0
-        self.output_tokens = 0
-        return pending
-
-    def clear_pending_steps(self) -> None:
-        """Forget the steps that have just been written to the budget."""
-        self._pending_steps.clear()
-
-
-def _register_run_in_rate_limits(
-    user_id: uuid.UUID,
-    run_id: uuid.UUID,
-    *,
-    include_active: bool,
-) -> None:
-    """Register a chat run in the Redis rate limiter windows (blocking).
-
-    Phase 0.5: this runs in a worker thread - the Redis round trips must not
-    block the event loop while the stream is being prepared.
-    """
-    r = redis_cache_service.redis
-    if r is None:
-        return
-    now_ts = datetime.now(timezone.utc).timestamp()
-    run_id_str = str(run_id)
-
-    if include_active:
-        # Register in active concurrent streams ZSET
-        active_key = f"chat:active:{user_id}"
-        r.zadd(active_key, {run_id_str: now_ts + settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS})
-        r.expire(active_key, settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS)
-
-    # Increment per-minute request limit
-    minute_key = f"chat:minute:{user_id}"
-    r.zadd(minute_key, {run_id_str: now_ts})
-    r.expire(minute_key, 60)
-
-    # Increment daily limit
-    daily_key = f"chat:daily:{user_id}"
-    r.zadd(daily_key, {run_id_str: now_ts})
-    r.expire(daily_key, 86400)
-
-
-def _delta_text_from_event(event: Any) -> str:
-    """Extract streamed text from an SSE event dict (for memory extraction).
-
-    DirectRAGFallbackService never appends to the shared ``content_parts``
-    list, so callers must accumulate deltas themselves. Event ``data`` may
-    be a dict or a JSON string depending on the producer.
-    """
-    if not isinstance(event, Mapping):
-        return ""
-    if event.get("event") not in (None, "message.delta"):
-        return ""
-    data = event.get("data")
-    if isinstance(data, Mapping):
-        content = data.get("content")
-        return content if isinstance(content, str) else ""
-    if isinstance(data, str):
-        try:
-            parsed = json.loads(data)
-        except (TypeError, ValueError):
-            return ""
-        if isinstance(parsed, Mapping):
-            content = parsed.get("content")
-            return content if isinstance(content, str) else ""
-    return ""
 
 
 class ChatStreamService:
@@ -1286,73 +976,13 @@ class ChatStreamService:
         personal_llm_config: dict[str, Any] | None,
         cancellation: CancellationController,
     ) -> tuple[str, int, int] | None:
-        """Answer a meta turn from conversation history via a direct gateway stream.
-
-        The full answer is buffered before anything is yielded by the
-        caller, so any failure here returns ``None`` and the caller falls
-        through to the normal agent pipeline with the original directive.
-        """
-        try:
-            from app.core.utils import count_tokens
-            from app.services.agent.prompts import load_prompt
-            from app.services.chat.followup import build_recent_transcript
-            from app.services.llm.gateway import get_llm_gateway
-            from app.shared.language import response_language_instruction
-            from app.shared.text_content import sanitize_user_facing_content
-
-            transcript = build_recent_transcript(prepared.conversation_history or [])
-            if not transcript:
-                return None
-            system_prompt = (
-                load_prompt("history_meta_system.txt")
-                + response_language_instruction(detect_response_language(directive_text))
-            )
-            human_prompt = (
-                f"Prior conversation:\n{transcript}\n\n"
-                f"Current user request: {directive_text}"
-            )
-            gateway = get_llm_gateway()
-            prepared_call = gateway.prepare_call(
-                user_llm_config=personal_llm_config,
-                legacy_api_keys=decrypted_keys,
-                stream=True,
-                reasoning_effort=(personal_llm_config or {}).get("reasoning_effort"),
-                caller="chat.history_meta",
-            )
-            parts: list[str] = []
-            usage_in = 0
-            usage_out = 0
-            async for chunk in gateway.stream(
-                prepared_call,
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": human_prompt},
-                ],
-            ):
-                if await cancellation.poll_once():
-                    return None
-                usage = getattr(chunk, "usage", None)
-                if isinstance(usage, dict):
-                    usage_in = max(usage_in, int(usage.get("input_tokens", 0) or 0))
-                    usage_out = max(usage_out, int(usage.get("output_tokens", 0) or 0))
-                text = getattr(chunk, "delta_text", "") or ""
-                if text:
-                    parts.append(str(text))
-            answer = sanitize_user_facing_content("".join(parts)).strip()
-            if not answer:
-                return None
-            if not usage_in:
-                usage_in = count_tokens(system_prompt + human_prompt)
-            if not usage_out:
-                usage_out = count_tokens(answer)
-            return answer, usage_in, usage_out
-        except Exception:
-            logger.warning(
-                "History meta answer generation failed run_id=%s",
-                prepared.run_id,
-                exc_info=True,
-            )
-            return None
+        return await run_meta_answer(
+            prepared,
+            directive_text,
+            decrypted_keys,
+            personal_llm_config,
+            cancellation,
+        )
 
     def _persist_task_outputs(self, prepared, output_dir: Path, graph_state: dict) -> list[dict[str, Any]]:
         from app.services.agent.task_artifact_service import TaskArtifactService
@@ -1553,401 +1183,54 @@ class ChatStreamService:
     async def _pump_events(
         self, attachment: StreamAttachment, prepared: PreparedChatStream
     ) -> None:
-        # Every pumped event is also journaled durably (batched: 20 events
-        # or 250ms) so a reconnect can replay from the DB after a restart
-        # or from another worker — the in-memory buffer above is only the
-        # same-process fast path and may trim old events.
-        pending: list[dict[str, str]] = []
-        last_flush = time.monotonic()
-
-        async def flush_pending() -> None:
-            nonlocal pending, last_flush
-            if not pending:
-                return
-            batch, pending = pending, []
-            last_flush = time.monotonic()
-            await asyncio.shield(
-                asyncio.to_thread(
-                    self._persist_stream_events, attachment.run_id, batch
-                )
-            )
-
-        heartbeat_task = asyncio.create_task(
-            self._heartbeat_run(attachment.run_id)
-        )
-        _collector = TokenUsageCollector()
-        _scope_cm = token_usage_scope(_collector)
-        _scope_cm.__enter__()
-        try:
-            async for event in self._stream_events_inner(prepared, never_disconnected):
-                if attachment.base_id is None:
-                    try:
-                        attachment.base_id = int(event.get("id") or 1)
-                    except (TypeError, ValueError):
-                        attachment.base_id = 1
-                attachment.events.append(event)
-                if len(attachment.events) > 5000:
-                    trim = len(attachment.events) - 4000
-                    del attachment.events[:trim]
-                    if attachment.base_id is not None:
-                        attachment.base_id += trim
-                attachment.updated.set()
-                pending.append(event)
-                if len(pending) >= 20 or time.monotonic() - last_flush >= 0.25:
-                    await flush_pending()
-        except BaseException as pump_error:
-            if not isinstance(pump_error, asyncio.CancelledError):
-                logger.exception(
-                    "Chat stream producer failed run_id=%s", attachment.run_id
-                )
-        finally:
-            try:
-                # Shielded: when the producer itself is cancelled (client
-                # drop), an unshielded await here would re-raise
-                # CancelledError and skip finished.set() below, wedging the
-                # grace watchdog. The ledger insert still lands in its
-                # worker thread; the outer cancellation proceeds.
-                await asyncio.shield(
-                    persist_usage_records(
-                        [dict(vars(record)) for record in _collector.records],
-                        run_id=prepared.run_id,
-                        session_id=prepared.session_id,
-                        user_id=prepared.user_id,
-                        project_id=prepared.project_id,
-                    )
-                )
-            finally:
-                _scope_cm.__exit__(None, None, None)
-            heartbeat_task.cancel()
-            try:
-                await flush_pending()
-            except asyncio.CancelledError:
-                # Shielded thread may still land the batch; cleanup below
-                # must not be skipped because this producer was cancelled.
-                pass
-            attachment.finished.set()
-            attachment.updated.set()
-            if attachment.watchdog_task is not None and not attachment.watchdog_task.done():
-                attachment.watchdog_task.cancel()
-            get_stream_registry().remove(attachment.run_id, attachment)
+        await pump_events(self, attachment, prepared, self._stream_events_inner)
 
     async def _watch_attachment_grace(self, attachment: StreamAttachment) -> None:
-        """Cancel a detached producer nobody resumed within the grace window."""
-        grace = float(settings.CHAT_STREAM_DISCONNECT_GRACE_SECONDS)
-        if grace <= 0:
-            grace = 120.0
-        try:
-            while not attachment.finished.is_set():
-                await asyncio.sleep(1.0)
-                if attachment.consumers > 0:
-                    continue
-                if time.monotonic() - attachment.last_active_at > grace:
-                    logger.info(
-                        "Detached chat stream grace expired; cancelling producer run_id=%s",
-                        attachment.run_id,
-                    )
-                    if attachment.producer_task is not None and not attachment.producer_task.done():
-                        attachment.producer_task.cancel()
-                    return
-        except asyncio.CancelledError:
-            return
+        await watch_attachment_grace(attachment)
 
     async def _consume_attachment(
         self, attachment: StreamAttachment, after_event_id: int
     ) -> AsyncIterator[dict[str, str]]:
-        """Yield buffered events with id > cursor, then live events by cursor."""
-        attachment.consumers += 1
-        attachment.last_active_at = time.monotonic()
-        cursor = after_event_id or 0
-        try:
-            while True:
-                yielded_any = False
-                for event in list(attachment.events):
-                    try:
-                        event_id = int(event.get("id") or 0)
-                    except (TypeError, ValueError):
-                        event_id = 0
-                    if event_id <= cursor:
-                        continue
-                    cursor = event_id
-                    yielded_any = True
-                    attachment.last_active_at = time.monotonic()
-                    yield event
-                if attachment.finished.is_set() and not yielded_any:
-                    return
-                if attachment.finished.is_set():
-                    continue
-                attachment.updated.clear()
-                if attachment.events:
-                    try:
-                        last_id = int(attachment.events[-1].get("id") or 0)
-                    except (TypeError, ValueError):
-                        last_id = cursor
-                    if last_id > cursor:
-                        continue
-                if attachment.finished.is_set():
-                    continue
-                try:
-                    await asyncio.wait_for(attachment.updated.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
-        finally:
-            attachment.consumers -= 1
-            attachment.last_active_at = time.monotonic()
-
-    # -- Durable journal (restart / cross-worker resume) --------------------
+        async for event in consume_attachment(attachment, after_event_id):
+            yield event
 
     def _persist_stream_events(
         self, run_id: str, events: list[dict[str, str]]
     ) -> None:
-        """Journal pumped events durably. Best-effort by design: a journal
-        write failure must never kill the live stream (the in-memory
-        buffer still serves same-process reconnects), but it is logged
-        loudly so the degraded resume path is visible in operations."""
-        if not events:
-            return
-        session = self.session_factory()
-        try:
-            with UnitOfWork(session) as uow:
-                uow.chat_stream_events.append_events(uuid.UUID(run_id), events)
-        except Exception:
-            logger.exception(
-                "Failed to persist chat stream journal run_id=%s count=%s",
-                run_id,
-                len(events),
-            )
-        finally:
-            session.close()
+        persist_stream_events(self.session_factory, run_id, events)
 
     def _load_journal_events(
         self, run_id: uuid.UUID, after_seq: int = 0
     ) -> tuple[list[dict[str, str]], str | None, Any]:
-        """Return (journaled events after ``after_seq``, run status,
-        run ``updated_at`` heartbeat timestamp)."""
-        session = self.session_factory()
-        try:
-            with UnitOfWork(session, read_only=True) as uow:
-                rows = uow.chat_stream_events.list_events_after(
-                    run_id, after_seq, limit=1000
-                )
-                run = uow.chat_stream_runs.get(run_id)
-                status = None
-                updated_at = None
-                if run is not None:
-                    status = (
-                        run.status.value
-                        if hasattr(run.status, "value")
-                        else str(run.status)
-                    )
-                    updated_at = getattr(run, "updated_at", None)
-                events = [
-                    {"id": str(row.seq), "event": row.event, "data": row.data}
-                    for row in rows
-                ]
-                return events, status, updated_at
-        except Exception:
-            logger.exception(
-                "Failed to load chat stream journal run_id=%s", run_id
-            )
-            return [], None, None
-        finally:
-            session.close()
+        return load_journal_events(self.session_factory, run_id, after_seq)
 
     async def _consume_db_events(
         self, run_id: str, after_seq: int
     ) -> AsyncIterator[dict[str, str]]:
-        """Poll the durable journal until the run reaches a terminal
-        status (live tail owned by another worker / previous process)."""
-        cursor = after_seq or 0
-        total_timeout = float(settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS or 600)
-        started = time.monotonic()
-        yielded_total = 0
-        while True:
-            events, status, updated_at = await asyncio.to_thread(
-                self._load_journal_events, uuid.UUID(run_id), cursor
-            )
-            for event in events:
-                try:
-                    cursor = max(cursor, int(event.get("id") or 0))
-                except (TypeError, ValueError):
-                    pass
-                yielded_total += 1
-                yield event
-            if status in {"started", "streaming"} and self._is_stale_timestamp(updated_at):
-                # Producer is gone (restart / lost worker) but nobody
-                # reclaimed the row yet: settle it here so this consumer
-                # receives the terminal journal event instead of polling
-                # until the total timeout.
-                await asyncio.to_thread(self._reclaim_stale_run_by_id, run_id)
-                continue
-            if status is not None and status not in {"started", "streaming"}:
-                if events:
-                    continue  # drain anything committed around the settle
-                return
-            if status is None and yielded_total == 0 and time.monotonic() - started > 5:
-                return  # run does not exist (or journal unreadable)
-            if time.monotonic() - started > total_timeout:
-                logger.warning(
-                    "Durable journal resume timed out run_id=%s cursor=%s",
-                    run_id,
-                    cursor,
-                )
-                return
-            await asyncio.sleep(0.25)
+        async for event in consume_db_events(self, run_id, after_seq):
+            yield event
 
     def _is_stale_timestamp(self, updated: Any) -> bool:
-        if updated is None:
-            return False
-        if getattr(updated, "tzinfo", None) is None:
-            updated = updated.replace(tzinfo=timezone.utc)
-        stale_after = int(settings.CHAT_STREAM_STALE_RUN_SECONDS or 30)
-        return (datetime.now(timezone.utc) - updated).total_seconds() > stale_after
+        return is_stale_timestamp(updated)
 
     def _is_stale_run(self, run: Any) -> bool:
-        updated = getattr(run, "updated_at", None) or getattr(
-            run, "created_at", None
-        )
-        return self._is_stale_timestamp(updated)
+        return is_stale_run(run)
 
     def _touch_run(self, run_id: str) -> None:
-        """Advance the run heartbeat (producer lease) timestamp."""
-        session = self.session_factory()
-        try:
-            with UnitOfWork(session) as uow:
-                uow.chat_stream_runs.touch(uuid.UUID(run_id))
-        except Exception as touch_error:
-            logger.warning(
-                "Chat stream heartbeat touch failed run_id=%s error_type=%s",
-                run_id,
-                type(touch_error).__name__,
-            )
-        finally:
-            session.close()
+        touch_run(self.session_factory, run_id)
 
     async def _heartbeat_run(self, run_id: str) -> None:
-        interval = float(settings.CHAT_STREAM_RUN_HEARTBEAT_SECONDS or 5.0)
-        if interval <= 0:
-            interval = 5.0
-        try:
-            while True:
-                await asyncio.sleep(interval)
-                await asyncio.to_thread(self._touch_run, run_id)
-        except asyncio.CancelledError:
-            return
+        await heartbeat_run(self, run_id)
 
     def _reclaim_stale_run_by_id(self, run_id: str) -> None:
-        if get_stream_registry().get(run_id) is not None:
-            return  # live in this process
-        session = self.session_factory()
-        try:
-            with UnitOfWork(session, read_only=True) as uow:
-                run = uow.chat_stream_runs.get(uuid.UUID(run_id))
-                if run is not None and run.session is not None:
-                    _ = run.session.project_id  # eager-load before detach
-                session.expunge_all()
-        finally:
-            session.close()
-        if run is None or not self._is_stale_run(run):
-            return
-        self._reclaim_stale_run(run)
+        reclaim_stale_run_by_id(self, run_id)
 
     def _reclaim_stale_run(self, run: Any) -> None:
-        """Settle a STARTED/STREAMING run whose owner is gone as FAILED
-        (``worker_lost``), journaling a terminal error event first so a
-        reconnecting client receives it deterministically (DeepTutor
-        recovery pattern)."""
-        if get_stream_registry().get(str(run.id)) is not None:
-            return  # live in this process; never reap a running producer
-        try:
-            created = getattr(run, "created_at", None)
-            if created is not None and getattr(created, "tzinfo", None) is None:
-                created = created.replace(tzinfo=timezone.utc)
-            age_seconds = (
-                max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
-                if created is not None
-                else 0.0
-            )
-            prepared = PreparedChatStream(
-                run_id=run.id,
-                user_id=run.user_id,
-                session_id=run.session_id,
-                user_message_id=run.user_message_id,
-                assistant_message_id=run.assistant_message_id,
-                messages=[],
-                sac_task_id=getattr(run, "sac_task_id", None) or run.id,
-                client_request_id=getattr(run, "client_request_id", None),
-                project_id=(
-                    run.session.project_id
-                    if getattr(run, "session", None) is not None
-                    else None
-                ),
-            )
-            content = ""
-            if run.assistant_message_id is not None:
-                message = self.message_repo.get(run.assistant_message_id)
-                content = (message.content or "") if message is not None else ""
-            session = self.session_factory()
-            try:
-                with UnitOfWork(session, read_only=True) as uow:
-                    next_seq = uow.chat_stream_events.max_seq(run.id) + 1
-            finally:
-                session.close()
-            terminal_event = self.streamer._create_event(
-                next_seq,
-                "error",
-                {
-                    "message_id": str(run.assistant_message_id),
-                    "code": "worker_lost",
-                    "message": (
-                        "The worker executing this stream was lost; "
-                        "please resend your message."
-                    ),
-                },
-            )
-            self._persist_stream_events(str(run.id), [terminal_event])
-            self.outcome.mark_failed(
-                prepared,
-                content,
-                "worker_lost",
-                "Worker lost before stream completed",
-                time.perf_counter() - age_seconds,
-                None,
-                session_events=[],
-            )
-            logger.info("Reclaimed stale chat stream run_id=%s", run.id)
-        except Exception:
-            logger.exception(
-                "Failed to reclaim stale chat stream run_id=%s",
-                getattr(run, "id", None),
-            )
+        reclaim_stale_run(self, run)
 
     @service_boundary("Reap Stale Chat Streams")
     def reap_stale_streaming_runs(self) -> int:
-        """Startup/lazy sweep: settle STARTED/STREAMING runs whose owner
-        is gone (updated_at older than the stale threshold and no live
-        attachment in this process)."""
-        stale_after = int(settings.CHAT_STREAM_STALE_RUN_SECONDS or 30)
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after)
-        session = self.session_factory()
-        try:
-            with UnitOfWork(session, read_only=True) as uow:
-                runs = uow.chat_stream_runs.list_stale_streaming_runs(cutoff)
-                for run in runs:
-                    session_obj = getattr(run, "session", None)
-                    if session_obj is not None:
-                        _ = session_obj.project_id  # eager-load before detach
-                session.expunge_all()
-        finally:
-            session.close()
-        reaped = 0
-        for run in runs:
-            if get_stream_registry().get(str(run.id)) is not None:
-                continue  # legitimately live in this process
-            self._reclaim_stale_run(run)
-            reaped += 1
-        if reaped:
-            logger.info("Reaped %s stale chat stream run(s)", reaped)
-        return reaped
+        return reap_stale_streaming_runs(self)
 
     async def _stream_events_inner(
         self,

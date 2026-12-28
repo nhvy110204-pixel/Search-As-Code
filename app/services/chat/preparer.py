@@ -7,94 +7,41 @@ import logging
 import re
 import uuid
 
-from datetime import datetime, timezone
-
 from app.config.settings import settings
 from app.core.database import SessionLocal
-from app.core.llm.context_window import resolve_effective_context_window
 from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
 from app.core.utils import count_tokens
-from app.models.chat_history_checkpoint import ChatHistoryCheckpoint
 from app.models.chat_message import ChatMessage
-from app.models.chat_session import ChatSession
-from app.models.user_llm_key import UserLLMKey
 from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.chat_message import ChatMessageCreate
-from app.schemas.dto.source import EvidenceRecord
-from app.services.chat.constants import SYSTEM_PROMPT
 from app.services.agent.memory_stamps import sanitize_stamp_label
+from app.services.chat.checkpoint_store import (
+    apply_checkpoint_row,
+    checkpoint_table_enabled,
+    legacy_checkpoint_payload,
+    read_compaction_checkpoint,
+    table_checkpoint_payload,
+    write_checkpoint_to_table,
+    write_compaction_checkpoint,
+)
+from app.services.chat.compaction_window import (
+    ContextCompactor,
+    select_compaction_window,
+    select_forced_compaction_window,
+    tool_order_metadata,
+    tool_records_metadata,
+    validated_citation_metadata,
+    with_tool_metadata,
+)
+from app.services.chat.constants import SYSTEM_PROMPT
+from app.services.chat.context_budget import (
+    compaction_trigger_tokens,
+    resolve_session_model_name,
+)
 from app.shared.enums import MemorySurface, MessageRole, MessageStatus
 
 logger = logging.getLogger(__name__)
-
-_CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
-
-
-class ContextCompactor:
-    """Cross-run history compaction.
-
-    The synchronous path is deterministic (extractive): older messages are
-    compressed to their first lines with any citation markers preserved,
-    and the full validated ``citation_evidence`` metadata stays attached
-    in ``history_context`` so the finalizer can still revalidate
-    follow-ups that rewrite a previous answer. Recent messages stay
-    verbatim. The async path additionally tries an LLM structured
-    checkpoint (see ``ChatStreamPreparer._llm_compacted_block``) and falls
-    back to this extractive block on any failure.
-    """
-
-    HEADER_EXTRACTIVE = (
-        "[Compacted earlier conversation — extractive summary, oldest first; "
-        "citation markers/metadata are preserved for revalidation.]"
-    )
-    HEADER_LLM = "[LLM-compacted earlier conversation — structured checkpoint]"
-
-    MAX_COMPACTED_CHARS = 8000
-    EXCERPT_LINE_CHARS = 240
-    EXCERPT_MAX_LINES = 2
-
-    @classmethod
-    def compact_message(cls, message: ChatMessage) -> str:
-        content = message.content or ""
-        lines = [line.strip() for line in content.splitlines() if line.strip()]
-        excerpt_lines = [
-            line[: cls.EXCERPT_LINE_CHARS]
-            for line in lines[: cls.EXCERPT_MAX_LINES]
-        ]
-        excerpt = " ".join(excerpt_lines)
-        markers = sorted(
-            {int(m) for m in _CITATION_MARKER_RE.findall(content)}
-        )
-        if markers:
-            marker_text = ", ".join(f"[{m}]" for m in markers)
-            excerpt = f"{excerpt} [citations preserved: {marker_text}]"
-        role = message.role.value.upper() if message.role else "MESSAGE"
-        return f"- {role}: {excerpt}"
-
-    @classmethod
-    def max_compacted_chars(cls) -> int:
-        try:
-            value = int(getattr(settings, "HISTORY_COMPACTION_MAX_CHARS", 0) or 0)
-        except (TypeError, ValueError):
-            value = 0
-        return value or cls.MAX_COMPACTED_CHARS
-
-    @classmethod
-    def compact_block(cls, older: list[ChatMessage]) -> str:
-        lines = [cls.compact_message(message) for message in older]
-        header = cls.HEADER_EXTRACTIVE + "\n"
-        max_chars = cls.max_compacted_chars()
-        # Keep the NEWEST compacted lines: drop oldest lines first instead
-        # of truncating the tail (which kept the oldest messages and
-        # discarded the newest compacted ones).
-        while lines and len(header) + len("\n".join(lines)) > max_chars:
-            lines.pop(0)
-        block = header + "\n".join(lines)
-        if len(block) > max_chars:
-            keep = max_chars - len(header)
-            block = header + (block[len(header):][-keep:] if keep > 0 else "")
-        return block
 
 
 class ChatStreamPreparer:
@@ -463,64 +410,14 @@ class ChatStreamPreparer:
     def _select_forced_compaction_window(
         usable_history: list[ChatMessage],
     ) -> tuple[list[ChatMessage], list[ChatMessage]]:
-        """Forced split (manual ``/compact`` / overflow recovery).
-
-        Unlike the trigger window (budget-sized verbatim tail), a forced
-        compaction always keeps exactly the newest completed pair verbatim
-        (or the single newest message when history does not end with a
-        pair) and compacts everything older — ``older`` is empty only when
-        history holds nothing beyond that newest pair, which is the
-        ``nothing_to_compact`` case.
-        """
-        if not usable_history:
-            return [], []
-        if (
-            len(usable_history) >= 2
-            and usable_history[-1].role == MessageRole.ASSISTANT
-            and usable_history[-2].role == MessageRole.USER
-        ):
-            return list(usable_history[-2:]), list(usable_history[:-2])
-        return list(usable_history[-1:]), list(usable_history[:-1])
+        return select_forced_compaction_window(usable_history)
 
     def _select_compaction_window(
         self,
         usable_history: list[ChatMessage],
         current_message: str,
     ) -> tuple[list[ChatMessage], list[ChatMessage]]:
-        """Split history into (recent verbatim window, older span).
-
-        Guarantee: the single newest user+assistant pair is ALWAYS
-        retained verbatim, even if it alone exceeds the budget. In the
-        normal shape (history ends with an assistant answer) that pair is
-        the newest assistant message plus the user message before it; the
-        budget only gates messages older than that pair. A history ending
-        in a user message has no completed newest pair, so only the
-        newest message itself is forced.
-        """
-        reserve = min(
-            ContextCompactor.MAX_COMPACTED_CHARS,
-            max(1000, settings.CHAT_HISTORY_MAX_CHARS // 5),
-        )
-        budget = settings.CHAT_HISTORY_MAX_CHARS - reserve
-        budget_used = len(SYSTEM_PROMPT) + len(current_message)
-        selected: list[ChatMessage] = []
-        for index, message in enumerate(reversed(usable_history)):
-            next_size = len(message.content or "")
-            if budget_used + next_size > budget:
-                completes_newest_pair = (
-                    index == 1
-                    and len(selected) == 1
-                    and selected[0].role == MessageRole.ASSISTANT
-                    and message.role == MessageRole.USER
-                )
-                if index != 0 and not completes_newest_pair:
-                    break
-            budget_used += next_size
-            selected.append(message)
-        selected.reverse()
-        selected_ids = {message.id for message in selected}
-        older = [m for m in usable_history if m.id not in selected_ids]
-        return selected, older
+        return select_compaction_window(usable_history, current_message)
 
     def _assemble_compacted_context(
         self,
@@ -597,41 +494,14 @@ class ChatStreamPreparer:
     # --- LLM structured compaction (async, DB-persisted, fail-safe) ---
 
     def _resolve_session_model_name(self, session_id: uuid.UUID) -> str:
-        """Model whose window should size compaction for this session.
-
-        The session's BYOK key default_model when bound, else the configured
-        platform default. Any lookup failure falls back to the default.
-        """
-        try:
-            db = getattr(self, "db", None)
-            if db is not None:
-                session = db.get(ChatSession, session_id)
-                key_id = getattr(session, "llm_key_id", None) if session else None
-                if key_id:
-                    key = db.get(UserLLMKey, key_id)
-                    model = getattr(key, "default_model", None)
-                    if model:
-                        return str(model)
-        except Exception:
-            logger.debug("Compaction model resolution failed; using configured default", exc_info=True)
-        return str(getattr(settings, "CHAT_MODEL_NAME", "") or "")
+        return resolve_session_model_name(getattr(self, "db", None), session_id)
 
     def _compaction_trigger_tokens(self, session_id: uuid.UUID) -> int:
-        """Window-relative trigger (DeepTutor-style budget, legacy ceiling).
-
-        derived = min(max(256, window * HISTORY_BUDGET_RATIO),
-                      HISTORY_PLAN_MAX_TOKENS); effective trigger is that
-        derived budget capped at the historic fixed threshold, so small
-        windows compact earlier while today's model keeps today's trigger.
-        """
-        window = resolve_effective_context_window(
-            model=self._resolve_session_model_name(session_id)
+        return compaction_trigger_tokens(
+            getattr(self, "db", None),
+            session_id,
+            model_name=self._resolve_session_model_name(session_id),
         )
-        ratio = float(getattr(settings, "HISTORY_BUDGET_RATIO", 0.35) or 0.35)
-        cap = int(getattr(settings, "HISTORY_PLAN_MAX_TOKENS", 14000) or 14000)
-        derived = min(max(256, int(window * ratio)), cap)
-        legacy = int(getattr(settings, "HISTORY_SUMMARY_TRIGGER_TOKENS", 12000) or 12000)
-        return min(derived, legacy)
 
     def _checkpoint_session_factory(self):
         # ``__new__``-built instances (tests) may lack the attribute.
@@ -639,162 +509,32 @@ class ChatStreamPreparer:
 
     @staticmethod
     def _checkpoint_table_enabled() -> bool:
-        return bool(getattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", False))
+        return checkpoint_table_enabled()
 
     @staticmethod
     def _legacy_checkpoint_payload(db, session_id: uuid.UUID, version: str) -> dict[str, Any] | None:
-        row = UnitOfWork(db).chat_sessions.get_chat_session(session_id)
-        meta = getattr(row, "metadata_", None) if row else None
-        payload = meta.get("history_compaction") if isinstance(meta, dict) else None
-        if not isinstance(payload, dict):
-            return None
-        if str(payload.get("version") or "") != str(version):
-            return None
-        if not str(payload.get("summary") or "").strip():
-            return None
-        if not str(payload.get("covered_through_id") or ""):
-            return None
-        return payload
+        return legacy_checkpoint_payload(db, session_id, version)
 
     @staticmethod
     def _table_checkpoint_payload(row, version: str) -> dict[str, Any] | None:
-        if row is None:
-            return None
-        if str(getattr(row, "version", None) or "") != str(version):
-            return None
-        if not str(getattr(row, "summary", None) or "").strip():
-            return None
-        covered = getattr(row, "covered_through_id", None)
-        if covered is None or not str(covered):
-            return None
-        try:
-            covered_count = int(getattr(row, "covered_count", 0) or 0)
-        except (TypeError, ValueError):
-            covered_count = 0
-        return {
-            "summary": str(row.summary),
-            "covered_through_id": str(covered),
-            "covered_count": covered_count,
-            "version": str(row.version),
-        }
+        return table_checkpoint_payload(row, version)
 
     @staticmethod
     def _apply_checkpoint_row(db, session_id: uuid.UUID, version: str, payload: dict[str, Any]) -> None:
-        """Add-or-update the table row on ``db`` (no commit; caller owns it)."""
-        raw_covered = payload.get("covered_through_id")
-        if isinstance(raw_covered, uuid.UUID):
-            covered_through_id = raw_covered
-        else:
-            covered_through_id = uuid.UUID(str(raw_covered))
-        try:
-            covered_count = int(payload.get("covered_count") or 0)
-        except (TypeError, ValueError):
-            covered_count = 0
-        values = {
-            "summary": str(payload.get("summary") or ""),
-            "covered_through_id": covered_through_id,
-            "covered_count": covered_count,
-            "version": str(version),
-        }
-        UnitOfWork(db).chat_history_checkpoints.save_checkpoint(
-            session_id, values
-        )
+        apply_checkpoint_row(db, session_id, version, payload)
 
     @classmethod
     def _write_checkpoint_to_table(
         cls, db, session_id: uuid.UUID, version: str, payload: dict[str, Any]
     ) -> None:
-        """Upsert via get-then-add/update + commit on the given (own) session.
-
-        On failure (e.g. concurrent add hitting the PK), roll back that
-        session and retry once as get-then-update.
-        """
-        try:
-            cls._apply_checkpoint_row(db, session_id, version, payload)
-            db.commit()
-        except Exception:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            cls._apply_checkpoint_row(db, session_id, version, payload)
-            db.commit()
+        write_checkpoint_to_table(db, session_id, version, payload)
 
     def _read_compaction_checkpoint(
         self, session_id: uuid.UUID, version: str
     ) -> dict[str, Any] | None:
-        """Persisted checkpoint (call via ``asyncio.to_thread``).
-
-        All DB access uses a short-lived dedicated session from
-        ``checkpoint_session_factory`` — never ``self.db``.
-        """
-        try:
-            with self._checkpoint_session_factory()() as db:
-                try:
-                    if self._checkpoint_table_enabled():
-                        try:
-                            table_row = UnitOfWork(
-                                db
-                            ).chat_history_checkpoints.get_for_session(session_id)
-                        except Exception:
-                            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-                            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
-                                operation="read"
-                            ).inc()
-                            logger.debug(
-                                "Checkpoint table read failed; falling back to legacy",
-                                exc_info=True,
-                            )
-                            try:
-                                db.rollback()
-                            except Exception:
-                                pass
-                            table_row = None
-                        payload = self._table_checkpoint_payload(table_row, version)
-                        if payload is not None:
-                            return payload
-                        legacy = self._legacy_checkpoint_payload(db, session_id, version)
-                        if legacy is None:
-                            return None
-                        # Migrate-on-read, best-effort on this same dedicated
-                        # session: a failed write must not spoil the read.
-                        try:
-                            self._write_checkpoint_to_table(db, session_id, version, legacy)
-                        except Exception:
-                            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-                            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
-                                operation="write"
-                            ).inc()
-                            logger.debug(
-                                "Compaction checkpoint migrate-on-read failed",
-                                exc_info=True,
-                            )
-                            try:
-                                db.rollback()
-                            except Exception:
-                                pass
-                        return legacy
-                    return self._legacy_checkpoint_payload(db, session_id, version)
-                except Exception:
-                    from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-                    HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
-                        operation="read"
-                    ).inc()
-                    logger.debug("Compaction checkpoint read failed", exc_info=True)
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
-                    return None
-        except Exception:
-            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="read").inc()
-            logger.debug("Compaction checkpoint read failed", exc_info=True)
-            return None
+        return read_compaction_checkpoint(
+            self._checkpoint_session_factory(), session_id, version
+        )
 
     def _write_compaction_checkpoint(
         self,
@@ -802,44 +542,9 @@ class ChatStreamPreparer:
         version: str,
         payload: dict[str, Any],
     ) -> None:
-        """Persist the checkpoint (call via ``asyncio.to_thread``).
-
-        Dedicated short-lived session only; commit/rollback never touch the
-        request session (``self.db``).
-        """
-        try:
-            with self._checkpoint_session_factory()() as db:
-                try:
-                    if self._checkpoint_table_enabled():
-                        self._write_checkpoint_to_table(db, session_id, version, payload)
-                        return
-                    row = UnitOfWork(db).chat_sessions.get_chat_session(session_id)
-                    if row is None:
-                        return
-                    meta = dict(row.metadata_) if isinstance(row.metadata_, dict) else {}
-                    meta["history_compaction"] = {
-                        **payload,
-                        "version": str(version),
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    row.metadata_ = meta
-                    db.commit()
-                except Exception:
-                    from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-                    HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
-                        operation="write"
-                    ).inc()
-                    logger.debug("Compaction checkpoint write failed", exc_info=True)
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
-        except Exception:
-            from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
-            HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="write").inc()
-            logger.debug("Compaction checkpoint write failed", exc_info=True)
+        write_compaction_checkpoint(
+            self._checkpoint_session_factory(), session_id, version, payload
+        )
 
     def _compaction_transcript(self, messages: list[ChatMessage]) -> str:
         lines: list[str] = []
@@ -1048,87 +753,16 @@ class ChatStreamPreparer:
     def _with_tool_metadata(
         self, entry: dict[str, Any], message: ChatMessage
     ) -> dict[str, Any]:
-        """Attach FREE_LOOP ``tool_records``/``tool_order`` when stored."""
-        tool_records = self._tool_records_metadata(message)
-        if tool_records:
-            entry["tool_records"] = tool_records
-        tool_order = self._tool_order_metadata(message)
-        if tool_order:
-            entry["tool_order"] = tool_order
-        return entry
+        return with_tool_metadata(entry, message)
 
     @staticmethod
     def _tool_records_metadata(message: ChatMessage) -> list[dict[str, Any]]:
-        """FREE_LOOP tool history stored on the assistant message (§3).
-
-        Records are the sanitized summaries written by the free loop at
-        turn end (``metadata_["tool_records"]``); anything malformed is
-        dropped so a corrupt row can never break history assembly.
-        """
-        if message.role != MessageRole.ASSISTANT:
-            return []
-        metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
-        raw_records = metadata.get("tool_records", [])
-        if not isinstance(raw_records, list):
-            return []
-        records: list[dict[str, Any]] = []
-        for raw in raw_records:
-            if not isinstance(raw, dict):
-                continue
-            call_id = str(raw.get("call_id") or "").strip()
-            name = str(raw.get("name") or "").strip()
-            if not call_id or not name:
-                continue
-            records.append(
-                {
-                    "call_id": call_id,
-                    "name": name,
-                    "args": raw.get("args") if isinstance(raw.get("args"), dict) else {},
-                    # Mirrors the 4000-char storage cap
-                    # (_TOOL_RECORD_RESULT_MAX_CHARS in loop.py).
-                    "result_summary": str(raw.get("result_summary") or "")[:4000],
-                    "status": str(raw.get("status") or "completed"),
-                }
-            )
-        return records
+        return tool_records_metadata(message)
 
     @staticmethod
     def _tool_order_metadata(message: ChatMessage) -> list[str]:
-        """Frozen wire-name order stored on the assistant message.
-
-        Mirrors ``_tool_records_metadata``: only present when the stored
-        free-loop turn persisted ``metadata_["tool_order"]``; malformed
-        values are dropped so a corrupt row can never break assembly or
-        resurrect a tool the current policy excluded (the loop applies
-        policy filtering before reordering by this list).
-        """
-        if message.role != MessageRole.ASSISTANT:
-            return []
-        metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
-        raw = metadata.get("tool_order")
-        if not isinstance(raw, list):
-            return []
-        order: list[str] = []
-        seen: set[str] = set()
-        for item in raw:
-            if isinstance(item, str) and item.strip() and item.strip() not in seen:
-                seen.add(item.strip())
-                order.append(item.strip())
-        return order
+        return tool_order_metadata(message)
 
     @staticmethod
     def _validated_citation_metadata(message: ChatMessage) -> list[dict[str, Any]]:
-        if message.role != MessageRole.ASSISTANT:
-            return []
-        metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
-        raw_records = metadata.get("citation_evidence", [])
-        if not isinstance(raw_records, list):
-            return []
-        records: list[dict[str, Any]] = []
-        for raw_record in raw_records:
-            try:
-                record = EvidenceRecord.model_validate(raw_record)
-            except (TypeError, ValueError):
-                continue
-            records.append(record.model_dump(mode="json"))
-        return records
+        return validated_citation_metadata(message)
