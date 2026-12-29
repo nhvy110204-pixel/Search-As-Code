@@ -1,0 +1,1660 @@
+{
+ "edges": [
+  {
+   "from": "01",
+   "imports": 6,
+   "to": "02"
+  },
+  {
+   "from": "01",
+   "imports": 3,
+   "to": "03"
+  },
+  {
+   "from": "01",
+   "imports": 1,
+   "to": "04"
+  },
+  {
+   "from": "01",
+   "imports": 1,
+   "to": "06"
+  },
+  {
+   "from": "01",
+   "imports": 3,
+   "to": "07"
+  },
+  {
+   "from": "01",
+   "imports": 5,
+   "to": "08"
+  },
+  {
+   "from": "01",
+   "imports": 4,
+   "to": "09"
+  },
+  {
+   "from": "01",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "01",
+   "imports": 1,
+   "to": "15"
+  },
+  {
+   "from": "01",
+   "imports": 1,
+   "to": "16"
+  },
+  {
+   "from": "01",
+   "imports": 6,
+   "to": "18"
+  },
+  {
+   "from": "01",
+   "imports": 4,
+   "to": "19"
+  },
+  {
+   "from": "01",
+   "imports": 2,
+   "to": "20"
+  },
+  {
+   "from": "02",
+   "imports": 14,
+   "to": "01"
+  },
+  {
+   "from": "02",
+   "imports": 1,
+   "to": "08"
+  },
+  {
+   "from": "02",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "02",
+   "imports": 2,
+   "to": "11"
+  },
+  {
+   "from": "02",
+   "imports": 1,
+   "to": "12"
+  },
+  {
+   "from": "02",
+   "imports": 2,
+   "to": "14"
+  },
+  {
+   "from": "02",
+   "imports": 2,
+   "to": "15"
+  },
+  {
+   "from": "02",
+   "imports": 1,
+   "to": "16"
+  },
+  {
+   "from": "02",
+   "imports": 6,
+   "to": "18"
+  },
+  {
+   "from": "02",
+   "imports": 11,
+   "to": "19"
+  },
+  {
+   "from": "02",
+   "imports": 6,
+   "to": "20"
+  },
+  {
+   "from": "03",
+   "imports": 5,
+   "to": "01"
+  },
+  {
+   "from": "03",
+   "imports": 6,
+   "to": "02"
+  },
+  {
+   "from": "03",
+   "imports": 1,
+   "to": "06"
+  },
+  {
+   "from": "03",
+   "imports": 2,
+   "to": "07"
+  },
+  {
+   "from": "03",
+   "imports": 2,
+   "to": "09"
+  },
+  {
+   "from": "03",
+   "imports": 5,
+   "to": "18"
+  },
+  {
+   "from": "03",
+   "imports": 12,
+   "to": "19"
+  },
+  {
+   "from": "03",
+   "imports": 4,
+   "to": "20"
+  },
+  {
+   "from": "04",
+   "imports": 5,
+   "to": "01"
+  },
+  {
+   "from": "04",
+   "imports": 3,
+   "to": "02"
+  },
+  {
+   "from": "04",
+   "imports": 2,
+   "to": "05"
+  },
+  {
+   "from": "04",
+   "imports": 4,
+   "to": "06"
+  },
+  {
+   "from": "04",
+   "imports": 4,
+   "to": "08"
+  },
+  {
+   "from": "04",
+   "imports": 1,
+   "to": "09"
+  },
+  {
+   "from": "04",
+   "imports": 2,
+   "to": "15"
+  },
+  {
+   "from": "04",
+   "imports": 12,
+   "to": "18"
+  },
+  {
+   "from": "04",
+   "imports": 11,
+   "to": "19"
+  },
+  {
+   "from": "04",
+   "imports": 12,
+   "to": "20"
+  },
+  {
+   "from": "04",
+   "imports": 1,
+   "to": "21"
+  },
+  {
+   "from": "05",
+   "imports": 1,
+   "to": "01"
+  },
+  {
+   "from": "06",
+   "imports": 5,
+   "to": "01"
+  },
+  {
+   "from": "06",
+   "imports": 3,
+   "to": "03"
+  },
+  {
+   "from": "06",
+   "imports": 4,
+   "to": "08"
+  },
+  {
+   "from": "06",
+   "imports": 1,
+   "to": "18"
+  },
+  {
+   "from": "07",
+   "imports": 13,
+   "to": "01"
+  },
+  {
+   "from": "07",
+   "imports": 5,
+   "to": "02"
+  },
+  {
+   "from": "07",
+   "imports": 1,
+   "to": "03"
+  },
+  {
+   "from": "07",
+   "imports": 6,
+   "to": "06"
+  },
+  {
+   "from": "07",
+   "imports": 3,
+   "to": "10"
+  },
+  {
+   "from": "07",
+   "imports": 5,
+   "to": "16"
+  },
+  {
+   "from": "07",
+   "imports": 6,
+   "to": "18"
+  },
+  {
+   "from": "07",
+   "imports": 9,
+   "to": "19"
+  },
+  {
+   "from": "07",
+   "imports": 1,
+   "to": "20"
+  },
+  {
+   "from": "08",
+   "imports": 12,
+   "to": "01"
+  },
+  {
+   "from": "08",
+   "imports": 9,
+   "to": "02"
+  },
+  {
+   "from": "08",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "08",
+   "imports": 7,
+   "to": "18"
+  },
+  {
+   "from": "08",
+   "imports": 3,
+   "to": "19"
+  },
+  {
+   "from": "09",
+   "imports": 27,
+   "to": "01"
+  },
+  {
+   "from": "09",
+   "imports": 8,
+   "to": "02"
+  },
+  {
+   "from": "09",
+   "imports": 2,
+   "to": "03"
+  },
+  {
+   "from": "09",
+   "imports": 4,
+   "to": "06"
+  },
+  {
+   "from": "09",
+   "imports": 7,
+   "to": "07"
+  },
+  {
+   "from": "09",
+   "imports": 15,
+   "to": "08"
+  },
+  {
+   "from": "09",
+   "imports": 18,
+   "to": "10"
+  },
+  {
+   "from": "09",
+   "imports": 1,
+   "to": "11"
+  },
+  {
+   "from": "09",
+   "imports": 3,
+   "to": "12"
+  },
+  {
+   "from": "09",
+   "imports": 10,
+   "to": "14"
+  },
+  {
+   "from": "09",
+   "imports": 3,
+   "to": "15"
+  },
+  {
+   "from": "09",
+   "imports": 1,
+   "to": "16"
+  },
+  {
+   "from": "09",
+   "imports": 1,
+   "to": "17"
+  },
+  {
+   "from": "09",
+   "imports": 21,
+   "to": "18"
+  },
+  {
+   "from": "09",
+   "imports": 31,
+   "to": "19"
+  },
+  {
+   "from": "09",
+   "imports": 17,
+   "to": "20"
+  },
+  {
+   "from": "09",
+   "imports": 1,
+   "to": "21"
+  },
+  {
+   "from": "10",
+   "imports": 18,
+   "to": "01"
+  },
+  {
+   "from": "10",
+   "imports": 3,
+   "to": "02"
+  },
+  {
+   "from": "10",
+   "imports": 2,
+   "to": "07"
+  },
+  {
+   "from": "10",
+   "imports": 10,
+   "to": "08"
+  },
+  {
+   "from": "10",
+   "imports": 6,
+   "to": "09"
+  },
+  {
+   "from": "10",
+   "imports": 4,
+   "to": "11"
+  },
+  {
+   "from": "10",
+   "imports": 9,
+   "to": "13"
+  },
+  {
+   "from": "10",
+   "imports": 9,
+   "to": "14"
+  },
+  {
+   "from": "10",
+   "imports": 1,
+   "to": "15"
+  },
+  {
+   "from": "10",
+   "imports": 3,
+   "to": "16"
+  },
+  {
+   "from": "10",
+   "imports": 1,
+   "to": "17"
+  },
+  {
+   "from": "10",
+   "imports": 12,
+   "to": "18"
+  },
+  {
+   "from": "10",
+   "imports": 4,
+   "to": "19"
+  },
+  {
+   "from": "10",
+   "imports": 5,
+   "to": "20"
+  },
+  {
+   "from": "11",
+   "imports": 1,
+   "to": "01"
+  },
+  {
+   "from": "13",
+   "imports": 9,
+   "to": "01"
+  },
+  {
+   "from": "13",
+   "imports": 1,
+   "to": "02"
+  },
+  {
+   "from": "13",
+   "imports": 1,
+   "to": "03"
+  },
+  {
+   "from": "13",
+   "imports": 6,
+   "to": "07"
+  },
+  {
+   "from": "13",
+   "imports": 6,
+   "to": "08"
+  },
+  {
+   "from": "13",
+   "imports": 6,
+   "to": "10"
+  },
+  {
+   "from": "13",
+   "imports": 9,
+   "to": "14"
+  },
+  {
+   "from": "13",
+   "imports": 1,
+   "to": "15"
+  },
+  {
+   "from": "13",
+   "imports": 1,
+   "to": "16"
+  },
+  {
+   "from": "13",
+   "imports": 2,
+   "to": "17"
+  },
+  {
+   "from": "13",
+   "imports": 4,
+   "to": "18"
+  },
+  {
+   "from": "13",
+   "imports": 8,
+   "to": "19"
+  },
+  {
+   "from": "13",
+   "imports": 6,
+   "to": "20"
+  },
+  {
+   "from": "14",
+   "imports": 13,
+   "to": "01"
+  },
+  {
+   "from": "14",
+   "imports": 3,
+   "to": "03"
+  },
+  {
+   "from": "14",
+   "imports": 7,
+   "to": "07"
+  },
+  {
+   "from": "14",
+   "imports": 5,
+   "to": "08"
+  },
+  {
+   "from": "14",
+   "imports": 9,
+   "to": "10"
+  },
+  {
+   "from": "14",
+   "imports": 10,
+   "to": "13"
+  },
+  {
+   "from": "14",
+   "imports": 3,
+   "to": "15"
+  },
+  {
+   "from": "14",
+   "imports": 3,
+   "to": "16"
+  },
+  {
+   "from": "14",
+   "imports": 2,
+   "to": "17"
+  },
+  {
+   "from": "14",
+   "imports": 3,
+   "to": "19"
+  },
+  {
+   "from": "14",
+   "imports": 3,
+   "to": "20"
+  },
+  {
+   "from": "15",
+   "imports": 4,
+   "to": "01"
+  },
+  {
+   "from": "15",
+   "imports": 3,
+   "to": "02"
+  },
+  {
+   "from": "15",
+   "imports": 2,
+   "to": "06"
+  },
+  {
+   "from": "15",
+   "imports": 2,
+   "to": "08"
+  },
+  {
+   "from": "15",
+   "imports": 4,
+   "to": "10"
+  },
+  {
+   "from": "15",
+   "imports": 1,
+   "to": "13"
+  },
+  {
+   "from": "15",
+   "imports": 2,
+   "to": "14"
+  },
+  {
+   "from": "15",
+   "imports": 5,
+   "to": "18"
+  },
+  {
+   "from": "15",
+   "imports": 12,
+   "to": "19"
+  },
+  {
+   "from": "15",
+   "imports": 2,
+   "to": "20"
+  },
+  {
+   "from": "15",
+   "imports": 3,
+   "to": "21"
+  },
+  {
+   "from": "16",
+   "imports": 3,
+   "to": "01"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "02"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "06"
+  },
+  {
+   "from": "16",
+   "imports": 4,
+   "to": "07"
+  },
+  {
+   "from": "16",
+   "imports": 5,
+   "to": "08"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "09"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "18"
+  },
+  {
+   "from": "16",
+   "imports": 6,
+   "to": "19"
+  },
+  {
+   "from": "16",
+   "imports": 1,
+   "to": "20"
+  },
+  {
+   "from": "17",
+   "imports": 4,
+   "to": "01"
+  },
+  {
+   "from": "17",
+   "imports": 1,
+   "to": "02"
+  },
+  {
+   "from": "17",
+   "imports": 1,
+   "to": "03"
+  },
+  {
+   "from": "17",
+   "imports": 2,
+   "to": "06"
+  },
+  {
+   "from": "17",
+   "imports": 1,
+   "to": "08"
+  },
+  {
+   "from": "17",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "17",
+   "imports": 1,
+   "to": "14"
+  },
+  {
+   "from": "18",
+   "imports": 5,
+   "to": "01"
+  },
+  {
+   "from": "18",
+   "imports": 1,
+   "to": "10"
+  },
+  {
+   "from": "18",
+   "imports": 1,
+   "to": "16"
+  },
+  {
+   "from": "18",
+   "imports": 1,
+   "to": "17"
+  },
+  {
+   "from": "18",
+   "imports": 2,
+   "to": "19"
+  },
+  {
+   "from": "19",
+   "imports": 1,
+   "to": "01"
+  },
+  {
+   "from": "19",
+   "imports": 3,
+   "to": "02"
+  },
+  {
+   "from": "19",
+   "imports": 4,
+   "to": "03"
+  },
+  {
+   "from": "19",
+   "imports": 1,
+   "to": "04"
+  },
+  {
+   "from": "19",
+   "imports": 1,
+   "to": "08"
+  },
+  {
+   "from": "19",
+   "imports": 7,
+   "to": "09"
+  },
+  {
+   "from": "19",
+   "imports": 2,
+   "to": "10"
+  },
+  {
+   "from": "19",
+   "imports": 2,
+   "to": "15"
+  },
+  {
+   "from": "19",
+   "imports": 2,
+   "to": "16"
+  },
+  {
+   "from": "19",
+   "imports": 1,
+   "to": "18"
+  },
+  {
+   "from": "20",
+   "imports": 2,
+   "to": "01"
+  },
+  {
+   "from": "20",
+   "imports": 1,
+   "to": "18"
+  },
+  {
+   "from": "20",
+   "imports": 1,
+   "to": "19"
+  },
+  {
+   "from": "21",
+   "imports": 8,
+   "to": "01"
+  },
+  {
+   "from": "21",
+   "imports": 3,
+   "to": "04"
+  },
+  {
+   "from": "21",
+   "imports": 1,
+   "to": "06"
+  },
+  {
+   "from": "21",
+   "imports": 1,
+   "to": "08"
+  },
+  {
+   "from": "21",
+   "imports": 2,
+   "to": "09"
+  },
+  {
+   "from": "21",
+   "imports": 3,
+   "to": "15"
+  },
+  {
+   "from": "21",
+   "imports": 2,
+   "to": "18"
+  },
+  {
+   "from": "21",
+   "imports": 2,
+   "to": "19"
+  }
+ ],
+ "files": {
+  "app/__init__.py": "19",
+  "app/api/controllers/admin_runtime_config.py": "01",
+  "app/api/controllers/auth.py": "02",
+  "app/api/controllers/chat.py": "09",
+  "app/api/controllers/chat_message.py": "09",
+  "app/api/controllers/chat_session.py": "09",
+  "app/api/controllers/document.py": "03",
+  "app/api/controllers/document_chunk.py": "03",
+  "app/api/controllers/ingestion.py": "04",
+  "app/api/controllers/internal_sdk.py": "16",
+  "app/api/controllers/llm_catalog.py": "08",
+  "app/api/controllers/llm_discovery.py": "08",
+  "app/api/controllers/memory.py": "15",
+  "app/api/controllers/models.py": "08",
+  "app/api/controllers/project.py": "03",
+  "app/api/controllers/search.py": "07",
+  "app/api/controllers/settings.py": "02",
+  "app/api/controllers/source_preview.py": "07",
+  "app/api/controllers/task_artifacts.py": "10",
+  "app/api/controllers/usage.py": "02",
+  "app/api/controllers/user_llm_keys.py": "08",
+  "app/api/controllers/users.py": "02",
+  "app/api/dependencies/auth.py": "02",
+  "app/api/routes/routers.py": "01",
+  "app/config/plans.py": "01",
+  "app/config/settings.py": "01",
+  "app/core/audit.py": "18",
+  "app/core/compression.py": "20",
+  "app/core/constants.py": "20",
+  "app/core/database.py": "01",
+  "app/core/encryption.py": "08",
+  "app/core/exceptions.py": "20",
+  "app/core/internal_sdk_auth.py": "02",
+  "app/core/langfuse_tracing.py": "18",
+  "app/core/llm/__init__.py": "08",
+  "app/core/llm/adapters/__init__.py": "08",
+  "app/core/llm/adapters/anthropic.py": "08",
+  "app/core/llm/adapters/google.py": "08",
+  "app/core/llm/adapters/openai_compat.py": "08",
+  "app/core/llm/catalog.py": "08",
+  "app/core/llm/circuit_breaker.py": "08",
+  "app/core/llm/client_pool.py": "08",
+  "app/core/llm/context_window.py": "08",
+  "app/core/llm/key_pool.py": "08",
+  "app/core/llm/pricing.py": "08",
+  "app/core/llm/resolver.py": "08",
+  "app/core/llm/retry.py": "08",
+  "app/core/llm/types.py": "08",
+  "app/core/llm/usage_tracking.py": "08",
+  "app/core/llm/watchdog.py": "08",
+  "app/core/llm_factory.py": "08",
+  "app/core/logger.py": "18",
+  "app/core/qdrant.py": "06",
+  "app/core/rate_limiter.py": "08",
+  "app/core/retry.py": "20",
+  "app/core/security.py": "02",
+  "app/core/trace.py": "18",
+  "app/core/unit_of_work.py": "19",
+  "app/core/utils.py": "20",
+  "app/core/validators.py": "20",
+  "app/guardrails/__init__.py": "17",
+  "app/guardrails/alignment.py": "17",
+  "app/guardrails/redactor.py": "17",
+  "app/guardrails/router.py": "17",
+  "app/guardrails/sandbox.py": "17",
+  "app/models/__init__.py": "19",
+  "app/models/agent_tool_call.py": "10",
+  "app/models/api_key.py": "02",
+  "app/models/audit_log.py": "18",
+  "app/models/auth_refresh_token.py": "02",
+  "app/models/base.py": "19",
+  "app/models/chat_history_checkpoint.py": "09",
+  "app/models/chat_message.py": "09",
+  "app/models/chat_session.py": "09",
+  "app/models/chat_stream_event.py": "09",
+  "app/models/chat_stream_run.py": "09",
+  "app/models/document.py": "03",
+  "app/models/document_chunk_link.py": "03",
+  "app/models/ingestion_task.py": "04",
+  "app/models/llm_usage_call.py": "08",
+  "app/models/memory_event.py": "15",
+  "app/models/message_feedback.py": "09",
+  "app/models/project.py": "03",
+  "app/models/sac_task.py": "16",
+  "app/models/sdk_operation.py": "16",
+  "app/models/session_event.py": "09",
+  "app/models/session_event_archive.py": "09",
+  "app/models/session_input.py": "09",
+  "app/models/span.py": "18",
+  "app/models/system_config.py": "01",
+  "app/models/task_artifact.py": "10",
+  "app/models/trace.py": "18",
+  "app/models/user.py": "02",
+  "app/models/user_llm_key.py": "08",
+  "app/models/user_memory.py": "15",
+  "app/models/user_preference.py": "02",
+  "app/observability/metrics.py": "18",
+  "app/observability/stage_timing.py": "18",
+  "app/observability/tracing.py": "18",
+  "app/rag/embeddings/__init__.py": "06",
+  "app/rag/embeddings/base.py": "06",
+  "app/rag/embeddings/legacy_service.py": "06",
+  "app/rag/embeddings/manager.py": "06",
+  "app/rag/embeddings/providers/__init__.py": "06",
+  "app/rag/embeddings/providers/async_openai_provider.py": "06",
+  "app/rag/embeddings/providers/openai_provider.py": "06",
+  "app/rag/embeddings/service.py": "06",
+  "app/rag/ingestion/constants.py": "04",
+  "app/rag/ingestion/handlers/__init__.py": "04",
+  "app/rag/ingestion/handlers/chunk_handler.py": "04",
+  "app/rag/ingestion/handlers/dedup_handler.py": "04",
+  "app/rag/ingestion/handlers/embed_handler.py": "04",
+  "app/rag/ingestion/handlers/enrich_handler.py": "04",
+  "app/rag/ingestion/handlers/finalize_handler.py": "04",
+  "app/rag/ingestion/handlers/link_handler.py": "04",
+  "app/rag/ingestion/handlers/parse_handler.py": "04",
+  "app/rag/ingestion/handlers/summary_handler.py": "04",
+  "app/rag/ingestion/handlers/virus_scan_handler.py": "04",
+  "app/rag/ingestion/ingestion_pipeline.py": "04",
+  "app/rag/ingestion/interfaces.py": "04",
+  "app/rag/ingestion/pipeline_state.py": "04",
+  "app/rag/ingestion/quality_gate.py": "04",
+  "app/rag/parsing/__init__.py": "05",
+  "app/rag/parsing/cache.py": "05",
+  "app/rag/parsing/engines/__init__.py": "05",
+  "app/rag/parsing/engines/pymupdf4llm/__init__.py": "05",
+  "app/rag/parsing/engines/pymupdf4llm/config.py": "05",
+  "app/rag/parsing/engines/pymupdf4llm/engine.py": "05",
+  "app/rag/parsing/engines/pymupdf4llm/formats.py": "05",
+  "app/rag/parsing/service.py": "05",
+  "app/rag/parsing/signature.py": "05",
+  "app/rag/parsing/types.py": "05",
+  "app/repositories/agent_tool_call.py": "10",
+  "app/repositories/api_key.py": "02",
+  "app/repositories/audit_log.py": "18",
+  "app/repositories/base.py": "19",
+  "app/repositories/chat_history_checkpoint.py": "09",
+  "app/repositories/chat_message.py": "09",
+  "app/repositories/chat_session.py": "09",
+  "app/repositories/chat_stream_event.py": "09",
+  "app/repositories/chat_stream_run.py": "09",
+  "app/repositories/document.py": "03",
+  "app/repositories/document_chunk.py": "03",
+  "app/repositories/document_chunk_link.py": "03",
+  "app/repositories/ingestion_task.py": "04",
+  "app/repositories/memory_event.py": "15",
+  "app/repositories/project.py": "03",
+  "app/repositories/sac_task.py": "16",
+  "app/repositories/sdk_operation.py": "16",
+  "app/repositories/session_event.py": "09",
+  "app/repositories/session_event_archive.py": "09",
+  "app/repositories/system_config.py": "01",
+  "app/repositories/task_artifact.py": "10",
+  "app/repositories/user.py": "02",
+  "app/repositories/user_llm_key.py": "08",
+  "app/repositories/user_memory.py": "15",
+  "app/repositories/user_preference.py": "02",
+  "app/schemas/dto/__init__.py": "20",
+  "app/schemas/dto/agent_tool_call.py": "10",
+  "app/schemas/dto/chat.py": "09",
+  "app/schemas/dto/chat_message.py": "09",
+  "app/schemas/dto/chat_session.py": "09",
+  "app/schemas/dto/chunk_embedding.py": "06",
+  "app/schemas/dto/document.py": "03",
+  "app/schemas/dto/document_chunk.py": "03",
+  "app/schemas/dto/ingestion.py": "04",
+  "app/schemas/dto/llm_catalog.py": "08",
+  "app/schemas/dto/llm_discovery.py": "08",
+  "app/schemas/dto/memory.py": "15",
+  "app/schemas/dto/models.py": "08",
+  "app/schemas/dto/project.py": "03",
+  "app/schemas/dto/runtime_config.py": "01",
+  "app/schemas/dto/sac.py": "16",
+  "app/schemas/dto/search.py": "07",
+  "app/schemas/dto/settings.py": "02",
+  "app/schemas/dto/source.py": "07",
+  "app/schemas/dto/usage.py": "02",
+  "app/schemas/dto/user.py": "02",
+  "app/schemas/dto/user_llm_key.py": "08",
+  "app/sdk/__init__.py": "16",
+  "app/sdk/high_level/llm.py": "16",
+  "app/sdk/high_level/search.py": "16",
+  "app/sdk/low_level/processing.py": "16",
+  "app/sdk/low_level/retrieval.py": "07",
+  "app/sdk/low_level/retrieval_fanout.py": "07",
+  "app/sdk/low_level/retrieval_outline.py": "07",
+  "app/sdk/low_level/retrieval_search.py": "07",
+  "app/sdk/low_level/spill.py": "16",
+  "app/sdk/low_level/transform.py": "16",
+  "app/sdk/runner_client_sdk.py": "16",
+  "app/sdk/types.py": "16",
+  "app/sdk/utils.py": "16",
+  "app/services/admin/runtime_config_service.py": "01",
+  "app/services/agent/budget_service.py": "10",
+  "app/services/agent/commands.py": "12",
+  "app/services/agent/evidence_registry.py": "10",
+  "app/services/agent/facet_tracker.py": "10",
+  "app/services/agent/memory_consolidator.py": "15",
+  "app/services/agent/memory_service.py": "15",
+  "app/services/agent/memory_stamps.py": "15",
+  "app/services/agent/modes/__init__.py": "11",
+  "app/services/agent/modes/contract.py": "11",
+  "app/services/agent/modes/plan.py": "11",
+  "app/services/agent/modes/registry.py": "11",
+  "app/services/agent/modes/router.py": "11",
+  "app/services/agent/prompts/__init__.py": "14",
+  "app/services/agent/runtime/__init__.py": "10",
+  "app/services/agent/runtime/cancellation.py": "10",
+  "app/services/agent/runtime/db.py": "10",
+  "app/services/agent/runtime/free_loop_native.py": "10",
+  "app/services/agent/runtime/free_loop_runner.py": "10",
+  "app/services/agent/runtime/grounded_loop_runner.py": "10",
+  "app/services/agent/runtime/interaction.py": "10",
+  "app/services/agent/runtime/loop.py": "10",
+  "app/services/agent/runtime/loop_context.py": "10",
+  "app/services/agent/runtime/spill.py": "10",
+  "app/services/agent/runtime/sse_adapter.py": "10",
+  "app/services/agent/runtime/sse_payloads.py": "10",
+  "app/services/agent/runtime/state.py": "10",
+  "app/services/agent/runtime/stream_bus.py": "10",
+  "app/services/agent/runtime/stream_state.py": "10",
+  "app/services/agent/runtime/telemetry.py": "10",
+  "app/services/agent/sandbox_slot_limiter.py": "10",
+  "app/services/agent/steps/__init__.py": "13",
+  "app/services/agent/steps/agent_state.py": "13",
+  "app/services/agent/steps/citation_support.py": "13",
+  "app/services/agent/steps/citation_validator.py": "13",
+  "app/services/agent/steps/evidence_io.py": "13",
+  "app/services/agent/steps/execution_validator.py": "13",
+  "app/services/agent/steps/executor.py": "13",
+  "app/services/agent/steps/finalizer.py": "13",
+  "app/services/agent/steps/finalizer_repairs.py": "13",
+  "app/services/agent/steps/memory_extractor.py": "15",
+  "app/services/agent/steps/observer.py": "13",
+  "app/services/agent/steps/planner.py": "13",
+  "app/services/agent/steps/reasoner.py": "13",
+  "app/services/agent/steps/reasoning.py": "13",
+  "app/services/agent/task_artifact_service.py": "10",
+  "app/services/agent/tool_call_audit.py": "10",
+  "app/services/agent/tools/__init__.py": "14",
+  "app/services/agent/tools/catalog/__init__.py": "14",
+  "app/services/agent/tools/catalog/ask_user.py": "14",
+  "app/services/agent/tools/catalog/compose.py": "14",
+  "app/services/agent/tools/catalog/document.py": "14",
+  "app/services/agent/tools/catalog/document_read.py": "14",
+  "app/services/agent/tools/catalog/facets.py": "14",
+  "app/services/agent/tools/catalog/llm_helpers.py": "14",
+  "app/services/agent/tools/catalog/memory.py": "15",
+  "app/services/agent/tools/catalog/plan.py": "14",
+  "app/services/agent/tools/catalog/retrieval.py": "14",
+  "app/services/agent/tools/catalog/sandbox.py": "17",
+  "app/services/agent/tools/catalog/skills_memory_todo.py": "14",
+  "app/services/agent/tools/catalog/spill.py": "14",
+  "app/services/agent/tools/catalog/verify.py": "14",
+  "app/services/agent/tools/catalog/web.py": "14",
+  "app/services/agent/tools/contract.py": "14",
+  "app/services/agent/tools/facet_evidence.py": "14",
+  "app/services/agent/tools/facet_pipeline.py": "14",
+  "app/services/agent/tools/facet_split.py": "14",
+  "app/services/agent/tools/host.py": "14",
+  "app/services/agent/tools/mount.py": "14",
+  "app/services/agent/tools/numeric_consistency.py": "14",
+  "app/services/agent/tools/registry.py": "14",
+  "app/services/agent/tools/tool_calling.py": "14",
+  "app/services/chat/chat_message.py": "09",
+  "app/services/chat/chat_session.py": "09",
+  "app/services/chat/checkpoint_store.py": "09",
+  "app/services/chat/compaction_recovery.py": "09",
+  "app/services/chat/compaction_window.py": "09",
+  "app/services/chat/constants.py": "09",
+  "app/services/chat/context_budget.py": "09",
+  "app/services/chat/direct_rag_fallback.py": "09",
+  "app/services/chat/event_loader.py": "09",
+  "app/services/chat/event_projection.py": "09",
+  "app/services/chat/event_projector.py": "09",
+  "app/services/chat/event_shadow_compare.py": "09",
+  "app/services/chat/followup.py": "09",
+  "app/services/chat/idempotency.py": "09",
+  "app/services/chat/outcome.py": "09",
+  "app/services/chat/preparer.py": "09",
+  "app/services/chat/providers.py": "09",
+  "app/services/chat/scope_gate.py": "09",
+  "app/services/chat/semantic_cache.py": "09",
+  "app/services/chat/session_event_lifecycle.py": "09",
+  "app/services/chat/session_event_service.py": "09",
+  "app/services/chat/session_events.py": "09",
+  "app/services/chat/stage_timing.py": "18",
+  "app/services/chat/stream.py": "09",
+  "app/services/chat/stream_preflight.py": "09",
+  "app/services/chat/stream_registry.py": "09",
+  "app/services/chat/stream_resume.py": "09",
+  "app/services/chat/stream_runner.py": "09",
+  "app/services/chat/stream_state.py": "09",
+  "app/services/chat/streamer.py": "09",
+  "app/services/chat/validators.py": "09",
+  "app/services/core/base.py": "20",
+  "app/services/core/redis_service.py": "20",
+  "app/services/document/document_chunk.py": "03",
+  "app/services/document/document_service.py": "03",
+  "app/services/llm/__init__.py": "08",
+  "app/services/llm/adapters/__init__.py": "08",
+  "app/services/llm/adapters/anthropic.py": "08",
+  "app/services/llm/adapters/google.py": "08",
+  "app/services/llm/adapters/openai_compat.py": "08",
+  "app/services/llm/catalog_service.py": "08",
+  "app/services/llm/circuit_breaker.py": "08",
+  "app/services/llm/client_pool.py": "08",
+  "app/services/llm/gateway.py": "08",
+  "app/services/llm/key_pool.py": "08",
+  "app/services/llm/llm_model_service.py": "08",
+  "app/services/llm/model_discovery_service.py": "08",
+  "app/services/llm/resolver.py": "08",
+  "app/services/llm/retry.py": "08",
+  "app/services/llm/types.py": "08",
+  "app/services/llm/usage_ledger.py": "08",
+  "app/services/llm/watchdog.py": "08",
+  "app/services/project/project_service.py": "03",
+  "app/services/rag/citation_evidence.py": "07",
+  "app/services/rag/citation_manager.py": "07",
+  "app/services/rag/document_chunk_embedding.py": "06",
+  "app/services/rag/hybrid_retrieval.py": "07",
+  "app/services/rag/ingestion/ingestion_service.py": "04",
+  "app/services/rag/reranker.py": "07",
+  "app/services/rag/source_preview.py": "07",
+  "app/services/search/search_service.py": "07",
+  "app/services/settings/settings_service.py": "02",
+  "app/services/user/llm_key_resolver.py": "08",
+  "app/services/user/preferences_service.py": "02",
+  "app/services/user/quota_service.py": "02",
+  "app/services/user/usage_service.py": "02",
+  "app/services/user/user_llm_key_service.py": "08",
+  "app/services/user/user_service.py": "02",
+  "app/shared/enums.py": "19",
+  "app/shared/language.py": "20",
+  "app/shared/retrieval_artifacts.py": "07",
+  "app/shared/text_content.py": "20",
+  "app/tasks/celery_app.py": "01",
+  "app/tasks/chat_tasks.py": "21",
+  "app/tasks/ingestion_tasks.py": "21",
+  "app/tasks/memory_tasks.py": "21",
+  "app/tasks/session_event_tasks.py": "21",
+  "main.py": "01",
+  "runner/server.py": "16"
+ },
+ "generated_by": "scripts/graph_docs_check.py --write-all",
+ "nodes": {
+  "01": {
+   "files": [
+    "app/api/controllers/admin_runtime_config.py",
+    "app/api/routes/routers.py",
+    "app/config/plans.py",
+    "app/config/settings.py",
+    "app/core/database.py",
+    "app/models/system_config.py",
+    "app/repositories/system_config.py",
+    "app/schemas/dto/runtime_config.py",
+    "app/services/admin/runtime_config_service.py",
+    "app/tasks/celery_app.py",
+    "main.py"
+   ],
+   "md": "01-bootstrap-config.md"
+  },
+  "02": {
+   "files": [
+    "app/api/controllers/auth.py",
+    "app/api/controllers/settings.py",
+    "app/api/controllers/usage.py",
+    "app/api/controllers/users.py",
+    "app/api/dependencies/auth.py",
+    "app/core/internal_sdk_auth.py",
+    "app/core/security.py",
+    "app/models/api_key.py",
+    "app/models/auth_refresh_token.py",
+    "app/models/user.py",
+    "app/models/user_preference.py",
+    "app/repositories/api_key.py",
+    "app/repositories/user.py",
+    "app/repositories/user_preference.py",
+    "app/schemas/dto/settings.py",
+    "app/schemas/dto/usage.py",
+    "app/schemas/dto/user.py",
+    "app/services/settings/settings_service.py",
+    "app/services/user/preferences_service.py",
+    "app/services/user/quota_service.py",
+    "app/services/user/usage_service.py",
+    "app/services/user/user_service.py"
+   ],
+   "md": "02-auth-users-settings.md"
+  },
+  "03": {
+   "files": [
+    "app/api/controllers/document.py",
+    "app/api/controllers/document_chunk.py",
+    "app/api/controllers/project.py",
+    "app/models/document.py",
+    "app/models/document_chunk_link.py",
+    "app/models/project.py",
+    "app/repositories/document.py",
+    "app/repositories/document_chunk.py",
+    "app/repositories/document_chunk_link.py",
+    "app/repositories/project.py",
+    "app/schemas/dto/document.py",
+    "app/schemas/dto/document_chunk.py",
+    "app/schemas/dto/project.py",
+    "app/services/document/document_chunk.py",
+    "app/services/document/document_service.py",
+    "app/services/project/project_service.py"
+   ],
+   "md": "03-projects-documents.md"
+  },
+  "04": {
+   "files": [
+    "app/api/controllers/ingestion.py",
+    "app/models/ingestion_task.py",
+    "app/rag/ingestion/constants.py",
+    "app/rag/ingestion/handlers/__init__.py",
+    "app/rag/ingestion/handlers/chunk_handler.py",
+    "app/rag/ingestion/handlers/dedup_handler.py",
+    "app/rag/ingestion/handlers/embed_handler.py",
+    "app/rag/ingestion/handlers/enrich_handler.py",
+    "app/rag/ingestion/handlers/finalize_handler.py",
+    "app/rag/ingestion/handlers/link_handler.py",
+    "app/rag/ingestion/handlers/parse_handler.py",
+    "app/rag/ingestion/handlers/summary_handler.py",
+    "app/rag/ingestion/handlers/virus_scan_handler.py",
+    "app/rag/ingestion/ingestion_pipeline.py",
+    "app/rag/ingestion/interfaces.py",
+    "app/rag/ingestion/pipeline_state.py",
+    "app/rag/ingestion/quality_gate.py",
+    "app/repositories/ingestion_task.py",
+    "app/schemas/dto/ingestion.py",
+    "app/services/rag/ingestion/ingestion_service.py"
+   ],
+   "md": "04-ingestion.md"
+  },
+  "05": {
+   "files": [
+    "app/rag/parsing/__init__.py",
+    "app/rag/parsing/cache.py",
+    "app/rag/parsing/engines/__init__.py",
+    "app/rag/parsing/engines/pymupdf4llm/__init__.py",
+    "app/rag/parsing/engines/pymupdf4llm/config.py",
+    "app/rag/parsing/engines/pymupdf4llm/engine.py",
+    "app/rag/parsing/engines/pymupdf4llm/formats.py",
+    "app/rag/parsing/service.py",
+    "app/rag/parsing/signature.py",
+    "app/rag/parsing/types.py"
+   ],
+   "md": "05-parsing.md"
+  },
+  "06": {
+   "files": [
+    "app/core/qdrant.py",
+    "app/rag/embeddings/__init__.py",
+    "app/rag/embeddings/base.py",
+    "app/rag/embeddings/legacy_service.py",
+    "app/rag/embeddings/manager.py",
+    "app/rag/embeddings/providers/__init__.py",
+    "app/rag/embeddings/providers/async_openai_provider.py",
+    "app/rag/embeddings/providers/openai_provider.py",
+    "app/rag/embeddings/service.py",
+    "app/schemas/dto/chunk_embedding.py",
+    "app/services/rag/document_chunk_embedding.py"
+   ],
+   "md": "06-embeddings-vectorstore.md"
+  },
+  "07": {
+   "files": [
+    "app/api/controllers/search.py",
+    "app/api/controllers/source_preview.py",
+    "app/schemas/dto/search.py",
+    "app/schemas/dto/source.py",
+    "app/sdk/low_level/retrieval.py",
+    "app/sdk/low_level/retrieval_fanout.py",
+    "app/sdk/low_level/retrieval_outline.py",
+    "app/sdk/low_level/retrieval_search.py",
+    "app/services/rag/citation_evidence.py",
+    "app/services/rag/citation_manager.py",
+    "app/services/rag/hybrid_retrieval.py",
+    "app/services/rag/reranker.py",
+    "app/services/rag/source_preview.py",
+    "app/services/search/search_service.py",
+    "app/shared/retrieval_artifacts.py"
+   ],
+   "md": "07-retrieval-search-citations.md"
+  },
+  "08": {
+   "files": [
+    "app/api/controllers/llm_catalog.py",
+    "app/api/controllers/llm_discovery.py",
+    "app/api/controllers/models.py",
+    "app/api/controllers/user_llm_keys.py",
+    "app/core/encryption.py",
+    "app/core/llm/__init__.py",
+    "app/core/llm/adapters/__init__.py",
+    "app/core/llm/adapters/anthropic.py",
+    "app/core/llm/adapters/google.py",
+    "app/core/llm/adapters/openai_compat.py",
+    "app/core/llm/catalog.py",
+    "app/core/llm/circuit_breaker.py",
+    "app/core/llm/client_pool.py",
+    "app/core/llm/context_window.py",
+    "app/core/llm/key_pool.py",
+    "app/core/llm/pricing.py",
+    "app/core/llm/resolver.py",
+    "app/core/llm/retry.py",
+    "app/core/llm/types.py",
+    "app/core/llm/usage_tracking.py",
+    "app/core/llm/watchdog.py",
+    "app/core/llm_factory.py",
+    "app/core/rate_limiter.py",
+    "app/models/llm_usage_call.py",
+    "app/models/user_llm_key.py",
+    "app/repositories/user_llm_key.py",
+    "app/schemas/dto/llm_catalog.py",
+    "app/schemas/dto/llm_discovery.py",
+    "app/schemas/dto/models.py",
+    "app/schemas/dto/user_llm_key.py",
+    "app/services/llm/__init__.py",
+    "app/services/llm/adapters/__init__.py",
+    "app/services/llm/adapters/anthropic.py",
+    "app/services/llm/adapters/google.py",
+    "app/services/llm/adapters/openai_compat.py",
+    "app/services/llm/catalog_service.py",
+    "app/services/llm/circuit_breaker.py",
+    "app/services/llm/client_pool.py",
+    "app/services/llm/gateway.py",
+    "app/services/llm/key_pool.py",
+    "app/services/llm/llm_model_service.py",
+    "app/services/llm/model_discovery_service.py",
+    "app/services/llm/resolver.py",
+    "app/services/llm/retry.py",
+    "app/services/llm/types.py",
+    "app/services/llm/usage_ledger.py",
+    "app/services/llm/watchdog.py",
+    "app/services/user/llm_key_resolver.py",
+    "app/services/user/user_llm_key_service.py"
+   ],
+   "md": "08-llm-provider-gateway.md"
+  },
+  "09": {
+   "files": [
+    "app/api/controllers/chat.py",
+    "app/api/controllers/chat_message.py",
+    "app/api/controllers/chat_session.py",
+    "app/models/chat_history_checkpoint.py",
+    "app/models/chat_message.py",
+    "app/models/chat_session.py",
+    "app/models/chat_stream_event.py",
+    "app/models/chat_stream_run.py",
+    "app/models/message_feedback.py",
+    "app/models/session_event.py",
+    "app/models/session_event_archive.py",
+    "app/models/session_input.py",
+    "app/repositories/chat_history_checkpoint.py",
+    "app/repositories/chat_message.py",
+    "app/repositories/chat_session.py",
+    "app/repositories/chat_stream_event.py",
+    "app/repositories/chat_stream_run.py",
+    "app/repositories/session_event.py",
+    "app/repositories/session_event_archive.py",
+    "app/schemas/dto/chat.py",
+    "app/schemas/dto/chat_message.py",
+    "app/schemas/dto/chat_session.py",
+    "app/services/chat/chat_message.py",
+    "app/services/chat/chat_session.py",
+    "app/services/chat/checkpoint_store.py",
+    "app/services/chat/compaction_recovery.py",
+    "app/services/chat/compaction_window.py",
+    "app/services/chat/constants.py",
+    "app/services/chat/context_budget.py",
+    "app/services/chat/direct_rag_fallback.py",
+    "app/services/chat/event_loader.py",
+    "app/services/chat/event_projection.py",
+    "app/services/chat/event_projector.py",
+    "app/services/chat/event_shadow_compare.py",
+    "app/services/chat/followup.py",
+    "app/services/chat/idempotency.py",
+    "app/services/chat/outcome.py",
+    "app/services/chat/preparer.py",
+    "app/services/chat/providers.py",
+    "app/services/chat/scope_gate.py",
+    "app/services/chat/semantic_cache.py",
+    "app/services/chat/session_event_lifecycle.py",
+    "app/services/chat/session_event_service.py",
+    "app/services/chat/session_events.py",
+    "app/services/chat/stream.py",
+    "app/services/chat/stream_preflight.py",
+    "app/services/chat/stream_registry.py",
+    "app/services/chat/stream_resume.py",
+    "app/services/chat/stream_runner.py",
+    "app/services/chat/stream_state.py",
+    "app/services/chat/streamer.py",
+    "app/services/chat/validators.py"
+   ],
+   "md": "09-chat-sessions-streaming.md"
+  },
+  "10": {
+   "files": [
+    "app/api/controllers/task_artifacts.py",
+    "app/models/agent_tool_call.py",
+    "app/models/task_artifact.py",
+    "app/repositories/agent_tool_call.py",
+    "app/repositories/task_artifact.py",
+    "app/schemas/dto/agent_tool_call.py",
+    "app/services/agent/budget_service.py",
+    "app/services/agent/evidence_registry.py",
+    "app/services/agent/facet_tracker.py",
+    "app/services/agent/runtime/__init__.py",
+    "app/services/agent/runtime/cancellation.py",
+    "app/services/agent/runtime/db.py",
+    "app/services/agent/runtime/free_loop_native.py",
+    "app/services/agent/runtime/free_loop_runner.py",
+    "app/services/agent/runtime/grounded_loop_runner.py",
+    "app/services/agent/runtime/interaction.py",
+    "app/services/agent/runtime/loop.py",
+    "app/services/agent/runtime/loop_context.py",
+    "app/services/agent/runtime/spill.py",
+    "app/services/agent/runtime/sse_adapter.py",
+    "app/services/agent/runtime/sse_payloads.py",
+    "app/services/agent/runtime/state.py",
+    "app/services/agent/runtime/stream_bus.py",
+    "app/services/agent/runtime/stream_state.py",
+    "app/services/agent/runtime/telemetry.py",
+    "app/services/agent/sandbox_slot_limiter.py",
+    "app/services/agent/task_artifact_service.py",
+    "app/services/agent/tool_call_audit.py"
+   ],
+   "md": "10-agent-runtime.md"
+  },
+  "11": {
+   "files": [
+    "app/services/agent/modes/__init__.py",
+    "app/services/agent/modes/contract.py",
+    "app/services/agent/modes/plan.py",
+    "app/services/agent/modes/registry.py",
+    "app/services/agent/modes/router.py"
+   ],
+   "md": "11-agent-modes.md"
+  },
+  "12": {
+   "files": [
+    "app/services/agent/commands.py"
+   ],
+   "md": "12-agent-slash-commands.md"
+  },
+  "13": {
+   "files": [
+    "app/services/agent/steps/__init__.py",
+    "app/services/agent/steps/agent_state.py",
+    "app/services/agent/steps/citation_support.py",
+    "app/services/agent/steps/citation_validator.py",
+    "app/services/agent/steps/evidence_io.py",
+    "app/services/agent/steps/execution_validator.py",
+    "app/services/agent/steps/executor.py",
+    "app/services/agent/steps/finalizer.py",
+    "app/services/agent/steps/finalizer_repairs.py",
+    "app/services/agent/steps/observer.py",
+    "app/services/agent/steps/planner.py",
+    "app/services/agent/steps/reasoner.py",
+    "app/services/agent/steps/reasoning.py"
+   ],
+   "md": "13-agent-steps.md"
+  },
+  "14": {
+   "files": [
+    "app/services/agent/prompts/__init__.py",
+    "app/services/agent/tools/__init__.py",
+    "app/services/agent/tools/catalog/__init__.py",
+    "app/services/agent/tools/catalog/ask_user.py",
+    "app/services/agent/tools/catalog/compose.py",
+    "app/services/agent/tools/catalog/document.py",
+    "app/services/agent/tools/catalog/document_read.py",
+    "app/services/agent/tools/catalog/facets.py",
+    "app/services/agent/tools/catalog/llm_helpers.py",
+    "app/services/agent/tools/catalog/plan.py",
+    "app/services/agent/tools/catalog/retrieval.py",
+    "app/services/agent/tools/catalog/skills_memory_todo.py",
+    "app/services/agent/tools/catalog/spill.py",
+    "app/services/agent/tools/catalog/verify.py",
+    "app/services/agent/tools/catalog/web.py",
+    "app/services/agent/tools/contract.py",
+    "app/services/agent/tools/facet_evidence.py",
+    "app/services/agent/tools/facet_pipeline.py",
+    "app/services/agent/tools/facet_split.py",
+    "app/services/agent/tools/host.py",
+    "app/services/agent/tools/mount.py",
+    "app/services/agent/tools/numeric_consistency.py",
+    "app/services/agent/tools/registry.py",
+    "app/services/agent/tools/tool_calling.py"
+   ],
+   "md": "14-agent-tools.md"
+  },
+  "15": {
+   "files": [
+    "app/api/controllers/memory.py",
+    "app/models/memory_event.py",
+    "app/models/user_memory.py",
+    "app/repositories/memory_event.py",
+    "app/repositories/user_memory.py",
+    "app/schemas/dto/memory.py",
+    "app/services/agent/memory_consolidator.py",
+    "app/services/agent/memory_service.py",
+    "app/services/agent/memory_stamps.py",
+    "app/services/agent/steps/memory_extractor.py",
+    "app/services/agent/tools/catalog/memory.py"
+   ],
+   "md": "15-memory.md"
+  },
+  "16": {
+   "files": [
+    "app/api/controllers/internal_sdk.py",
+    "app/models/sac_task.py",
+    "app/models/sdk_operation.py",
+    "app/repositories/sac_task.py",
+    "app/repositories/sdk_operation.py",
+    "app/schemas/dto/sac.py",
+    "app/sdk/__init__.py",
+    "app/sdk/high_level/llm.py",
+    "app/sdk/high_level/search.py",
+    "app/sdk/low_level/processing.py",
+    "app/sdk/low_level/spill.py",
+    "app/sdk/low_level/transform.py",
+    "app/sdk/runner_client_sdk.py",
+    "app/sdk/types.py",
+    "app/sdk/utils.py",
+    "runner/server.py"
+   ],
+   "md": "16-sac-sdk-runner.md"
+  },
+  "17": {
+   "files": [
+    "app/guardrails/__init__.py",
+    "app/guardrails/alignment.py",
+    "app/guardrails/redactor.py",
+    "app/guardrails/router.py",
+    "app/guardrails/sandbox.py",
+    "app/services/agent/tools/catalog/sandbox.py"
+   ],
+   "md": "17-guardrails-sandbox.md"
+  },
+  "18": {
+   "files": [
+    "app/core/audit.py",
+    "app/core/langfuse_tracing.py",
+    "app/core/logger.py",
+    "app/core/trace.py",
+    "app/models/audit_log.py",
+    "app/models/span.py",
+    "app/models/trace.py",
+    "app/observability/metrics.py",
+    "app/observability/stage_timing.py",
+    "app/observability/tracing.py",
+    "app/repositories/audit_log.py",
+    "app/services/chat/stage_timing.py"
+   ],
+   "md": "18-observability-audit.md"
+  },
+  "19": {
+   "files": [
+    "app/__init__.py",
+    "app/core/unit_of_work.py",
+    "app/models/__init__.py",
+    "app/models/base.py",
+    "app/repositories/base.py",
+    "app/shared/enums.py"
+   ],
+   "md": "19-data-layer.md"
+  },
+  "20": {
+   "files": [
+    "app/core/compression.py",
+    "app/core/constants.py",
+    "app/core/exceptions.py",
+    "app/core/retry.py",
+    "app/core/utils.py",
+    "app/core/validators.py",
+    "app/schemas/dto/__init__.py",
+    "app/services/core/base.py",
+    "app/services/core/redis_service.py",
+    "app/shared/language.py",
+    "app/shared/text_content.py"
+   ],
+   "md": "20-api-layer-crosscutting.md"
+  },
+  "21": {
+   "files": [
+    "app/tasks/chat_tasks.py",
+    "app/tasks/ingestion_tasks.py",
+    "app/tasks/memory_tasks.py",
+    "app/tasks/session_event_tasks.py"
+   ],
+   "md": "21-background-tasks.md"
+  }
+ }
+}
