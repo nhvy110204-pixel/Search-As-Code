@@ -4,7 +4,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 import asyncio
 import logging
-import re
 import uuid
 
 from app.config.settings import settings
@@ -13,8 +12,8 @@ from app.core.logger import service_boundary
 from app.core.unit_of_work import UnitOfWork
 from app.core.utils import count_tokens
 from app.models.chat_message import ChatMessage
-from app.schemas.dto.chat import PreparedChatStream
 from app.schemas.dto.chat_message import ChatMessageCreate
+from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.memory_stamps import sanitize_stamp_label
 from app.services.chat.checkpoint_store import (
     apply_checkpoint_row,

@@ -9,6 +9,7 @@ from typing import Any
 from app.config.settings import settings
 from app.core.database import SessionLocal
 from app.core.unit_of_work import UnitOfWork
+from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
 
 logger = logging.getLogger(__name__)
 
@@ -112,8 +113,6 @@ def read_compaction_checkpoint(
                             db
                         ).chat_history_checkpoints.get_for_session(session_id)
                     except Exception:
-                        from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
                         HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
                             operation="read"
                         ).inc()
@@ -135,8 +134,6 @@ def read_compaction_checkpoint(
                     try:
                         write_checkpoint_to_table(db, session_id, version, legacy)
                     except Exception:
-                        from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
                         HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
                             operation="write"
                         ).inc()
@@ -151,8 +148,6 @@ def read_compaction_checkpoint(
                     return legacy
                 return legacy_checkpoint_payload(db, session_id, version)
             except Exception:
-                from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
                 HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
                     operation="read"
                 ).inc()
@@ -163,8 +158,6 @@ def read_compaction_checkpoint(
                     pass
                 return None
     except Exception:
-        from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
         HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="read").inc()
         logger.debug("Compaction checkpoint read failed", exc_info=True)
         return None
@@ -196,8 +189,6 @@ def write_compaction_checkpoint(
                 row.metadata_ = meta
                 db.commit()
             except Exception:
-                from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
                 HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(
                     operation="write"
                 ).inc()
@@ -207,7 +198,5 @@ def write_compaction_checkpoint(
                 except Exception:
                     pass
     except Exception:
-        from app.observability.metrics import HISTORY_CHECKPOINT_IO_ERRORS_TOTAL
-
         HISTORY_CHECKPOINT_IO_ERRORS_TOTAL.labels(operation="write").inc()
         logger.debug("Compaction checkpoint write failed", exc_info=True)

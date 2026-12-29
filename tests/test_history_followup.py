@@ -302,6 +302,19 @@ class _FakeCheckpointSession:
             return self.store.llm_keys.get(key)
         return None
 
+    def execute(self, statement):
+        params = statement.compile().params
+        session_id = next(
+            (
+                value
+                for value in params.values()
+                if isinstance(value, uuid.UUID)
+            ),
+            None,
+        )
+        row = self.store.session_row(session_id) if session_id is not None else None
+        return _CheckpointScalarResult(row)
+
     def add(self, obj):
         if isinstance(obj, ChatHistoryCheckpoint):
             self.store.checkpoints[obj.session_id] = obj
@@ -313,6 +326,17 @@ class _FakeCheckpointSession:
 
     def rollback(self):
         self.store.rollbacks += 1
+
+
+class _CheckpointScalarResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self.value
 
 
 class _FakeCheckpointSessionFactory:
