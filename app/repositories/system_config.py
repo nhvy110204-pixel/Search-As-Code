@@ -10,8 +10,6 @@ from app.repositories.base import BaseRepository
 
 
 class SystemConfigRepository(BaseRepository[SystemConfig, object, object]):
-    """Repository truy cập bảng `system_configs` cho runtime flags."""
-
     def __init__(self, db: Session):
         super().__init__(SystemConfig, db)
 

@@ -19,24 +19,18 @@ if TYPE_CHECKING:
     from .chat_stream_run import ChatStreamRun
 
 class SACTask(AIEntityMixin, Base):
-    """
-    Control Plane Entity: Quản lý toàn bộ vòng đời thực thi của một SaC Task (thread id của run).
-    Lưu trữ cấu hình, trạng thái cộng dồn (Aggregate Cache Metrics) để tránh thắt nút cổ chai hiệu năng của Database.
-    """
     __tablename__ = "sac_tasks"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     api_key_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("user_api_keys.id", ondelete="SET NULL"), nullable=True, index=True)
-    
+
     directive: Mapped[str] = mapped_column(Text, nullable=False, comment="Yêu cầu tìm kiếm gốc từ khách hàng")
     status: Mapped[TaskStatus] = mapped_column(String(20), default=TaskStatus.PENDING, server_default=text("'pending'"), nullable=False)
-    
-    # Cấu hình vòng lặp và dữ liệu nền tảng lưu dưới dạng JSONB linh hoạt
+
     config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False)
     context: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False)
-    
-    # Metrics cộng dồn theo thời gian thực (Cập nhật ở cuối mỗi Turn bởi Worker)
+
     total_steps: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
     total_duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)

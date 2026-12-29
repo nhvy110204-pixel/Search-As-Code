@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 def _sanitize_discovered_models(models: list[str] | None) -> list[str]:
-    """Dedupe/strip client-reported model ids and cap the stored list."""
     seen: list[str] = []
     for value in models or []:
         cleaned = str(value or "").strip()[:200]
@@ -44,8 +43,6 @@ class UserLLMKeyService:
         self._share_discovered_models(items)
         return items
 
-    # -- discovered-models sharing (per provider + credential) ---------------
-
     @staticmethod
     def _plain_key(encrypted: str) -> str | None:
         try:
@@ -54,12 +51,6 @@ class UserLLMKeyService:
             return None
 
     def _credential_groups(self, items: list[UserLLMKey]) -> dict[tuple[str, str], list[UserLLMKey]]:
-        """Group key rows by (provider, credential fingerprint).
-
-        Several rows can share one credential (one per default model from
-        the multi-select add form); the discovered model list belongs to
-        the credential, not to an individual row.
-        """
         groups: dict[tuple[str, str], list[UserLLMKey]] = {}
         for item in items:
             plain = self._plain_key(item.encrypted_api_key)
@@ -70,7 +61,6 @@ class UserLLMKeyService:
         return groups
 
     def _share_discovered_models(self, items: list[UserLLMKey]) -> None:
-        """Fill empty rows from the richest sibling sharing their credential."""
         for group in self._credential_groups(items).values():
             sources = [i for i in group if getattr(i, "discovered_models", None)]
             if not sources:
@@ -90,7 +80,6 @@ class UserLLMKeyService:
     def _propagate_discovered(
         self, user_id: UUID, provider: str, plain_key: str, models: list[str], discovered_at
     ) -> None:
-        """Persist a fresh list onto every sibling row sharing the credential."""
         if not models:
             return
         for item in self.repository.list_for_user(user_id):
@@ -153,7 +142,6 @@ class UserLLMKeyService:
             changes["discovered_models"] = discovered
             changes["discovered_at"] = datetime.now(timezone.utc) if discovered else None
         elif payload.api_key:
-            # A rotated credential must not inherit the old key's model list.
             changes["discovered_models"] = []
             changes["discovered_at"] = None
         updated = self.repository.update(item, changes)
@@ -173,7 +161,6 @@ class UserLLMKeyService:
 
     @service_boundary("Refresh Discovered LLM Models")
     async def refresh_discovered_models(self, user_id: UUID, key_id: UUID) -> UserLLMKey:
-        """Re-probe the provider with the stored credential and persist the list."""
         item = self._owned(user_id, key_id)
         api_key = decrypt_api_keys(item.encrypted_api_key).get("api_key")
         if not api_key:

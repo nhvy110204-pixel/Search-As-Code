@@ -1,19 +1,8 @@
-"""Plan document for the Plan mode review gate.
-
-The plan is *not* a second LLM answer: it is the plan the turn already
-produced. The planner decomposes the question into facets (the aspects
-that must be researched) and the pipeline that follows is fixed
-(retrieve -> verify -> compose). Rendering those two things is what the
-user reviews before the turn is allowed to execute.
-
-Pure module: no I/O, no LLM, no clock.
-"""
-
 from __future__ import annotations
 
 from typing import Any
 
-#: The pipeline steps every plan runs through, in order.
+
 _PIPELINE_STEPS = (
     ("Truy xuất", "Tìm các đoạn tài liệu liên quan cho từng hạng mục trong kế hoạch."),
     ("Đối chiếu", "Kiểm tra bằng chứng có thực sự hỗ trợ từng kết luận hay không."),
@@ -24,12 +13,6 @@ _MAX_FACETS = 12
 
 
 def _facet_texts(state: dict[str, Any]) -> list[str]:
-    """Facet texts of the current plan, in planner order.
-
-    The planner seeds plain strings in ``state["facets"]``; the tracker
-    snapshot (``facet_tracker_state``) carries the same facets as dicts.
-    Both shapes are accepted so the plan renders from either one.
-    """
     raw = state.get("facets")
     texts: list[str] = []
     if isinstance(raw, list):
@@ -52,11 +35,6 @@ def _facet_texts(state: dict[str, Any]) -> list[str]:
 
 
 def build_plan_document(state: dict[str, Any], *, language: str = "vi") -> str:
-    """Render the plan of the current turn as markdown for the review gate.
-
-    ``language`` picks the labels ("vi" | "en"); the facet texts themselves
-    stay verbatim because they are model output the user is reviewing.
-    """
     directive = str(state.get("directive") or "").strip()
     facets = _facet_texts(state)
     if language == "en":

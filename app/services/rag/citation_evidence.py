@@ -34,16 +34,6 @@ _CROP_ABS_TOL = 1e-9
 
 
 def _crops_match(left: Any, right: Any) -> bool:
-    """Compare normalized crops tolerantly.
-
-    Postgres JSONB stores numbers as arbitrary-precision decimals, so a
-    float written as ``0.1176470588235294`` round-trips through 17-digit
-    decimal text (``0.11764705882352941``) and parses back to an adjacent
-    double, while Qdrant keeps the shortest round-trip representation.
-    Exact tuple equality therefore rejects every cropped evidence as
-    SOURCE_CHANGED. Coordinates are page fractions, so an absolute
-    tolerance of 1e-9 still detects any real region change.
-    """
     if left is None or right is None:
         return left is None and right is None
     if len(left) != len(right):
@@ -130,12 +120,6 @@ class CitationEvidenceService:
         missing: list[tuple[int, SearchHit]],
         chunk_ids: list[UUID],
     ) -> dict[str, dict[str, Any]]:
-        """Fetch DB chunks for ``chunk_ids`` in one batch query when supported.
-
-        Returns plain snapshots taken inside the UoW block: ORM instances
-        expire (and detach) when the unit of work closes, so attributes must
-        be read before leaving the ``with`` block.
-        """
         try:
             with self.uow_factory() as uow:
                 repo = uow.document_chunks
@@ -180,12 +164,6 @@ class CitationEvidenceService:
         self,
         candidates: list[tuple[int, SearchHit]],
     ) -> list[tuple[int, SearchHit]]:
-        """Fill ``crop=None`` hits (stale Qdrant payloads) from Postgres.
-
-        Only chunks whose identity matches the hit are used; otherwise the
-        hit keeps ``crop=None`` and downstream rendering falls back to the
-        full page, as before.
-        """
         missing = [
             (index, hit)
             for index, hit in candidates
@@ -283,8 +261,6 @@ class CitationEvidenceService:
                     }
                 )
 
-        # Stale Qdrant payloads may lack crop while Postgres has it; fill it
-        # before building citations so identity/preview URL include the crop.
         candidates = self._fill_missing_crops(candidates)
 
         citation_refs = self.citation_manager.build([hit for _, hit in candidates])

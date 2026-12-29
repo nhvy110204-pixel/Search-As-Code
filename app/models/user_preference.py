@@ -11,20 +11,15 @@ if TYPE_CHECKING:
     from .user import User
 
 class UserPreference(AIEntityMixin, Base):
-    """
-    Explicit Long-term Memory: Lưu trữ các cấu hình, sở thích cứng, tường minh của User.
-    Giúp AI cá nhân hóa câu trả lời (UI Theme, Default LLM Model, Custom System Prompt...).
-    """
     __tablename__ = "user_preferences"
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), 
-        unique=True,  # 1-1 với User
+        unique=True,
         nullable=False,
         index=True
     )
-    
-    # Lưu động cấu hình: {"theme": "dark", "preferred_language": "vi", "programming_style": "functional"}
+
     preferences: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         default=dict,

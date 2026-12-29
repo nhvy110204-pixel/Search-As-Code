@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from .user_llm_key import UserLLMKey
 
 class User(AIEntityMixin, Base):
-    """Quản lý thông tin tài khoản người dùng chính trong hệ thống."""
     __tablename__ = "users"
     username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
     full_name: Mapped[str | None] = mapped_column(String(100), nullable=True)

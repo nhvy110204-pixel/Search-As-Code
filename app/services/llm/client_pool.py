@@ -1,4 +1,3 @@
-"""Compatibility shim — real implementation lives in ``app.core.llm.client_pool``."""
 from __future__ import annotations
 
 from app.core.llm.client_pool import (

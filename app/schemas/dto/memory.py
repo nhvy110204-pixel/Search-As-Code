@@ -88,14 +88,13 @@ class MemoryConsolidationOpDTO(BaseModel):
     layer: Optional[MemoryLayer] = None
     memory_type: Optional[MemoryType] = None
     content: Optional[str] = None
-    # delete only: contradicted|superseded|stale|low-signal
+
     reason: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
 
 class MemoryRecallContextDTO(BaseModel):
-    """3-layer recall bundle injected (as separate blocks) by the planner."""
     l1_recent: List[MemoryEventResponseDTO] = Field(default_factory=list)
     l2_project: List[str] = Field(default_factory=list)
     l3_global: List[str] = Field(default_factory=list)

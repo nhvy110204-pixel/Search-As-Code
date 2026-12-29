@@ -1,5 +1,3 @@
-"""facet.plan tool: structured LLM decomposition with 1-facet fallback."""
-
 from __future__ import annotations
 
 import json
@@ -21,12 +19,6 @@ _MAX_FACETS = 8
 
 
 def _usage_tokens(source: Any) -> tuple[int, int, int]:
-    """``(input, output, cached)`` tokens from a gateway result.
-
-    Reads the normalized ``usage`` dict when present (``LLMResult``),
-    falling back to token attributes on the result object itself.
-    Fake gateways without usage keep ``(0, 0, 0)``.
-    """
     if source is None:
         return 0, 0, 0
     usage = source if isinstance(source, dict) else getattr(source, "usage", None)
@@ -63,16 +55,6 @@ class FacetPlanArgs(BaseModel):
 
 
 def _parse_facets(text: str) -> list[tuple[str, str]]:
-    """Parse the plan JSON into ``(facet_text, group_id)`` pairs.
-
-    Backward compatible: a facet item may be a plain string (legacy,
-    group ``""``) or an object ``{"text": ..., "group_id": ...}`` (the
-    legacy ``shared_basis`` key is accepted as an alias). A parallel
-    ``facet_groups`` list in the payload is honoured when items carry no
-    group of their own. ``group_id`` is a free-text label for the shared
-    total the facet allocates from (e.g. "the additional 9 sick days");
-    empty means the facet stands alone.
-    """
     match = re.search(r"\{.*\}", text or "", re.DOTALL)
     if not match:
         return []

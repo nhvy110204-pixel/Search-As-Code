@@ -35,18 +35,15 @@ STEP_METADATA = {
 
 
 class IngestionPipeline:
-
     def __init__(self, uow_factory: UnitOfWork):
         self.uow_factory = uow_factory
         self.handlers: dict[str, Callable] = {}
         self._register_default_handlers()
-    
+
     def register_handler(self, step_name: str, handler: Callable) -> None:
-        """Register a handler function for a specific step."""
         self.handlers[step_name] = handler
-    
+
     def _register_default_handlers(self) -> None:
-        """Register all default pipeline handlers."""
         self.register_handler("virus_scan", virus_scan_handler)
         self.register_handler("parse", parse_handler)
         self.register_handler("summary", summary_handler)
@@ -56,7 +53,7 @@ class IngestionPipeline:
         self.register_handler("embed", embed_handler)
         self.register_handler("link", link_handler)
         self.register_handler("finalize", finalize_handler)
-    
+
     def _broadcast_event(
         self,
         project_id: UUID | str,
@@ -108,10 +105,10 @@ class IngestionPipeline:
         with self.uow_factory() as uow:
             task = uow.ingestion_tasks.get(task_id)
             document = uow.documents.get(document_id)
-            
+
             if not task or not document:
                 raise ValueError(f"Task {task_id} or Document {document_id} not found")
-            
+
             init_meta = {
                 "stage_label": "Khởi tạo nạp tài liệu...",
                 "step_upper_bound": 10.0,
@@ -138,9 +135,9 @@ class IngestionPipeline:
                 step_upper_bound=10.0,
                 estimated_duration_ms=800,
             )
-            
+
             pipeline_state = self._load_pipeline_state(document)
-            
+
             try:
                 result = await self._execute_pipeline(
                     uow,
@@ -150,8 +147,7 @@ class IngestionPipeline:
                     pipeline_state,
                     worker_id
                 )
-                
-                # Check if task was cancelled during pipeline execution
+
                 current_task = uow.ingestion_tasks.get(task_id)
                 if current_task and current_task.status == IngestionTaskStatus.CANCELLED:
                     logger.info(f"Task {task_id} was cancelled. Skipping completion update.")
@@ -175,9 +171,9 @@ class IngestionPipeline:
                     document.status = DocumentStatus.READY
                     document.has_partial_failures = False
                     task_end_status = IngestionTaskStatus.COMPLETED
-                
+
                 document.chunk_count = result.get("chunk_count", 0)
-                
+
                 complete_meta = {
                     "stage_label": "Hoàn tất nạp tri thức 100%",
                     "step_upper_bound": 100.0,
@@ -192,7 +188,7 @@ class IngestionPipeline:
                     last_error_step="",
                     progress_metadata=complete_meta
                 )
-                
+
                 uow.commit()
 
                 self._broadcast_event(
@@ -206,19 +202,17 @@ class IngestionPipeline:
                     step_upper_bound=100.0,
                     estimated_duration_ms=0,
                 )
-                
+
                 return {
                     "status": document.status.value if hasattr(document.status, "value") else str(document.status),
                     "chunk_count": result.get("chunk_count", 0),
                     "failed_chunk_ids": failed_chunks,
                     "reconciliation_report": result.get("reconciliation_report", {}),
                 }
-                
+
             except Exception as e:
                 logger.exception(f"Pipeline failed for document {document_id}: {e}")
 
-                # Rollback trước khi ghi lỗi: nếu transaction đã bị PostgreSQL abort
-                # thì mọi lệnh ghi lỗi tiếp theo sẽ fail và che mất lỗi gốc.
                 try:
                     uow.rollback()
                 except Exception:
@@ -227,7 +221,6 @@ class IngestionPipeline:
                 current_task = uow.ingestion_tasks.get(task_id)
                 last_progress = current_task.progress if current_task else 0.0
 
-                # 3-Tier State Machine & Failure Classification
                 if isinstance(e, QuarantineException):
                     task_failure_status = IngestionTaskStatus.FAILED_PERMANENT
                     doc_failure_status = DocumentStatus.QUARANTINED
@@ -254,11 +247,11 @@ class IngestionPipeline:
                     last_error_step=last_step_name,
                     progress_metadata=fail_meta
                 )
-                
+
                 document = uow.documents.get(document_id)
                 if document:
                     document.status = doc_failure_status
-                
+
                 uow.commit()
 
                 self._broadcast_event(
@@ -277,7 +270,7 @@ class IngestionPipeline:
         if document.pipeline_state:
             return PipelineState.from_dict(document.pipeline_state)
         return PipelineState()
-    
+
     def _save_pipeline_state(
         self,
         uow,
@@ -292,12 +285,11 @@ class IngestionPipeline:
         document_id: UUID,
         pipeline_state: PipelineState
     ) -> None:
-        """Lưu state khi đang xử lý lỗi: không được che mất lỗi gốc."""
         try:
             self._save_pipeline_state(uow, document_id, pipeline_state)
         except Exception:
             logger.exception("Failed to persist pipeline state while handling a step failure")
-    
+
     async def _execute_pipeline(
         self,
         uow,
@@ -317,7 +309,6 @@ class IngestionPipeline:
         }
 
         for step_name, (progress, doc_status, task_status_enum, stage_label, upper_bound, duration_ms) in STEP_METADATA.items():
-            # Check if task was cancelled by user
             current_task = uow.ingestion_tasks.get(task_id)
             if current_task and current_task.status == IngestionTaskStatus.CANCELLED:
                 logger.info(f"Task {task_id} was cancelled. Aborting pipeline at step '{step_name}'.")
@@ -326,7 +317,7 @@ class IngestionPipeline:
             if step_name == "summary_chunk":
                 step_state_summary = pipeline_state.summary
                 step_state_chunk = pipeline_state.chunk
-                
+
                 if step_state_summary.status == StepStatus.DONE and step_state_chunk.status == StepStatus.DONE:
                     logger.info("Steps summary and chunk already done, skipping")
                     continue
@@ -347,7 +338,7 @@ class IngestionPipeline:
                         step_upper_bound=upper_bound,
                         estimated_duration_ms=duration_ms,
                     )
-                    
+
                     summary_fn = self.handlers["summary"]
                     summary_kwargs = {"task_id": task_id} if "task_id" in inspect.signature(summary_fn).parameters else {}
                     summary_task = asyncio.create_task(
@@ -359,27 +350,27 @@ class IngestionPipeline:
                     chunk_task = asyncio.create_task(
                         chunk_fn(uow, document_id, project_id, pipeline_state, **chunk_kwargs)
                     )
-                    
+
                     summary_result, chunk_result = await asyncio.gather(
                         summary_task, chunk_task, return_exceptions=True
                     )
-                    
+
                     if isinstance(summary_result, Exception):
                         raise summary_result
                     if isinstance(chunk_result, Exception):
                         raise chunk_result
-                    
+
                     if summary_result:
                         self._merge_handler_result(pipeline_state, summary_result, result)
                     if chunk_result:
                         self._merge_handler_result(pipeline_state, chunk_result, result)
-                    
+
                     pipeline_state.mark_step_completed("summary")
                     pipeline_state.mark_step_completed("chunk")
                     self._save_pipeline_state(uow, document_id, pipeline_state)
-                    
+
                     document.status = doc_status
-                    
+
                     step_meta = {
                         "stage_label": stage_label,
                         "step_upper_bound": upper_bound,
@@ -404,16 +395,16 @@ class IngestionPipeline:
                         step_upper_bound=upper_bound,
                         estimated_duration_ms=duration_ms,
                     )
-                    
+
                 except Exception as e:
                     logger.error(f"Summary+Chunk step failed: {e}")
                     pipeline_state.mark_step_failed("summary", str(e))
                     pipeline_state.mark_step_failed("chunk", str(e))
                     self._try_save_pipeline_state(uow, document_id, pipeline_state)
-                    
+
                     if step_state_summary.tries >= 3 or step_state_chunk.tries >= 3:
                         raise Exception(f"Summary+Chunk step failed after retries: {e}")
-                    
+
                     raise
             else:
                 step_state = getattr(pipeline_state, step_name)
@@ -481,19 +472,19 @@ class IngestionPipeline:
                         step_upper_bound=upper_bound,
                         estimated_duration_ms=duration_ms,
                     )
-                    
+
                 except Exception as e:
                     logger.error(f"Step {step_name} failed: {e}")
                     pipeline_state.mark_step_failed(step_name, str(e))
                     self._try_save_pipeline_state(uow, document_id, pipeline_state)
-                    
+
                     if step_state.tries >= 3:
                         raise Exception(f"Step {step_name} failed after {step_state.tries} attempts: {e}")
-                    
+
                     raise
-        
+
         return result
-    
+
     def _merge_handler_result(
         self,
         pipeline_state: PipelineState,
@@ -502,22 +493,22 @@ class IngestionPipeline:
     ) -> None:
         if "global_summary" in handler_result:
             pipeline_state.global_summary = handler_result["global_summary"]
-        
+
         if "chunk_hashes" in handler_result:
             pipeline_state.chunk_hashes = list(handler_result["chunk_hashes"])
-        
+
         if "new_chunk_ids" in handler_result:
             pipeline_state.new_chunk_ids = list(handler_result["new_chunk_ids"])
-        
+
         if "existing_chunk_ids" in handler_result:
             pipeline_state.existing_chunk_ids = list(handler_result["existing_chunk_ids"])
-        
+
         if "embedded_chunk_ids" in handler_result:
             pipeline_state.embedded_chunk_ids = list(handler_result["embedded_chunk_ids"])
-        
+
         if "failed_chunk_ids" in handler_result:
             pipeline_state.failed_chunk_ids = list(handler_result["failed_chunk_ids"])
             result["failed_chunk_ids"] = list(handler_result["failed_chunk_ids"])
-        
+
         if "chunk_count" in handler_result:
             result["chunk_count"] = handler_result["chunk_count"]

@@ -149,9 +149,7 @@ def _page_metadata(
             block for block in matched_blocks
             if _block_asset_type(block) == "diagram_image"
         ]
-    # A chunk usually spans several blocks on one page; keeping the crop only
-    # for single-block chunks drops it for most chunks. Union the block crops
-    # when they all live on the chunk's page so preview can clip the region.
+
     crop_pairs = [
         (_normalized_crop(block), block.get("page_index", block.get("page_idx")))
         for block in crop_blocks
@@ -232,25 +230,25 @@ class SemanticChunker:
         self.similarity_percentile = similarity_percentile
         self.batch_size = batch_size
         self.embedding_provider = AsyncOpenAIEmbeddingProvider()
-    
+
     async def chunk(self, markdown: str) -> List[Dict[str, Any]]:
         if not markdown:
             return []
 
         sentences = self._split_into_sentences(markdown)
-        
+
         if not sentences:
             return []
-        
+
         embeddings = await self._get_embeddings_batch(sentences)
-        
+
         dynamic_threshold = self._calculate_dynamic_threshold(embeddings)
         logger.info(f"Dynamic similarity threshold: {dynamic_threshold:.4f} (percentile: {self.similarity_percentile})")
-        
+
         chunks = self._group_by_similarity(sentences, embeddings, dynamic_threshold)
-        
+
         chunks = self._apply_size_constraints(chunks)
-        
+
         return chunks
 
     async def chunk_pages(
@@ -267,129 +265,127 @@ class SemanticChunker:
             for chunk in await self.chunk(page_text):
                 page_chunks.append({**chunk, "page_index": page_index})
         return page_chunks
-    
-    def _split_into_sentences(self, text: str) -> List[str]:
 
+    def _split_into_sentences(self, text: str) -> List[str]:
         paragraphs = re.split(r"\n\n+", text.strip())
         sentences = []
-        
+
         for para in paragraphs:
             para = para.strip()
             if not para:
                 continue
-            
+
             sentence_splits = re.split(r'(?<=[.!?])\s+', para)
             for sent in sentence_splits:
                 sent = sent.strip()
                 if sent:
                     sentences.append(sent)
-        
+
         return sentences
-    
+
     async def _get_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
         all_embeddings = []
-        
+
         for i in range(0, len(texts), self.batch_size):
             batch = texts[i:i + self.batch_size]
             embeddings = await self.embedding_provider.embed_texts(batch)
             all_embeddings.extend(embeddings)
-        
+
         return all_embeddings
-    
+
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
         vec1_np = np.array(vec1)
         vec2_np = np.array(vec2)
-        
+
         dot_product = np.dot(vec1_np, vec2_np)
         norm1 = np.linalg.norm(vec1_np)
         norm2 = np.linalg.norm(vec2_np)
-        
+
         if norm1 == 0 or norm2 == 0:
             return 0.0
-        
+
         return dot_product / (norm1 * norm2)
-    
+
     def _calculate_dynamic_threshold(self, embeddings: List[List[float]]) -> float:
         if len(embeddings) < 2:
             return 0.75
-        
+
         consecutive_similarities = []
         for i in range(len(embeddings) - 1):
             similarity = self._cosine_similarity(embeddings[i], embeddings[i + 1])
             consecutive_similarities.append(similarity)
-        
+
         if not consecutive_similarities:
             return 0.75
-        
+
         threshold = np.percentile(consecutive_similarities, self.similarity_percentile)
-        
+
         threshold = max(0.1, min(0.9, threshold))
-        
+
         return threshold
-    
+
     def _group_by_similarity(self, sentences: List[str], embeddings: List[List[float]], threshold: float) -> List[Dict[str, Any]]:
         if not sentences:
             return []
-        
+
         chunks = []
         current_chunk_sentences = [sentences[0]]
         current_chunk_text = sentences[0]
-        
+
         for i in range(1, len(sentences)):
             current_sentence = sentences[i]
             current_embedding = embeddings[i]
             prev_embedding = embeddings[i - 1]
-            
+
             similarity = self._cosine_similarity(current_embedding, prev_embedding)
-            
+
             potential_size = len(current_chunk_text) + len(current_sentence) + 2 
             if (similarity < threshold and 
                 len(current_chunk_text) >= self.min_chunk_size) or \
                (potential_size > self.max_chunk_size and 
                 len(current_chunk_text) >= self.min_chunk_size):
-                
                 chunks.append({
                     "content": current_chunk_text.strip(),
                     "header": "",
                 })
-                
+
                 current_chunk_sentences = [current_sentence]
                 current_chunk_text = current_sentence
             else:
                 current_chunk_sentences.append(current_sentence)
                 current_chunk_text += " " + current_sentence
-        
+
         if current_chunk_text.strip():
             chunks.append({
                 "content": current_chunk_text.strip(),
                 "header": "",
             })
-        
+
         return chunks
-    
+
     def _apply_size_constraints(self, chunks: List[Dict[str, str]]) -> List[Dict[str, str]]:
         if not chunks:
             return []
 
         if len(chunks) <= 1:
             return chunks
-        
+
         overlapped = []
         for i, chunk in enumerate(chunks):
             content = chunk["content"]
-            
+
             if i > 0 and self.chunk_overlap > 0: 
                 prev_content = chunks[i - 1]["content"]
                 words = prev_content.split()
                 overlap_words = words[-self.chunk_overlap:] if len(words) > self.chunk_overlap else words
                 overlap_text = " ".join(overlap_words)
                 content = overlap_text + " " + content
-            
+
             overlapped.append({
                 "content": content,
                 "header": chunk["header"],
             })
-        
+
         return overlapped
 
 
@@ -400,15 +396,14 @@ async def chunk_handler(
     project_id: UUID,
     pipeline_state
 ) -> Dict[str, Any]:
-
     document = uow.documents.get(document_id)
-    
+
     if not document:
         raise ValueError(f"Document {document_id} not found")
-    
+
     if not document.markdown_content:
         raise ValueError(f"Document {document_id} has no markdown content")
-    
+
     chunker = SemanticChunker(
         max_chunk_size=1000,
         chunk_overlap=200,
@@ -416,7 +411,7 @@ async def chunk_handler(
         similarity_percentile=25.0,
         batch_size=100
     )
-    
+
     parser_metadata = document.processing_metadata.get("parser", {})
     if not isinstance(parser_metadata, dict):
         parser_metadata = {}
@@ -438,11 +433,11 @@ async def chunk_handler(
         raw_chunks = await chunker.chunk_pages(pages)
     else:
         raw_chunks = await chunker.chunk(document.markdown_content)
-    
+
     if not raw_chunks:
         logger.warning(f"No chunks generated for document {document_id}")
         return {"chunk_count": 0, "chunk_hashes": []}
-    
+
     chunk_data_list = []
     chunk_hashes = []
     pages_by_chunk_hash: dict[str, set[int | None]] = {}
@@ -453,7 +448,7 @@ async def chunk_handler(
         raw_page_index = raw_chunk.get("page_index")
         page_index = raw_page_index if type(raw_page_index) is int else None
         pages_by_chunk_hash.setdefault(hasher.hexdigest(), set()).add(page_index)
-    
+
     for idx, raw_chunk in enumerate(raw_chunks):
         content = raw_chunk["content"]
         raw_page_index = raw_chunk.get("page_index") if page_aware else None
@@ -472,12 +467,11 @@ async def chunk_handler(
             page_metadata.pop("page_index", None)
             page_metadata.pop("page_number", None)
             page_metadata.pop("crop", None)
-        
-        # 4-tier Chunk Fingerprint: guarantees deterministic uniqueness per document slot
+
         fingerprint_hasher = blake3.blake3()
         fingerprint_hasher.update(f"{document_id}:{idx}:{chunk_hash}".encode('utf-8'))
         chunk_fingerprint = fingerprint_hasher.hexdigest()
-        
+
         chunk_hashes.append(chunk_hash)
         embedding_id = uuid.uuid4()
         token_count = max(1, len(content.split()))
@@ -504,12 +498,11 @@ async def chunk_handler(
                 **page_metadata,
             },
         }
-        
+
         chunk_data_list.append(chunk_data)
-    
+
     pipeline_state.chunk_hashes = chunk_hashes
-    # Một tài liệu chỉ sở hữu một chunk row cho mỗi chunk_hash, nên số chunk
-    # mong đợi của Reconciliation Gate phải bằng số hash duy nhất.
+
     unique_chunk_count = len(dict.fromkeys(chunk_hashes))
     pipeline_state.expected_chunk_count = unique_chunk_count
     pipeline_state.chunk.metadata["chunk_data_list"] = chunk_data_list

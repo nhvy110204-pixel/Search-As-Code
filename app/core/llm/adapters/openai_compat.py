@@ -1,11 +1,3 @@
-"""Native OpenAI-compatible adapter (Phase 1).
-
-Normalizes OpenAI, Azure OpenAI, OpenRouter, DeepSeek, vLLM and Ollama
-(``/v1``) chat-completions + embeddings streams into ``LLMStreamChunk`` /
-``LLMResult`` — including reasoning deltas, tool-call fragments and the
-optional usage trailer. The provider SDK is created with ``max_retries=0``;
-all retry/rotation policy lives in ``gateway.py``/``retry.py``.
-"""
 from __future__ import annotations
 
 import json
@@ -30,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 def _content_to_text(content: Any) -> str:
-    """Flatten message/chunk content (str or Anthropic-style parts) to text."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -56,14 +47,6 @@ def _content_to_text(content: Any) -> str:
 
 
 def reasoning_kwargs(provider: str, effort: str | None) -> dict[str, Any]:
-    """Wire mapping for one validated reasoning level.
-
-    OpenAI-family providers take the top-level ``reasoning_effort`` field.
-    DeepSeek reasoners expose only a binary thinking switch, so ``minimal``
-    maps to ``thinking.type=disabled`` (no top-level field) and ``high`` to
-    thinking enabled plus ``reasoning_effort=high`` — the same split
-    DeepTutor's ``build_openai_compatible_reasoning_kwargs`` applies.
-    """
     if not effort:
         return {}
     if normalize_provider(provider) == "deepseek":
@@ -82,13 +65,6 @@ def _arguments_to_wire_str(value: Any) -> str:
 
 
 def _openai_tool_call(call: Any) -> dict[str, Any] | None:
-    """One call -> OpenAI wire ``{id?, type, function:{name, arguments}}``.
-
-    Accepts the OpenAI wire form (kept, with ``arguments`` stringified),
-    the adapters' normalized form (``{id, name, arguments}``) and the
-    LangChain ``AIMessage.tool_calls`` form (``{name, args, id, type}``),
-    as dicts or SDK objects. Calls without a usable name are dropped.
-    """
     if isinstance(call, Mapping):
         fn = call.get("function")
         if isinstance(fn, Mapping):
@@ -163,17 +139,6 @@ def _tool_wire_message(tool_call_id: Any, content_text: str, name: Any = None) -
 
 
 def normalize_messages(messages: Any) -> list[dict[str, Any]]:
-    """Accept OpenAI dicts or LangChain messages; return OpenAI dicts.
-
-    Tool-channel shaping (the only deviation from plain passthrough):
-    ``tool`` messages become ``{"role": "tool", "tool_call_id": <id>,
-    "content": <text>}`` (``name`` kept only when the source carried one,
-    which the Anthropic/Google adapters need) and assistant messages
-    carrying ``tool_calls`` keep them in OpenAI wire form instead of
-    being flattened to text. Every other role keeps its legacy shape:
-    dicts pass through verbatim, LangChain objects become
-    ``{"role": ..., "content": <text>}``.
-    """
     normalized: list[dict[str, Any]] = []
     role_map = {"human": "user", "ai": "assistant", "assistant": "assistant",
                 "system": "system", "user": "user", "tool": "tool"}
@@ -228,15 +193,6 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
 
 
 def _finalize_arguments(raw: Any) -> str | dict[str, Any]:
-    """Canonical ``arguments`` value for one completed tool call.
-
-    Valid calls keep the established JSON-string form (parsed then
-    re-dumped, so dict inputs and string inputs agree). Unparseable or
-    non-object JSON becomes ``{"_raw": <original text>}`` instead of being
-    dropped: the consumer passes it through as the args dict, so the
-    tool's args model validates it and reports a clear per-call error.
-    Empty/missing arguments canonicalize to ``"{}"``.
-    """
     if isinstance(raw, Mapping):
         return json.dumps(dict(raw))
     if raw is None:
@@ -286,13 +242,6 @@ def _normalize_tool_calls(raw_calls: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _accumulate_tool_fragments(pending: dict[int, dict[str, Any]], raw_calls: Any) -> None:
-    """Fold streaming ``delta.tool_calls`` fragments into ``pending`` by index.
-
-    Only the first fragment of a call carries ``id``/``function.name``;
-    ``function.arguments`` arrives as string pieces to concatenate. The
-    consumer (``tool_calling._native_action``) reads completed calls, so
-    fragments themselves are never emitted on stream chunks.
-    """
     for position, call in enumerate(raw_calls or []):
         if isinstance(call, Mapping):
             fn = call.get("function") or {}
@@ -322,7 +271,6 @@ def _accumulate_tool_fragments(pending: dict[int, dict[str, Any]], raw_calls: An
 
 
 def _completed_tool_calls(pending: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Finalize accumulated fragments into complete normalized calls."""
     return tuple(
         {
             "index": index,
@@ -335,8 +283,6 @@ def _completed_tool_calls(pending: dict[int, dict[str, Any]]) -> tuple[dict[str,
 
 
 class OpenAICompatAdapter:
-    """One normalized implementation for every OpenAI-compatible provider."""
-
     def __init__(
         self,
         client_pool: AsyncClientPool | None = None,
@@ -382,7 +328,6 @@ class OpenAICompatAdapter:
         if response_format is not None:
             kwargs["response_format"] = response_format
         if tools:
-            # Neutral form is already the OpenAI function schema: send as-is.
             kwargs["tools"] = list(tools)
         kwargs.update(reasoning_kwargs(route.provider, reasoning_effort))
         response = await client.chat.completions.create(**kwargs)
@@ -443,7 +388,6 @@ class OpenAICompatAdapter:
                 **kwargs, stream_options={"include_usage": True}
             )
         except TypeError:
-            # Some OpenAI-compatible endpoints reject stream_options.
             stream = await client.chat.completions.create(**kwargs)
 
         pending_tool_calls: dict[int, dict[str, Any]] = {}
@@ -476,9 +420,6 @@ class OpenAICompatAdapter:
             finish_reason = getattr(choice, "finish_reason", None)
             chunk_tool_calls: tuple[dict[str, Any], ...] = ()
             if pending_tool_calls and finish_reason and not tool_calls_emitted:
-                # Emit completed calls on the finishing chunk itself: the
-                # gateway watchdog starts its usage-trailer grace as soon
-                # as finish_reason is seen, so a later chunk could race it.
                 chunk_tool_calls = _completed_tool_calls(pending_tool_calls)
                 tool_calls_emitted = True
             yield LLMStreamChunk(
@@ -491,8 +432,6 @@ class OpenAICompatAdapter:
                 provider=route.provider,
             )
         if pending_tool_calls and not tool_calls_emitted:
-            # Stream ended without a finish_reason chunk (some compat
-            # endpoints): still surface the completed calls.
             yield LLMStreamChunk(
                 tool_calls=_completed_tool_calls(pending_tool_calls),
                 model=last_model,

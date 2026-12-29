@@ -14,7 +14,7 @@ from app.services.llm.gateway import get_llm_gateway
 
 logger = logging.getLogger(__name__)
 
-# Basic regex-based prompt injection/toxicity patterns
+
 PROMPT_INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(?:any|previous|the)\s+instructions", re.IGNORECASE),
     re.compile(r"system\s+prompt\s*(?:disclosure|leak|show|print)", re.IGNORECASE),
@@ -25,7 +25,6 @@ PROMPT_INJECTION_PATTERNS = [
 ]
 
 def detect_prompt_injection(query: str) -> bool:
-    """Check if query matches common prompt injection patterns."""
     for pattern in PROMPT_INJECTION_PATTERNS:
         if pattern.search(query):
             logger.warning("Prompt injection pattern detected: %s", pattern.pattern)
@@ -33,7 +32,6 @@ def detect_prompt_injection(query: str) -> bool:
     return False
 
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
-    """Calculate cosine similarity between two vectors."""
     if not v1 or not v2 or len(v1) != len(v2):
         return 0.0
     dot_product = sum(a * b for a, b in zip(v1, v2))
@@ -44,21 +42,13 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
     return dot_product / (norm_a * norm_b)
 
 def _compute_semantic_features(query: str, project_id: Optional[str]) -> tuple[float, float]:
-    """Blocking semantic feature computation (worker thread).
-
-    Phase 0.5: the embedding provider, the Qdrant HTTP client and the
-    synchronous database session are all blocking, so the whole block runs in
-    a worker thread instead of on the event loop.
-    """
     max_doc_similarity = 0.0
     project_similarity = 0.0
 
     try:
-        # Embed the query
         provider = EmbeddingManager.get_provider(async_mode=False)
         query_vector = provider.embed_text(query)
 
-        # A. Query Qdrant for max chunk similarity
         query_filter = None
         if project_id:
             query_filter = Filter(
@@ -80,7 +70,6 @@ def _compute_semantic_features(query: str, project_id: Optional[str]) -> tuple[f
         if results:
             max_doc_similarity = float(results[0].get("score", 0.0))
 
-        # B. Get Project Summary similarity
         if project_id:
             db = SessionLocal()
             try:
@@ -101,18 +90,10 @@ def _compute_semantic_features(query: str, project_id: Optional[str]) -> tuple[f
 
 
 async def check_query_relevance(query: str, project_files: List[str], project_id: Optional[str] = None) -> bool:
-    """
-    Production-grade hybrid relevance router.
-    Returns:
-        True if the query is in-scope or classification fails (fail-open).
-        False if the query is out-of-scope or unsafe.
-    """
-    # 1. Safety Guard: Check Prompt Injection
     if detect_prompt_injection(query):
         logger.warning("Query rejected by safety guard (prompt injection suspicion). Query: '%s'", query)
         return False
 
-    # Rule 0: If no files exist in project, any document query is out-of-scope
     if not project_files:
         logger.info("Project has no files. Routing query as out-of-scope.")
         return False
@@ -120,21 +101,17 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
     q_clean = query.strip().lower()
     if not q_clean:
         return False
-        
-    # Standard greetings/thanks don't require full RAG retrieval
+
     if q_clean in {"hello", "hello there", "hi", "hi there", "hey", "thank you", "thanks", "bye", "goodbye", "chào", "cảm ơn"}:
         logger.info("Local filter caught general greeting/thanks. Routing as out-of-scope.")
         return False
 
-    # 2. Compute semantic features (Max Chunk Similarity & Project Summary Similarity)
-    # Phase 0.5: embedding + Qdrant + DB run in a worker thread.
     max_doc_similarity, project_similarity = await asyncio.to_thread(
         _compute_semantic_features, query, project_id
     )
 
-    # 3. LLM-based classification with confidence score
-    llm_oos = 1.0  # Default to out-of-scope score 1.0 if LLM fails
-    
+    llm_oos = 1.0
+
     try:
         files_list_items = []
         for f in project_files:
@@ -145,7 +122,7 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
             else:
                 files_list_items.append(f"- {f}")
         files_list = "\n".join(files_list_items)
-        
+
         system_prompt = (
             "You are a fast query relevance classifier. Your task is to decide if the user's query "
             "is related to the uploaded project documents or is asking about topics likely to be "
@@ -156,14 +133,12 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
             "- OUT_SCOPE (confidence_score)\n"
             "Where confidence_score is a decimal between 0.0 and 1.0. Example: OUT_SCOPE (0.95)"
         )
-        
+
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"User Query: {query}"},
         ]
 
-        # Phase 1: the classifier goes through LLMGateway (shared route
-        # resolution, platform-key rotation, short idle watchdog).
         gateway = get_llm_gateway()
         prepared = gateway.prepare_call(
             model_override="gpt-4o-mini",
@@ -174,8 +149,7 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
         )
         response = await gateway.complete(prepared, messages)
         result_text = (response.content or "").strip()
-        
-        # Parse output like OUT_SCOPE (0.95)
+
         match = re.search(r"(IN_SCOPE|OUT_SCOPE)\s*\(\s*([0-9\.]+)\s*\)", result_text, re.IGNORECASE)
         if match:
             label = match.group(1).upper()
@@ -188,34 +162,30 @@ async def check_query_relevance(query: str, project_files: List[str], project_id
                     logger.info("Classifier marked query out of scope with confidence %.2f", conf)
                     return False
         else:
-            # Fallback if parsing fails
             if "IN_SCOPE" in result_text.upper():
                 llm_oos = 0.1
             elif "OUT_SCOPE" in result_text.upper():
                 logger.info("Classifier marked query out of scope without confidence score")
                 return False
-                
+
     except Exception as e:
         logger.warning("LLM-based classifier query relevance check failed: %s", e, exc_info=True)
-        # Fail-open: if LLM fails, we set llm_oos low so we don't accidentally reject
+
         llm_oos = 0.0
 
-    # 4. Compute hybrid OOS score
-    # Formula: final_score = 0.4 * llm_oos + 0.3 * (1.0 - max_doc_similarity) + 0.3 * (1.0 - project_similarity)
     final_oos_score = (
         0.4 * llm_oos + 
         0.3 * (1.0 - max_doc_similarity) + 
         0.3 * (1.0 - project_similarity)
     )
-    
+
     logger.info(
         "Hybrid Router: LLM_OOS=%.2f, Max_Doc_Sim=%.2f, Proj_Sim=%.2f -> Final_OOS=%.2f (Query: '%s')",
         llm_oos, max_doc_similarity, project_similarity, final_oos_score, query
     )
-    
-    # Reject ONLY if OOS confidence is extremely high (> 0.95)
+
     if final_oos_score > 0.95:
         logger.info("Query rejected by hybrid router (final score %.2f > 0.95)", final_oos_score)
         return False
-        
+
     return True

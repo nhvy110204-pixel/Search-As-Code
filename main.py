@@ -9,10 +9,7 @@ from app.core.logger import configure_utf8_stdio
 
 configure_utf8_stdio()
 
-# Root logging: without this, app loggers propagate to the lastResort handler
-# (WARNING+ only, legacy console encoding) and INFO diagnostics are lost.
-# Note: logging.basicConfig(encoding=...) only applies when filename is set, so
-# we reconfigure sys.stderr to UTF-8 above and attach a StreamHandler explicitly.
+
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -42,10 +39,6 @@ app = FastAPI(debug=settings.APP_DEBUG)
 
 
 class ASGIRequestLoggingMiddleware:
-    """Pure ASGI Logging Middleware: Thay thế BaseHTTPMiddleware,
-
-    đo lường chính xác tốc độ phản hồi mà không block stream.
-    """
     def __init__(self, app: ASGIApp):
         self.app = app
 
@@ -69,7 +62,7 @@ class ASGIRequestLoggingMiddleware:
             process_time = (time.perf_counter() - start_perf) * 1000
             client = scope.get("client")
             client_host = client[0] if client else "unknown"
-            
+
             logger.info(
                 "[REQUEST] %s - %s %s - Status: %s - Time: %.2fms",
                 client_host,
@@ -80,10 +73,9 @@ class ASGIRequestLoggingMiddleware:
             )
 
 
-# --- Khởi chạy cấu trúc Middleware thứ tự chuẩn Production ---
 app.add_middleware(ASGIRequestLoggingMiddleware)
 
-# Khởi tạo sớm tầng Metrics (Bao gồm việc mount endpoint /metrics)
+
 try:
     init_metrics(app)
 except Exception:
@@ -93,7 +85,6 @@ except Exception:
 @app.on_event("startup")
 async def _init_tracing_on_startup():
     try:
-        # Khởi chạy Tracing độc lập ở vòng đời startup giúp tránh nghẽn I/O
         init_tracing()
     except Exception:
         logger.exception("Failed to initialize tracing; continuing without tracing")
@@ -101,7 +92,6 @@ async def _init_tracing_on_startup():
 
 @app.on_event("shutdown")
 async def _close_llm_clients_on_shutdown():
-    # Phase 1: close every pooled AsyncOpenAI client owned by LLMGateway.
     try:
         await close_default_client_pool()
     except Exception:
@@ -110,9 +100,6 @@ async def _close_llm_clients_on_shutdown():
 
 @app.on_event("startup")
 async def _reap_stale_chat_streams_on_startup():
-    # Settle runs left STREAMING by a lost worker/previous process so
-    # they terminate deterministically instead of blocking resume with
-    # 409 forever. Lazy reclaim on resume covers anything this misses.
     try:
         service = ChatStreamService(db=SessionLocal(), session_factory=SessionLocal)
         reaped = await asyncio.to_thread(service.reap_stale_streaming_runs)
@@ -124,7 +111,6 @@ async def _reap_stale_chat_streams_on_startup():
 
 @app.on_event("startup")
 async def _warmup_reranker_on_startup():
-    # A configured model alone does not enable its latency cost; preload only when opted in.
     if not settings.RERANKER_ENABLED or not settings.RERANKER_PRELOAD:
         return
     try:
@@ -133,7 +119,6 @@ async def _warmup_reranker_on_startup():
         logger.exception("Failed to preload reranker; continuing with fallback mode")
 
 
-# --- CORS Configurations ---
 if AppEnvironment.is_local_env(settings.APP_ENV):
     app.add_middleware(
         CORSMiddleware,
@@ -158,7 +143,6 @@ app.include_router(routers.api_router)
 
 @app.exception_handler(ResponseValidationError)
 async def handle_response_validation_error(request: Request, exc: ResponseValidationError) -> JSONResponse:
-    """Trả lỗi 500 có CORS headers thay vì để exception nổi lên ServerErrorMiddleware."""
     logger.error(
         "Response validation failed: method=%s path=%s",
         request.method,

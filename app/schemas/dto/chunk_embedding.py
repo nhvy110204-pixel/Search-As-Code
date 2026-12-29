@@ -1,13 +1,9 @@
-"""DTOs for DocumentChunk embedding operations."""
-
 from typing import Any, Optional
 from uuid import UUID
 from pydantic import BaseModel, Field, ConfigDict
 
 
 class ChunkEmbeddingCreateDTO(BaseModel):
-    """DTO for creating a document chunk with embedding."""
-    
     document_id: UUID = Field(..., description="Parent document ID")
     chunk_index: int = Field(..., description="Index of chunk in document")
     content: str = Field(..., description="Raw text content of chunk")
@@ -18,8 +14,6 @@ class ChunkEmbeddingCreateDTO(BaseModel):
 
 
 class ChunkEmbeddingSearchDTO(BaseModel):
-    """DTO for searching similar chunks."""
-    
     query: str = Field(..., description="Query text to search")
     document_id: Optional[UUID] = Field(None, description="Filter by document (optional)")
     project_id: Optional[UUID] = Field(None, description="Filter by project (optional)")
@@ -28,8 +22,6 @@ class ChunkEmbeddingSearchDTO(BaseModel):
 
 
 class ChunkEmbeddingResponseDTO(BaseModel):
-    """DTO for chunk search result."""
-    
     chunk_id: UUID = Field(..., description="Document chunk UUID")
     embedding_id: UUID = Field(..., description="Vector ID in Qdrant")
     score: float = Field(..., description="Similarity score (0-1)")
@@ -41,8 +33,6 @@ class ChunkEmbeddingResponseDTO(BaseModel):
 
 
 class ChunkEmbeddingDetailDTO(BaseModel):
-    """DTO for chunk with full embedding details."""
-    
     chunk_id: UUID
     document_id: UUID
     content: str

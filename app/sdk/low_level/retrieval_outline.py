@@ -1,4 +1,3 @@
-"""Document outline extraction and persistence helpers for the retrieval SDK."""
 from __future__ import annotations
 
 import os
@@ -41,7 +40,6 @@ def _clean_outline_title(raw: str) -> str:
 
 
 def _extract_outline_headings(content: str) -> list[dict[str, Any]]:
-    """Extract headings from chunk text in document order."""
     text = content or ""
     positioned: list[tuple[int, dict[str, Any]]] = []
     article_lines: set[int] = set()
@@ -91,7 +89,6 @@ def _extract_outline_headings(content: str) -> list[dict[str, Any]]:
 
 
 def _persist_outline_evidence(hits_data: list[dict[str, Any]]) -> None:
-    """Persist heading-bearing chunks as this turn's retrieval artifact."""
     from app.sdk.low_level.retrieval_search import (
         _fanout_artifact_suppressed,
         _sdk_task_context,
@@ -128,7 +125,6 @@ def document_outline(
     document_id: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Return the deterministic heading outline for documents in the active project."""
     from app.sdk.low_level.retrieval_fanout import log_sdk_operation
     from app.sdk.low_level.retrieval_search import _sdk_task_context
 

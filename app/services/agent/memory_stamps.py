@@ -1,9 +1,3 @@
-"""L1 stamp writing helpers (M2).
-
-Stamps are fire-and-forget: every public entry point swallows failures
-after a warning so a memory bookkeeping problem can never fail a chat,
-an ingestion, or a settings update.
-"""
 from __future__ import annotations
 
 import logging
@@ -20,12 +14,11 @@ logger = logging.getLogger(__name__)
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?i)\b(bearer|api[_-]?key|password|passwd|secret|token)\s*[:=]\s*\S+"),
-    re.compile(r"[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT-ish
+    re.compile(r"[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
 ]
 
 
 def sanitize_stamp_label(text: str, limit: int = 200) -> str:
-    """One-line, secret-redacted label cut at a word boundary."""
     cleaned = " ".join(str(text or "").split())
     for pattern in _SECRET_PATTERNS:
         cleaned = pattern.sub("[MASKED]", cleaned)
@@ -46,7 +39,6 @@ def insert_stamp(
     label: str,
     project_id=None,
 ) -> dict | None:
-    """Flush-only insert on an existing session; returns plain row data."""
     repo = MemoryEventRepository(session)
     row = repo.create_stamp(
         uuid.UUID(str(user_id)),
@@ -80,7 +72,6 @@ async def record_stamp_async(
     label: str,
     project_id=None,
 ) -> None:
-    """Async fire-and-forget stamp via run_db_task (own session)."""
     if not user_id:
         return
     try:

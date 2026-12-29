@@ -1,4 +1,3 @@
-"""Dependency-light SDK loaded only inside the isolated runner process."""
 from __future__ import annotations
 
 import asyncio
@@ -77,17 +76,11 @@ async def fanout_detailed(
     concurrency: int | None = None,
     timeout_s: float | None = None,
 ) -> FanoutOutcome:
-    """Delegate fanout to the backend so runner and local SDK share semantics."""
     if not variants:
         raise ValueError("variants must not be empty")
 
-    # NOTE: do not import app.config.settings here. The sandbox subprocess
-    # runs with a restricted environment (no DB/JWT vars), so Settings()
-    # instantiation fails even though the client only needs a local clamp;
-    # the backend endpoint re-clamps concurrency to its own limits anyway.
     requested = 4 if concurrency is None else int(concurrency)
-    # Generated code sometimes passes outline headings / hit dicts as
-    # variants; coerce defensively instead of failing request validation.
+
     clean_variants: list[str] = []
     for variant in variants:
         if isinstance(variant, str):
@@ -135,10 +128,6 @@ def read_spill(
     offset_chars: int = 0,
     limit_chars: int = READ_MAX_CHARS,
 ) -> dict[str, Any]:
-    """Runner-mode ``sdk.read_spill``: the spill file lives on the backend
-    side (written by the executor into the run's state_dir), so the slice is
-    fetched from the internal SDK endpoint, which resolves the locator
-    strictly inside the current run's spill directory."""
     validate_locator(locator)
     limit = max(1, min(int(limit_chars or READ_MAX_CHARS), READ_MAX_CHARS))
     return _RPC.call_sync("POST", "/read-spill", {

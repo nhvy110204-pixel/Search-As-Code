@@ -19,9 +19,6 @@ def save_semantic_cache(
     citation_overall_status: str | None = None,
     mode: str = "normal",
 ) -> None:
-    """
-    Tác vụ chạy dưới nền (Celery worker) để lưu câu trả lời vào Semantic Cache.
-    """
     logger.info(f"Bắt đầu tác vụ chạy nền lưu cache cho query_hash={query_hash}, project_id={project_id}")
     try:
         from app.services.chat.semantic_cache import semantic_cache
@@ -45,9 +42,6 @@ def save_semantic_cache(
 
 @celery_app.task(name="app.tasks.chat_tasks.cleanup_semantic_cache_orphans")
 def cleanup_semantic_cache_orphans() -> None:
-    """
-    Tác vụ chạy định kỳ (Celery Beat) để quét dọn các vector mồ côi trên Qdrant.
-    """
     logger.info("Bắt đầu tác vụ chạy nền quét dọn vector mồ côi hàng ngày...")
     try:
         from app.services.chat.semantic_cache import semantic_cache

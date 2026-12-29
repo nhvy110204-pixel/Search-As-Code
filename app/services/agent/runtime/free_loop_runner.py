@@ -1,4 +1,3 @@
-"""FREE_LOOP runner extracted from AgentLoopRunner."""
 from __future__ import annotations
 
 import asyncio
@@ -55,7 +54,6 @@ def _loop_facade():
 
 
 async def run_free_loop(runner: Any, run_state: AgentRunState, config: Any) -> None:
-    """FREE_LOOP turn: one append-only conversation (pattern §1.1-1.3)."""
     facade = _loop_facade()
     runtime_bool = getattr(facade, "get_runtime_bool", get_runtime_bool) if facade else get_runtime_bool
     readiness_fn = getattr(facade, "readiness_flags", readiness_flags) if facade else readiness_flags

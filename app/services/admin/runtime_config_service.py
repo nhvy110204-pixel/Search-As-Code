@@ -21,7 +21,7 @@ _REDIS_CACHE_KEY = "system:runtime_config:v1"
 _REDIS_CACHE_TTL_SECONDS = 60
 _LOCAL_CACHE_TTL_SECONDS = 5.0
 
-# Mapping: ENV key -> (DTO field, expected type)
+
 RUNTIME_FLAG_KEYS: dict[str, tuple[str, str]] = {
     "AGENT_TOOLS_ENABLED": ("agent_tools_enabled", "bool"),
     "AGENT_FACET_PIPELINE_ENABLED": ("agent_facet_pipeline_enabled", "bool"),
@@ -78,7 +78,6 @@ def _coerce_flag_value(key: str, raw: Any) -> Any:
 
 
 def invalidate_runtime_config_cache() -> None:
-    """Xóa cache in-process và Redis để các worker nạp lại cấu hình mới nhất."""
     global _local_cache_values, _local_cache_expires_at
     _local_cache_values = None
     _local_cache_expires_at = 0.0
@@ -103,7 +102,6 @@ def _set_caches(db_overrides: dict[str, Any]) -> None:
 
 
 def get_runtime_snapshot() -> dict[str, Any]:
-    """Đọc snapshot runtime flags: .env defaults + DB overrides (cache in-process -> Redis -> DB)."""
     global _local_cache_values, _local_cache_expires_at
     defaults = _env_defaults()
     now = time.monotonic()
@@ -165,8 +163,6 @@ def get_runtime_str(key: str, default: str = "") -> str:
 
 
 class RuntimeConfigService:
-    """Quản lý runtime feature flags cho trang Admin (DB làm nguồn chính + Redis cache)."""
-
     def __init__(self, uow: UnitOfWork):
         self.uow = uow
 

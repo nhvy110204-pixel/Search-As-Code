@@ -25,20 +25,12 @@ from app.services.chat.session_event_service import list_session_events_for_owne
 from app.services.chat.stream_state import stream_state_manager
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
-# Session-scoped reads live under /chat-sessions/... (the chat-session
-# controller's prefix); kept in this module because the log is written by
-# the chat settle path. Registered alongside the chat-session router.
+
+
 session_events_router = APIRouter(tags=["Chat"])
 
 
 class InteractionAnswerPayload(BaseModel):
-    """Body of ``POST /chat/interactions/{id}/answer``.
-
-    ``decision`` is the structured choice of the takeover panels
-    (``approved`` / ``rejected`` for a plan review); ``answer`` is the
-    free-form text the model receives back for its question.
-    """
-
     answer: str = ""
     decision: Literal["approved", "rejected"] | None = None
 
@@ -49,12 +41,6 @@ async def answer_chat_interaction(
     payload: InteractionAnswerPayload,
     current_user: User = Depends(get_current_user),
 ):
-    """Lát J: the only way a paused turn continues.
-
-    The waiting turn holds the SSE connection open; this endpoint delivers
-    the user's answer to the pending interaction, which wakes the run
-    without re-running anything.
-    """
     broker = get_interaction_broker()
     request: InteractionRequest | None = broker.get(interaction_id)
     if request is None:
@@ -63,7 +49,6 @@ async def answer_chat_interaction(
             detail="Interaction not found or already answered",
         )
     if request.user_id and request.user_id != str(current_user.id):
-        # Never let one user answer another user's turn.
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Interaction belongs to another user",
@@ -106,7 +91,6 @@ def get_chat_stream_service(
 def list_chat_commands(
     current_user: User = Depends(get_current_user),
 ):
-    """Slice G: backend-owned command menu (available + beta placeholders)."""
     return list_commands()
 
 
@@ -131,7 +115,6 @@ async def stream_chat(
     )
 
 
-
 @session_events_router.get(
     "/chat-sessions/{session_id}/events", response_model=SessionEventsResponse
 )
@@ -144,14 +127,6 @@ def list_session_events(
     after_seq: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=1000),
 ):
-    """Session event log v1 (shadow): one session's events in seq order.
-
-    Ownership mirrors the chat-session controller: a session that does not
-    exist or belongs to another user is a 404 (never a 403, so existence
-    is not leaked).
-    """
-    # Direct (non-FastAPI) calls see the Query() defaults; normalise so the
-    # handler is testable without the framework plumbing.
     result = list_session_events_for_owner(
         db,
         session_id=session_id,
@@ -172,7 +147,4 @@ def cancel_chat_stream(
     current_user: User = Depends(get_current_user),
     service: ChatStreamService = Depends(get_chat_stream_service),
 ):
-    """
-    Đánh dấu hủy một luồng stream đang hoạt động từ xa (phân tán).
-    """
     service.cancel_owned_run(run_id, current_user.id)

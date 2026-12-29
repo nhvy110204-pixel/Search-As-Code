@@ -1,13 +1,3 @@
-"""Facet synthesis pipeline (T3): plan -> per-facet evidence -> compose ->
-verify -> assemble, behind ``AGENT_FACET_PIPELINE_ENABLED``.
-
-Public citation indexes always come from ``CitationEvidenceService``
-(the existing invariant); the EvidenceRegistry records those public numbers
-for tool/facet tracking and dedupes by (chunk_id, source_digest). A facet
-with no supporting evidence gets its own "chưa nêu trong đoạn trích" segment
-instead of failing the whole answer.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -69,8 +59,6 @@ logger = logging.getLogger(__name__)
 
 
 class FacetPipeline:
-    """Per-facet compose/verify orchestration over the tool registry."""
-
     def __init__(self, registry: AgentToolRegistry, *, cancellation: Any = None) -> None:
         self._registry = registry
         self._cancellation = cancellation
@@ -109,21 +97,6 @@ class FacetPipeline:
         reserve_calls: int,
         max_chunks: int | float | None = None,
     ) -> tuple[list[Any] | None, int]:
-        """Load every chunk of the project via document.list/document.read.
-
-        Returns ``(hits, unique_chunk_count)`` only when the whole project
-        fits the effective chunk ceiling (``max_chunks`` when given, else
-        ``EXHAUSTIVE_MAX_CHUNKS``) and the loaded content fits
-        ``EXHAUSTIVE_MAX_CHARS``; any other outcome returns ``(None, 0)``
-        so the caller keeps the pre-exhaustive hits untouched. The real
-        per-document chunk count is ``chunk_count`` inside each
-        ``document.list`` entry (``metadata["total"]`` counts documents,
-        not chunks). ``document.read`` pages through
-        ``offset_chunks``/``limit_chunks`` (handler cap 20); we advance by
-        the number of chunks actually returned and stop at the count the
-        inventory reported, never guessing beyond it. ``reserve_calls``
-        keeps enough run budget for the compose/verify calls that follow.
-        """
         project_id = state.get("project_id") or ctx.project_id
         if not project_id:
             return None, 0
@@ -146,8 +119,6 @@ class FacetPipeline:
             return _skip("document.list metadata has no documents list")
         total_documents = (listed.metadata or {}).get("total")
         if isinstance(total_documents, int) and total_documents != len(documents):
-            # Partial inventory (limit cut the list): the chunk total would
-            # be understated, so exhaustive cannot be trusted.
             return _skip("document.list returned a partial inventory")
 
         doc_specs: list[tuple[str, str, int]] = []
@@ -166,9 +137,7 @@ class FacetPipeline:
                 return _skip("document.list entry missing chunk_count/document_id")
             total_chunks += chunk_count
             doc_specs.append((str(document_id), str(document.get("file_name") or ""), chunk_count))
-        # Effective chunk ceiling: the caller's value when given (slice G
-        # passes infinity for an exhaustive command), else the module
-        # canary constant. The char ceiling below is unchanged either way.
+
         _effective_max_chunks = (
             EXHAUSTIVE_MAX_CHUNKS if max_chunks is None else max_chunks
         )
@@ -256,11 +225,9 @@ class FacetPipeline:
         tracker = resolve_facet_tracker(state)
         evidence_registry = resolve_evidence_registry(state)
         ctx = self._context(state, config, tracker=tracker, evidence_registry=evidence_registry)
-        # Slice F: only an explicit "off" skips the LLM verifier; a missing
-        # key (every non-stream caller) keeps the legacy verified behaviour.
+
         citation_off = state.get("citation_mode") == "off"
-        # Slice G: structured command template from the registry, carried
-        # in state by the chat stream (never parsed from message text).
+
         command_instruction = str(state.get("command_instruction") or "")
         command_exhaustive = bool(state.get("command_exhaustive"))
 
@@ -268,8 +235,7 @@ class FacetPipeline:
             plan = await self._registry.execute("facet.plan", ctx, {"directive": directive})
             raw_facets = [str(f) for f in (plan.metadata.get("facets") or [])] or [directive]
             raw_groups = [str(g or "") for g in (plan.metadata.get("facet_groups") or [])]
-            # Facets sharing a group_id allocate one common total: compose
-            # them as a single merged facet so the split is computed once.
+
             facets = group_facets(raw_facets, raw_groups) or [directive]
             tracker = FacetTracker(facets)
             ctx.facet_tracker = tracker
@@ -281,17 +247,8 @@ class FacetPipeline:
                 _hit_for_record(record, evidence_hits), evidence_index=record.evidence_index
             )
 
-        # Exhaustive evidence (slice D): for a project small enough to fit
-        # the canary budget, read every chunk instead of trusting top-k.
-        # Off by default (EXHAUSTIVE_MAX_CHUNKS == 0); any failure here --
-        # tool error, missing inventory counts, char ceiling exceeded --
-        # falls back to the hits above, exactly as the supplement path
-        # would have run without this block.
         exhaustive_evidence_chunks = 0
-        # Slice G: an exhaustive command (e.g. /find) runs exhaustive
-        # loading even when the canary constant is 0, with an unbounded
-        # chunk ceiling; the char ceiling inside _load_exhaustive_hits
-        # still applies unchanged.
+
         _effective_max_chunks = (
             float("inf") if command_exhaustive else EXHAUSTIVE_MAX_CHUNKS
         )
@@ -333,14 +290,6 @@ class FacetPipeline:
                 exhaustive_evidence_chunks = 0
 
         def _diversify_records(records: list[Any], facet_text: str) -> list[Any]:
-            """Ensure multi-document facets see evidence from >1 document.
-
-            Live failure: a facet asking for both documents' definitions
-            received only attendance chunks and answered that the leave
-            definition was "not provided". When the facet text explicitly
-            spans both documents, append the best-overlapping verified
-            record from another document (max 4 records total).
-            """
             if not records or len(records) >= 4 or len(tracker.facets) == 1:
                 return records
             if not _is_multi_doc_facet(facet_text):
@@ -363,14 +312,6 @@ class FacetPipeline:
             return [*records, best] if best is not None else records
 
         def _coverage_weak(facet_text: str, records: list[Any]) -> bool:
-            """True when assigned records exist but do not adequately cover
-            the facet: a multi-document facet served from a single document
-            (when other documents are available), or the best record's term
-            overlap with the facet is weak. Weak coverage triggers one
-            supplement fanout even though records are non-empty — the live
-            misses were facets answered from the wrong document's chunks
-            while the right chunks existed in `verified` but unassigned.
-            """
             if not records:
                 return True
             if _is_multi_doc_facet(facet_text):
@@ -409,12 +350,6 @@ class FacetPipeline:
                 if exact:
                     records = exact
                 else:
-                    # Exact-term matching is too strict for derived facet
-                    # phrasings (live failure: every facet got no evidence
-                    # although the right chunks were retrieved). Fall back
-                    # to the best-overlapping verified records so compose
-                    # still sees the relevant excerpts; citation.verify_facet
-                    # remains the strict gate on the draft.
                     from app.sdk.utils import _facet_tokens
 
                     facet_terms = set(_facet_tokens(facet_text))
@@ -429,9 +364,7 @@ class FacetPipeline:
                     records = [
                         record for score, record in scored[:5] if score >= 0.2
                     ]
-            # Provenance assignment: chunks this facet's own supplement
-            # fanout retrieved belong to the facet even when lexical
-            # matching cannot see it (facet language != chunk language).
+
             if provenance_indexes:
                 by_index = {r.evidence_index: r for r in verified}
                 seen = {r.evidence_index for r in records}
@@ -442,10 +375,6 @@ class FacetPipeline:
                         seen.add(ix)
             return _diversify_records(records, facet_text)
 
-        # Supplement missing or weakly covered facets once each, within the
-        # run tool budget. Hits a facet's own fanout returns are recorded
-        # as that facet's provenance evidence so compose assignment does
-        # not depend solely on lexical facet/chunk matching.
         provenance_by_facet: dict[int, set[int]] = {}
         for facet_idx, facet in enumerate(tracker.facets):
             if ctx.is_cancelled():
@@ -517,9 +446,6 @@ class FacetPipeline:
                 })
             return entries
 
-        # Deterministic inventory for counting/listing intents: build it
-        # from heading lines in the verified chunks (exhaustive loads give
-        # full coverage; top-k hits usually still contain the headings).
         counting_inventory = None
         if command_exhaustive or _COUNT_INTENT_RE.search(directive):
             counting_inventory = _build_counting_inventory(verified, contents)
@@ -535,7 +461,6 @@ class FacetPipeline:
             facet.evidence_indexes = [r.evidence_index for r in records]
             per_facet_entries.append(_entries(records))
 
-        # Compose in parallel batches (bounded by the registry scheduler).
         compose_calls: list[ToolCallRequest] = []
         compose_slots: list[int] = []
         for idx, facet in enumerate(tracker.facets):
@@ -553,9 +478,7 @@ class FacetPipeline:
                 drafts[slot] = str(result.content or "")
 
         numeric_warnings: list[dict[str, Any]] = []
-        # (kind, facet_index) pairs that already used their one numeric
-        # recompose, so the assembled-text check below never repairs the
-        # same facet a second time.
+
         numeric_repair_attempted: set[tuple[str, int]] = set()
 
         async def _verify_and_maybe_retry(idx: int) -> tuple[str, str, list[str]]:
@@ -563,10 +486,6 @@ class FacetPipeline:
             draft = drafts.get(idx, "")
 
             async def _verify(draft_text: str) -> tuple[str, list[str]]:
-                # Slice F off mode: never call the LLM verifier (initial or
-                # repair rounds). A non-empty draft counts as supported so
-                # the deterministic checkers below still run (and repair
-                # exactly once on a violation); empty stays unsupported.
                 if citation_off:
                     return ("supported" if draft_text.strip() else "unsupported"), []
                 result = await self._registry.execute(
@@ -590,12 +509,7 @@ class FacetPipeline:
                 if retry.content:
                     draft = str(retry.content)
                     verdict, reasons = await _verify(draft)
-            # Deterministic numeric check (no LLM): a supported draft whose
-            # pay-category day counts miss the total stated in the question
-            # gets ONE recompose with the concrete violation as feedback,
-            # mirroring the unsupported-retry budget above. A draft that
-            # still violates is kept verbatim with an internal warning --
-            # numbers are never silently rewritten by code.
+
             if verdict == "supported" and draft:
                 total = extract_total_days(facet.text) or extract_total_days(directive)
                 violations = check_numeric_consistency(draft, total=total)
@@ -626,10 +540,7 @@ class FacetPipeline:
                             idx, violations[0].total, violations[0].parts, violations[0].parts_sum,
                         )
                         reasons = [*reasons, f"numeric_warning: {violations[0].message}"]
-            # Premise-based split check (no LLM): catches drafts that assign
-            # every additional day to full pay although prior usage plus the
-            # evidence caps imply a remainder at 70% (live miss: only one
-            # category carried a number, so the total check stayed silent).
+
             if verdict == "supported" and draft:
                 expected = build_expected_split(
                     directive, facet.text,
@@ -669,10 +580,7 @@ class FacetPipeline:
                             idx, violation.expected_parts, violation.draft_parts,
                         )
                         reasons = [*reasons, f"numeric_warning: {violation.message}"]
-            # Money-premise check (no LLM): grade salary + seniority uplift
-            # + KPI percentage recomputed from explicit premises (live miss:
-            # draft used the pre-uplift grade base as if it already
-            # included the uplift, then applied the KPI % to that base).
+
             if verdict == "supported" and draft:
                 expected_money = build_expected_money(
                     directive,
@@ -710,11 +618,7 @@ class FacetPipeline:
                             "message": violation.message,
                         })
                         reasons = [*reasons, f"numeric_warning: {violation.message}"]
-            # Numeric grounding (no LLM): numbers stated in the draft must
-            # appear in the cited evidence or the directive, or be results
-            # of arithmetic steps over grounded operands. One recompose
-            # with the offending numbers as feedback; still-ungrounded
-            # numbers are kept verbatim with a warning (never rewritten).
+
             if verdict == "supported" and draft:
                 _grounding = _ungrounded_numbers(
                     draft,
@@ -804,16 +708,6 @@ class FacetPipeline:
                 tracker.set_draft(idx, segment, "missing_evidence", "; ".join(reasons))
                 segments.append(segment)
 
-        # Assembled-text numeric checks: per-facet drafts can each pass
-        # while the joined answer contradicts itself (ungrouped facets
-        # each state one allocation category, so the per-draft check
-        # stays silent by design), and a seniority band applied in one
-        # segment may contradict a derived value stated in another.
-        # Run both checks over the joined text; on a violation,
-        # recompose the single facet carrying the offending clause once
-        # with the violation message as feedback. Still-violating text
-        # is kept verbatim with a warning -- numbers are never silently
-        # rewritten by code.
         assembled_total = extract_total_days(directive)
         if assembled_total is None:
             for facet in tracker.facets:
@@ -856,8 +750,6 @@ class FacetPipeline:
 
         def _violating_facet_index(kind: str, violation: Any) -> int | None:
             if kind == "band":
-                # The segment carrying the band clause (and its assigned
-                # days), even when the derived value sits in another one.
                 for seg_idx, segment in enumerate(segments):
                     if tracker.facets[seg_idx].verdict != "supported":
                         continue
@@ -869,9 +761,7 @@ class FacetPipeline:
                     ):
                         return seg_idx
                 return None
-            # Allocation totals span segments: repair the last segment
-            # contributing a pay-category count, where the contradiction
-            # is completed.
+
             candidates = [
                 seg_idx
                 for seg_idx, segment in enumerate(segments)
@@ -946,8 +836,6 @@ class FacetPipeline:
                 if retry.content:
                     new_draft = str(retry.content)
                     if citation_off:
-                        # Slice F off mode: no LLM verify on assembled-text
-                        # repairs either; a non-empty recompose replaces.
                         retry_supported = bool(new_draft.strip())
                         retry_reasons: list[str] = []
                     else:
@@ -999,11 +887,7 @@ class FacetPipeline:
             if len(validation_results) == len(tracker.facets) and tracker.facets
             else CitationValidationStatus.PARTIALLY_SUPPORTED.value
         )
-        # The loop's citation builder matches validated records against
-        # state ``selected_evidence`` hits; the native tool-calling path no
-        # longer routes through the sandbox executor/validator that used
-        # to populate it, so the pipeline must publish its own hits here
-        # or every marker looks orphaned and the answer is suppressed.
+
         selected_hits: list[dict[str, Any]] = []
         for hit in evidence_hits:
             if isinstance(hit, dict):

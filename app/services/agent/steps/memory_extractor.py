@@ -26,8 +26,6 @@ def _plain_turn_summaries(state: AgentState) -> list[dict[str, Any]]:
 
 
 async def _consolidate_inline(state: AgentState, config, payload: dict) -> None:
-    """Fail-safe fallback used when the Celery broker is unreachable. The
-    native loop still bounds this with its memory-extraction timeout."""
     service = MemoryConsolidatorService()
     await service.consolidate(
         user_id=payload["user_id"],
@@ -40,12 +38,6 @@ async def _consolidate_inline(state: AgentState, config, payload: dict) -> None:
 
 
 async def memory_extractor_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict:
-    """
-    Memory Extractor Node (M1): hand the finished run to the consolidator
-    (Celery ``consolidate_user_memory_task``) which decides ADD/UPDATE/DELETE
-    against existing memories. Enqueue failure falls back to running the same
-    service inline. Never raises into the agent loop.
-    """
     if not settings.MEMORY_CONSOLIDATION_ENABLED:
         logger.info("Memory consolidation disabled; skipping memory extraction.")
         return {}
@@ -75,9 +67,6 @@ async def memory_extractor_node(state: AgentState, config: Optional[RunnableConf
     }
 
     try:
-        # Lazy import keeps broker/celery wiring out of the hot agent-loop
-        # import graph; delay() raising (broker down, eager-mode loop error)
-        # triggers the inline fallback below.
         from app.tasks.memory_tasks import consolidate_user_memory_task
 
         consolidate_user_memory_task.delay(**payload)

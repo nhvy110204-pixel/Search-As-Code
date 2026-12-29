@@ -20,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 
 def _load_explicit_preferences(session: Session, user_id: str) -> dict | None:
-    """Explicit UserPreference (authoritative) as plain data for the prompt."""
     pref = UserPreferenceRepository(session).get_by_user_id(user_id)
     if pref is None:
         return None
@@ -38,29 +37,18 @@ def _render_preferences_block(preferences: dict) -> str:
     return "\n".join(lines)[:2000]
 
 async def planner_node(state: AgentState) -> dict:
-    """
-    Planner Node: Entry point of the Search-as-Code execution graph.
-    Initializes execution variables, prepares the local workspace directory,
-    and sets up system prompts with available SDK primitive instructions.
-    """
-    # 1. Ensure/Generate state_dir for the task
     task_id = state.get("task_id")
     if not task_id:
         raise ValueError("task_id is required in AgentState")
 
-    # Use a system-independent temporary directory for cross-platform support
     state_dir_path = Path(state.get("state_dir") or (Path("storage/sandbox-workspaces") / str(task_id)))
     state_dir_path.mkdir(parents=True, exist_ok=True)
     state_dir = str(state_dir_path)
 
-    # 2. Compile standard system instructions detailing the SaC SDK primitives
     system_prompt = (
         load_prompt("planner_system.txt")
     )
-    # Registered-tool guidance (DeepTutor-style per-tool hints rendered from
-    # the catalog definitions, so prompt guidance and tool contracts share
-    # one source of truth). Pipeline-only tools are excluded: in sandbox
-    # mode the model reaches these operations through the sdk.* calls above.
+
     try:
         from app.services.agent.tools.catalog import build_default_registry
 
@@ -73,7 +61,7 @@ async def planner_node(state: AgentState) -> dict:
             "spill.read",
             "sandbox.exec",
         ])
-    except Exception as _hint_exc:  # never let prompt decoration break planning
+    except Exception as _hint_exc:
         logger.warning("Failed to render registered-tool hints: %s", _hint_exc)
         _tool_hints = ""
     if _tool_hints:
@@ -82,14 +70,6 @@ async def planner_node(state: AgentState) -> dict:
             + _tool_hints
         )
 
-    # 3. Recall memories as 3 blocks (M2): L1 stamps / L2 project / L3 global,
-    # with explicit UserPreference rendered before L3 as the authoritative
-    # source. No zero-UUID fallback: without a user there is no recall.
-    # Phase 0.5 invariant kept: all DB/Qdrant work runs off the event loop.
-    # Lát C: when the facet pipeline is on, facet-seeding joins the recall
-    # in one registry batch (deterministic label split first, facet.plan
-    # only without explicit labels); with the flag off this block keeps
-    # the exact legacy behaviour below.
     directive = state.get("directive", "")
     domain_context = state.get("domain_context", "")
     constraints = state.get("constraints", [])
@@ -109,7 +89,6 @@ async def planner_node(state: AgentState) -> dict:
     memory_eligible = bool(settings.MEMORY_RECALL_ENABLED and user_uuid is not None)
 
     async def _direct_memory_fallback() -> None:
-        """Direct recall/preferences fallback for the batch path."""
         nonlocal recall_context, explicit_preferences
         if recall_context is None:
             try:
@@ -135,17 +114,10 @@ async def planner_node(state: AgentState) -> dict:
         )
         if deterministic_facets:
             seeded_facets = list(deterministic_facets)
-            # A later facet asking for a total derived from its siblings
-            # (e.g. total income = base + bonus) must compose together
-            # with them, never independently.
+
             seeded_facet_groups = facet_groups_for_split(deterministic_facets)
         need_facet_plan = facet_pipeline_enabled and not deterministic_facets
         if memory_eligible and not facet_pipeline_enabled:
-            # T1: planner recall goes through the tool registry. The
-            # injected callables read this module's MemoryService /
-            # _load_explicit_preferences globals at call time, preserving
-            # the existing test seam; any registry failure falls back to
-            # the direct calls below so behaviour never regresses.
             async def _planner_recall(ctx, query):
                 return await MemoryService.recall_context(
                     user_id=ctx.user_id, project_id=ctx.project_id, query=query
@@ -207,11 +179,6 @@ async def planner_node(state: AgentState) -> dict:
                     except Exception as pref_e:
                         logger.warning("Failed to load explicit preferences: %s", str(pref_e))
         elif memory_eligible or need_facet_plan:
-            # Lát C batch: memory.recall_context (concurrency-safe) first,
-            # then facet.plan as the barrier call -- one batch_id, and the
-            # scheduler keeps facet.plan's declared barrier semantics.
-            # facet.plan is only mounted when the facet pipeline flag is
-            # on (compose_enabled_tools), exactly as in the pipeline.
             async def _planner_recall(ctx, query):
                 return await MemoryService.recall_context(
                     user_id=ctx.user_id, project_id=ctx.project_id, query=query
@@ -244,8 +211,7 @@ async def planner_node(state: AgentState) -> dict:
                 )
                 if user_uuid is not None:
                     _ctx.user_id = user_uuid
-                # Host-injected gateway seams (tests / ToolHost); the run
-                # config itself only reaches the pipeline at synthesis.
+
                 _factory = state.get("prepared_call_factory")
                 if callable(_factory):
                     _ctx.prepared_call_factory = _factory
@@ -291,10 +257,6 @@ async def planner_node(state: AgentState) -> dict:
                                 _groups + [""] * len(_raw_facets)
                             )[: len(_raw_facets)]
                     else:
-                        # facet.plan unavailable (its handler reports
-                        # fallback single-facet on any gateway error):
-                        # stay unseeded so the pipeline plans again with
-                        # the run config, exactly as before this lát.
                         logger.warning(
                             "facet.plan seeding unavailable; pipeline will re-plan"
                         )
@@ -321,7 +283,6 @@ async def planner_node(state: AgentState) -> dict:
         except Exception as e:
             logger.warning("Failed to load explicit preferences: %s", str(e))
 
-    # 4. Compile Human directive message
     human_prompt = f"Directive: {directive}\n"
     if domain_context:
         human_prompt += f"Domain Context: {domain_context}\n"
@@ -359,13 +320,11 @@ async def planner_node(state: AgentState) -> dict:
             for m in recall_context.l3_global:
                 human_prompt += f"- {m}\n"
 
-    # 5. Construct messages payload
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=human_prompt)
     ]
 
-    # Return state updates
     update = {
         "turns": state.get("turns") or [],
         "current_turn": 0,
@@ -399,11 +358,6 @@ async def planner_node(state: AgentState) -> dict:
         "project_id": str(state.get("project_id")) if state.get("project_id") else None
     }
     if seeded_facets:
-        # Pipeline seam (Lát C): resolve_facet_tracker rebuilds the
-        # tracker from state["facets"], so the pipeline skips its own
-        # facet.plan. The tracker snapshot applies the same grouping the
-        # pipeline would (shared-total facets compose as one), keeping
-        # the seeded facets identical to a pipeline-planned run.
         update["facets"] = seeded_facets
         update["facet_groups"] = seeded_facet_groups
         try:

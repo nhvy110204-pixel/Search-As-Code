@@ -25,7 +25,6 @@ router = APIRouter(prefix="/memories", tags=["Memories"])
 
 
 def _audit(db: Session, current_user: User, request: Request, action: str, memory_id: uuid.UUID, project_id=None) -> None:
-    """Audit user-initiated memory changes. Never logs memory content."""
     client_ip = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent") if request else None
     with UnitOfWork(db) as uow:
@@ -51,7 +50,6 @@ async def list_memories(
     is_active: Optional[bool] = Query(None),
     current_user: User = Depends(get_current_user),
 ):
-    """List the caller's memories (ownership enforced in the service query)."""
     items, total = await MemoryService.list_memories(
         current_user.id,
         project_id=project_id,
@@ -76,10 +74,6 @@ async def update_memory(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Edit a memory's content (re-embeds and re-syncs Qdrant in the service).
-
-    Rows belonging to another user return 404, same as missing rows.
-    """
     try:
         updated = await MemoryService.update_memory(
             user_id=current_user.id,
@@ -104,7 +98,6 @@ async def delete_memory(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Hard-delete a memory from Postgres and Qdrant (404 when not owned)."""
     deleted = await MemoryService.delete_memory(
         user_id=current_user.id,
         memory_id=memory_id,

@@ -20,14 +20,11 @@ logger = logging.getLogger(__name__)
 
 
 class UserService(BaseService[User, UserCreate, UserUpdate]):
-    """User domain service with authentication and pagination support."""
-
     def __init__(self, repository: UserRepository, uow=None):
         super().__init__(repository, uow)
 
     @service_boundary("Create User")
     def create(self, obj_in: UserCreate, ip_address: Optional[str] = None, user_agent: Optional[str] = None) -> User:
-        """Create user with password hashing (business logic)."""
         hashed = get_password_hash(obj_in.password)
         internal = UserCreateInternal(
             email=obj_in.email,
@@ -56,7 +53,6 @@ class UserService(BaseService[User, UserCreate, UserUpdate]):
 
     @service_boundary("Authenticate User")
     def authenticate(self, identifier: str, password: str) -> Optional[User]:
-        """Authenticate user by email or username."""
         normalized = identifier.strip()
         user = self.repo.get_by_email(normalized.lower()) if "@" in normalized else self.repo.get_by_username(normalized)
         if user and not user.is_deleted and user.is_active and verify_password(password, user.hashed_password):
@@ -70,7 +66,6 @@ class UserService(BaseService[User, UserCreate, UserUpdate]):
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
     ) -> UserListResponse:
-        """Get paginated users with optional filters."""
         items, total = self.repo.list_users(page=page, page_size=page_size, filters=filters)
         return UserListResponse(items=items, total=total, page=page, page_size=page_size)
 
@@ -82,7 +77,6 @@ class UserService(BaseService[User, UserCreate, UserUpdate]):
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> Optional[User]:
-        """Update user and invalidate their Redis session cache."""
         is_updating_keys = False
         if isinstance(obj_in, dict):
             is_updating_keys = "encrypted_custom_api_keys" in obj_in
@@ -121,7 +115,6 @@ class UserService(BaseService[User, UserCreate, UserUpdate]):
         user_agent: Optional[str] = None,
         hard: bool = False
     ) -> bool:
-        """Delete user and invalidate their Redis session cache."""
         ok = super().delete(id, hard)
         if ok:
             try:
@@ -154,7 +147,6 @@ class UserService(BaseService[User, UserCreate, UserUpdate]):
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> bool:
-        """Change user password securely and write audit logs."""
         user = self.get(id)
         if not user or not verify_password(old_password, user.hashed_password):
             if self.uow:

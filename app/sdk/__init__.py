@@ -3,17 +3,13 @@ from __future__ import annotations
 import os
 from app.sdk.types import RetrievalFilters, SearchHit
 
-# The runner imports this package without loading backend settings, database clients,
-# provider SDKs, or credentials. The API process keeps the legacy service-backed SDK.
+
 if os.environ.get("SAC_SDK_URL"):
     from app.sdk.runner_client_sdk import SDK, sdk
 else:
     from app.config.settings import settings
     from app.sdk.high_level.search import SearchSDK
-    # LLMSDK is intentionally NOT imported here: app.sdk.high_level.llm pulls
-    # in the LLM gateway chain (langchain providers), which costs ~8s of
-    # import time in every sandbox subprocess even when generated code never
-    # calls sdk.llm.*. It is imported lazily on first `llm` access below.
+
     from app.sdk.low_level.retrieval import (
         document_outline, fanout, fanout_detailed, list_document_summaries, retrieve,
     )
@@ -36,7 +32,6 @@ else:
 
         @property
         def llm(self):
-            """LLM sub-SDK, imported and constructed on first use only."""
             if self._llm is None:
                 from app.sdk.high_level.llm import LLMSDK
 

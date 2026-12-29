@@ -1,4 +1,3 @@
-"""Database and cold-archive loaders for session events."""
 from __future__ import annotations
 
 from typing import Any
@@ -75,12 +74,6 @@ def load_recent_session_events(
     branch_message_ids: list[Any] | None = None,
     storage: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Most recent projector-relevant events of a session, ascending by seq.
-
-    ``limit`` bounds the read; the newest events win, so a long session still
-    projects its recent tail. Returned as plain dicts so they can travel
-    through ``PreparedChatStream``/run values.
-    """
     if branch_message_ids is not None:
         event_repository = SessionEventRepository(db)
         branch: list[str] = []
@@ -203,7 +196,6 @@ def list_session_events_with_archives(
     limit: int = 200,
     storage: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Return one seq-ordered page across hot rows and verified archives."""
     hot_rows = SessionEventRepository(db).list_after_seq(
         session_id,
         after_seq=int(after_seq or 0),

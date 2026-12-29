@@ -25,20 +25,15 @@ async def upload_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-
     try:
-        # Read file content
         file_content = await file.read()
         file_size = len(file_content)
-        
-        # Get MIME type from file
+
         mime_type = file.content_type or "application/octet-stream"
-        
-        # Create ingestion service
+
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
-        
-        # Upload document
+
         result = ingestion_service.upload_document(
             user_id=current_user.id,
             project_id=project_id,
@@ -53,7 +48,7 @@ async def upload_document(
             "success": True,
             "data": result.model_dump()
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -68,20 +63,17 @@ async def upload_documents_batch(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Tải lên nhiều file tài liệu cùng lúc cho một Project.
-    """
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
-        
+
         results = []
         for file in files:
             try:
                 file_content = await file.read()
                 file_size = len(file_content)
                 mime_type = file.content_type or "application/octet-stream"
-                
+
                 res = ingestion_service.upload_document(
                     user_id=current_user.id,
                     project_id=project_id,
@@ -110,7 +102,7 @@ async def upload_documents_batch(
                     "status_code": 500,
                     "error": "Document upload failed"
                 })
-                
+
         return {
             "success": True,
             "total": len(files),
@@ -127,13 +119,10 @@ async def stream_ingestion_events(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Server-Sent Events (SSE) stream for real-time Ingestion updates of a project.
-    """
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
-        
+
         return StreamingResponse(
             ingestion_service.stream_project_ingestion_events(project_id, current_user.id),
             media_type="text/event-stream",
@@ -157,19 +146,18 @@ def get_ingestion_status(
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
-        
+
         status = ingestion_service.get_ingestion_status(task_id, current_user.id)
 
         return {
             "success": True,
             "data": status.model_dump()
         }
-        
+
     except ValueError as e:
         raise HTTPException(status_code=404, detail="Ingestion task not found") from e
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to get ingestion status") from e
-
 
 
 @router.post("/cancel/{task_id}")
@@ -201,9 +189,6 @@ def reindex_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Kích hoạt re-index lại 1 tài liệu trong pipeline Ingestion.
-    """
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
@@ -225,9 +210,6 @@ def reindex_project(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Kích hoạt re-index lại toàn bộ tài liệu trong một Project.
-    """
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
@@ -249,9 +231,6 @@ def get_project_stats(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Lấy thống kê chỉ số tri thức & vector của một Project.
-    """
     try:
         uow_factory = UnitOfWork(db)
         ingestion_service = IngestionService(uow_factory)
@@ -266,4 +245,3 @@ def get_project_stats(
         raise HTTPException(status_code=404, detail="Project not found") from e
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to get project stats") from e
-

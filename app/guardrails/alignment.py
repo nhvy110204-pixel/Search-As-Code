@@ -1,8 +1,4 @@
 def build_proactive_refusal(project_files: list[str], language: str = "en") -> str:
-    """
-    Build a standardized refusal response listing the available files
-    to guide the user back to the scope of the project.
-    """
     if language == "vi":
         base_msg = "Mình chưa tìm thấy đủ thông tin trong tài liệu của dự án để trả lời chắc chắn."
         if not project_files:
@@ -14,7 +10,7 @@ def build_proactive_refusal(project_files: list[str], language: str = "en") -> s
         )
 
     base_msg = "I could not find enough information in the uploaded sources for this project to answer that confidently."
-    
+
     if not project_files:
         return f"""{base_msg}
 
@@ -25,7 +21,7 @@ What was checked:
 - Recent chat context"""
 
     file_list_str = "\n".join(f"- {f}" for f in sorted(project_files))
-    
+
     return f"""{base_msg}
 
 The documents currently uploaded in this project are:

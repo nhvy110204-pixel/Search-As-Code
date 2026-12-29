@@ -16,11 +16,6 @@ if TYPE_CHECKING:
 
 
 class SessionInput(AIEntityMixin, Base):
-    """
-    Transient input cho một chat session.
-    Dùng cho text, OCR image/PDF, voice transcript, và file upload tạm thời.
-    Input này chỉ phục vụ phiên chat hiện tại, không phải knowledge dài hạn của project.
-    """
     __tablename__ = "session_inputs"
 
     session_id: Mapped[uuid.UUID] = mapped_column(

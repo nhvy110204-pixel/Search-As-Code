@@ -18,8 +18,6 @@ def observe_async_stage(stage: str) -> Callable[
     [Callable[P, Awaitable[R]]],
     Callable[P, Awaitable[R]],
 ]:
-    """Observe the duration of an async operation, including failures."""
-
     def decorate(function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         @wraps(function)
         async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -50,8 +48,6 @@ def observe_async_stage(stage: str) -> Callable[
 
 
 class ChatStageTimings:
-    """Collect low-cardinality stage durations and emit one content-free run log."""
-
     def __init__(self, run_id: str, execution_mode: str) -> None:
         self.run_id = run_id
         self.execution_mode = execution_mode
@@ -90,5 +86,4 @@ class ChatStageTimings:
 
 
 def observe_chat_stage(stage: str, duration_seconds: float) -> None:
-    """Record a measured stage when a per-run timing collector is unavailable."""
     record_chat_pipeline_stage(stage, duration_seconds)

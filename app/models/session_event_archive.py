@@ -11,15 +11,6 @@ from .base import Base, UUIDMixin
 
 
 class SessionEventArchive(UUIDMixin, Base):
-    """Index row for one cold session-event archive (lifecycle tier 1).
-
-    One row covers one contiguous ``seq`` range of a session that was
-    exported to a gzip JSONL archive and verified by sha256 before its hot
-    payloads were stubbed. Plain ``Base`` + ``UUIDMixin`` like
-    ``SessionEvent`` (no soft-delete/audit metadata): archive rows are an
-    immutable index; deleting a chat session cascades them away.
-    """
-
     __tablename__ = "session_event_archives"
 
     session_id: Mapped[uuid.UUID] = mapped_column(

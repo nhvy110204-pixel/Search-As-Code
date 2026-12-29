@@ -1,37 +1,3 @@
-"""Native Anthropic Messages adapter.
-
-Mirrors ``OpenAICompatAdapter``'s contract exactly (``complete`` /
-``stream`` returning ``LLMResult`` / ``LLMStreamChunk``) but talks to the
-official Anthropic async SDK (``AsyncAnthropic``) instead of the LangChain
-bridge. SDK exceptions propagate untouched — ``gateway.py`` maps them onto
-the structured ``LLMError`` taxonomy via ``retry.map_provider_error``.
-The SDK is constructed with ``max_retries=0``; all retry policy lives in
-the gateway.
-
-Reasoning-effort mapping (validated defensively against
-``catalog.supported_reasoning_efforts``; an unsupported level sends no
-thinking params at all):
-
-==========  ==========================================================
-level       wire form
-==========  ==========================================================
-``none``    ``thinking={"type": "disabled"}`` (both families)
-``adaptive``  ``thinking={"type": "adaptive"}`` (effort-based family:
-              opus-4-7/4-8, opus-5, sonnet-5, fable-5)
-``low/med/high``  ``thinking={"type": "enabled", "budget_tokens": N}``
-              with N = 1024 / 4096 / 8192 (budget-based family)
-==========  ==========================================================
-
-Extended thinking forbids non-default temperature values, so temperature
-is dropped whenever thinking is enabled/adaptive. ``max_tokens`` is
-required by the Messages API, so a ``None`` caller value defaults to
-4096, and a caller value that would not exceed the thinking budget is
-raised to ``budget + 1024`` (the API rejects ``max_tokens <= budget``).
-
-``response_format`` is ignored: the Messages API has no JSON mode, and
-callers that need JSON extract it from ``LLMResult.content`` themselves
-(the same extraction the OpenAI path's ``response_format`` feeds).
-"""
 from __future__ import annotations
 
 import inspect
@@ -67,18 +33,12 @@ _BUDGET_TOKENS = {"low": 1024, "medium": 4096, "high": 8192}
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
-    """Attribute-or-key access (SDK objects, dicts and test fakes alike)."""
     if isinstance(obj, Mapping):
         return obj.get(name, default)
     return getattr(obj, name, default)
 
 
 def _thinking_kwargs(route: LLMRouteConfig, effort: str | None) -> tuple[dict[str, Any], bool, int]:
-    """Map a validated reasoning level to Messages ``thinking`` kwargs.
-
-    Returns ``(kwargs, thinking_enabled, budget_tokens)``. Unsupported
-    levels (per the catalog) produce no kwargs and are never forwarded.
-    """
     if not effort:
         return {}, False, 0
     supported = supported_reasoning_efforts(route.provider, route.model)
@@ -89,13 +49,12 @@ def _thinking_kwargs(route: LLMRouteConfig, effort: str | None) -> tuple[dict[st
     if effort == "adaptive":
         return {"thinking": {"type": "adaptive"}}, True, 0
     budget = _BUDGET_TOKENS.get(effort)
-    if budget is None:  # defensive: catalog levels for Anthropic are covered
+    if budget is None:
         return {}, False, 0
     return {"thinking": {"type": "enabled", "budget_tokens": budget}}, True, budget
 
 
 def _tool_use_input(raw_arguments: Any) -> dict[str, Any]:
-    """Parse wire ``arguments`` (JSON string/dict) into a tool_use input dict."""
     finalized = _finalize_arguments(raw_arguments)
     if isinstance(finalized, str):
         try:
@@ -107,14 +66,6 @@ def _tool_use_input(raw_arguments: Any) -> dict[str, Any]:
 
 
 def _assistant_blocks(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
-    """Anthropic content blocks for an assistant message carrying tool calls.
-
-    Accepts the normalized OpenAI form (``tool_calls`` with
-    ``function.{name,arguments}``) and pre-shaped Anthropic blocks
-    (``content`` list already containing ``tool_use`` parts, kept as-is
-    apart from text coercion). Returns ``None`` when the message carries
-    no tool calls, so plain assistant turns keep the legacy string shape.
-    """
     tool_blocks: list[dict[str, Any]] = []
     content = message.get("content")
     content_blocks: list[Any] = []
@@ -160,15 +111,6 @@ def _assistant_blocks(message: Mapping[str, Any]) -> list[dict[str, Any]] | None
 
 
 def _split_messages(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
-    """Split system messages out; Anthropic takes ``system`` separately.
-
-    Tool shaping: a run of consecutive ``tool`` messages becomes ONE
-    user message of ``tool_result`` blocks (``tool_use_id`` taken from
-    the normalized ``tool_call_id``), so it directly follows the
-    assistant turn whose ``tool_calls`` became ``tool_use`` blocks. Tool
-    messages without an id keep the legacy plain-user-text degradation.
-    Messages with no tool channel convert exactly as before.
-    """
     system_parts: list[str] = []
     converted: list[dict[str, Any]] = []
     pending_results: list[dict[str, Any]] = []
@@ -224,7 +166,6 @@ def _usage(raw: Any) -> dict[str, int] | None:
 
 
 def _tool_call(index: int, call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
-    """Same dict shape as ``openai_compat._normalize_tool_calls``."""
     return {
         "index": index,
         "id": call_id,
@@ -234,11 +175,6 @@ def _tool_call(index: int, call_id: Any, name: Any, arguments: Any) -> dict[str,
 
 
 def _map_finish_reason(stop_reason: Any) -> str | None:
-    """Map the Messages stop label onto the shared finish vocabulary.
-
-    Only ``tool_use`` is renamed (to the OpenAI-style ``tool_calls``);
-    every other label passes through untouched.
-    """
     if stop_reason is None:
         return None
     reason = str(getattr(stop_reason, "value", stop_reason))
@@ -246,12 +182,6 @@ def _map_finish_reason(stop_reason: Any) -> str | None:
 
 
 def _neutral_parts(tool: Any) -> tuple[Any, Any, Any] | None:
-    """Extract (name, description, parameters) from a neutral tool schema.
-
-    Accepts the OpenAI function form this codebase produces
-    (``{"type": "function", "function": {...}}``) and the bare neutral
-    ``{name, description, parameters}`` form alike.
-    """
     if not isinstance(tool, Mapping):
         return None
     fn = tool.get("function")
@@ -267,11 +197,6 @@ def _neutral_parts(tool: Any) -> tuple[Any, Any, Any] | None:
 
 
 def _anthropic_tools(tools: Any) -> list[dict[str, Any]]:
-    """Translate neutral schemas to Messages ``tools`` entries.
-
-    ``parameters`` is kept as the ``input_schema`` verbatim except for the
-    top-level ``$schema`` keyword the Messages API does not accept.
-    """
     declarations: list[dict[str, Any]] = []
     for tool in tools or []:
         parts = _neutral_parts(tool)
@@ -289,12 +214,7 @@ def _anthropic_tools(tools: Any) -> list[dict[str, Any]]:
 
 
 class AnthropicAdapter:
-    """Native Anthropic adapter; same contract as ``OpenAICompatAdapter``."""
-
     def __init__(self, client_factory: Any = None, *, client_pool: Any = None) -> None:
-        # ``client_pool`` is accepted (and ignored) so callers that pass the
-        # gateway's OpenAI pool uniformly do not break; Anthropic clients
-        # are cached per (key fingerprint, base_url) instead.
         _ = client_pool
         self._client_factory = client_factory
         self._clients: dict[tuple[str, str | None], Any] = {}
@@ -373,7 +293,7 @@ class AnthropicAdapter:
         reasoning_effort: str | None = None,
         tools: Any = None,
     ) -> LLMResult:
-        _ = response_format  # Messages API has no JSON mode; see module docstring.
+        _ = response_format
         client = await self._client(route)
         kwargs = self._build_kwargs(
             route,
@@ -406,7 +326,7 @@ class AnthropicAdapter:
                 )
             elif block_type == "text":
                 content_parts.append(str(_get(block, "text") or ""))
-            else:  # redacted_thinking / server tools etc.: keep any text-ish field
+            else:
                 text = _get(block, "text")
                 if text:
                     content_parts.append(str(text))
@@ -440,7 +360,7 @@ class AnthropicAdapter:
         reasoning_effort: str | None = None,
         tools: Any = None,
     ) -> AsyncIterator[LLMStreamChunk]:
-        _ = response_format  # Messages API has no JSON mode; see module docstring.
+        _ = response_format
         client = await self._client(route)
         kwargs = self._build_kwargs(
             route,
@@ -455,8 +375,6 @@ class AnthropicAdapter:
         if inspect.isawaitable(stream):
             stream = await stream
 
-        # block index -> {"id", "name", "json_parts"}: tool_use blocks are
-        # accumulated and only emitted complete, on the finishing chunk.
         tool_blocks: dict[int, dict[str, Any]] = {}
         input_tokens = 0
         output_tokens = 0
@@ -577,7 +495,7 @@ class AnthropicAdapter:
                         provider=route.provider,
                     )
                 continue
-            # Unknown/other events (ping, content_block_stop, ...): no delta.
+
         if tool_blocks and not tool_calls_emitted:
             yield LLMStreamChunk(
                 tool_calls=completed_tool_calls(),

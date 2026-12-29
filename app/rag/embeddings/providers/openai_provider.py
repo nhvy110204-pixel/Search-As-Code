@@ -14,13 +14,6 @@ logger = logging.getLogger(__name__)
 
 
 class OpenAIEmbeddingProvider(EmbeddingProvider):
-    """Sync OpenAI embedding provider (Phase 1).
-
-    Uses the shared gateway resolver for route/credential selection and the
-    shared key pool for platform-key rotation, with SDK retries disabled
-    (``max_retries=0``). The async path goes through ``LLMGateway.embed``.
-    """
-
     def __init__(self):
         self._route = resolve_llm_route(
             model_override=settings.EMBEDDING_MODEL_NAME

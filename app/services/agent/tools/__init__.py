@@ -1,5 +1,3 @@
-"""Agent tools package: contract, registry, mount policy, catalog (T0/T1)."""
-
 from app.services.agent.tools.contract import (
     ToolContext,
     ToolDefinition,

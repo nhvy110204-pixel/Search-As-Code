@@ -31,7 +31,6 @@ class ChatMessageService(BaseService[ChatMessage, ChatMessageCreate, ChatMessage
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
     ) -> ChatMessageListResponse:
-        
         messages, total = self.message_repo.list_chat_messages(page=page, page_size=page_size, filters=filters)
         message_responses = [serialize_chat_message(m) for m in messages]
         return ChatMessageListResponse(

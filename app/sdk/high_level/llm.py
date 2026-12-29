@@ -20,15 +20,6 @@ def _unwrap_llm_error(exc: BaseException) -> LLMError | None:
 
 
 class LLMSDK:
-    """High-level LLM SDK backed by :class:`LLMGateway` (Phase 1).
-
-    Failures are *not* swallowed into ``"LLM Error: ..."`` strings any more:
-    callers get a structured :class:`LLMError` (with ``code``/``retryable``)
-    from :meth:`query_llm`, and per-item structured errors from
-    :meth:`extract_many`. No platform key is ever placed in the environment
-    of user code — the gateway resolves credentials in-process.
-    """
-
     def __init__(self, config=None, *, gateway: LLMGateway | None = None):
         user_api_keys: dict = {}
         personal_config = None
@@ -41,8 +32,7 @@ class LLMSDK:
         self._gateway = gateway or get_llm_gateway()
         self._user_api_keys = user_api_keys
         self._personal_config = personal_config
-        # Thin compatibility attributes (tests/tooling may inspect them); no
-        # provider client is constructed here any more.
+
         self._prepared = self._gateway.prepare_call(
             user_llm_config=personal_config,
             legacy_api_keys=user_api_keys,
@@ -59,11 +49,6 @@ class LLMSDK:
         schema: Dict[str, Any],
         concurrency: int = 5
     ) -> List[Dict]:
-        """
-        Batch LLM structured extraction.
-        Each item is extracted in parallel with concurrency control.
-        Failed items return a structured error instead of raising.
-        """
         start_time = time.perf_counter()
         semaphore = asyncio.Semaphore(concurrency)
 
@@ -116,7 +101,6 @@ class LLMSDK:
             elif isinstance(r, dict) and r.get("matches") is False and "error" in r:
                 clean_results.append(r)
             else:
-                # Wrap according to spec format
                 clean_results.append({
                     "matches": True,
                     "data": r,
@@ -133,12 +117,6 @@ class LLMSDK:
         return clean_results
 
     async def query_llm(self, prompt: str) -> str:
-        """
-        Single LLM reasoning query.
-
-        Raises a structured :class:`LLMError` on failure (never an
-        ``"LLM Error: ..."`` sentinel string).
-        """
         start_time = time.perf_counter()
         try:
             result = await self._gateway.complete(
@@ -164,16 +142,13 @@ class LLMSDK:
                     duration_ms=duration_ms
                 )
             except Exception:
-                # Telemetry must never mask the structured LLM outcome.
                 pass
         return content
 
     def parse_jsonl(self, text: str) -> list:
-        """Parse JSONL output from query_llm."""
         lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
         result = []
         for line in lines:
-            # Clean code fences if outputted
             clean_line = line.strip().removeprefix("```json").removesuffix("```").strip()
             try:
                 result.append(json.loads(clean_line))

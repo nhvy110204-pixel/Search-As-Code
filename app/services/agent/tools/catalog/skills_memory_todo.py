@@ -1,11 +1,3 @@
-"""skill.list / skill.read / memory.remember / todo.write tools.
-
-Skills live on disk as ``<AGENT_SKILLS_DIR>/<name>/SKILL.md`` (env read at
-call time, default ``"skills"``). ``memory.remember`` delegates to
-``MemoryService.save_memory``; ``todo.write`` replaces the whole task list
-on the run's FacetTracker (or ``ctx.extras`` when no tracker is present).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -30,11 +22,7 @@ SKILL_LIST_LIMIT = 100
 TODO_MAX_ITEMS = 20
 
 
-# --------------------------------------------------------------------------- skills
-
 def _skills_dir() -> Path:
-    """Skills root: process env wins (tests/deployment override), then the
-    ``AGENT_SKILLS_DIR`` setting (env-file driven), then the default."""
     env_value = os.environ.get("AGENT_SKILLS_DIR", "").strip()
     if env_value:
         return Path(env_value)
@@ -47,12 +35,10 @@ def _skills_dir() -> Path:
 
 
 def skills_available() -> bool:
-    """Mount readiness gate: at least one SKILL.md exists under the root."""
     return bool(_list_skill_names(_skills_dir()))
 
 
 def _list_skill_names(root: Path) -> list[str]:
-    """Sorted skill names under ``root`` that have a SKILL.md (bounded 100)."""
     try:
         if not root.is_dir():
             return []
@@ -75,7 +61,6 @@ def _read_skill_text(path: Path) -> str:
 
 
 def _resolve_skill_path(root: Path, name: str) -> Path | None:
-    """Resolve ``<root>/<name>/SKILL.md``, refusing any escape from ``root``."""
     root_resolved = root.resolve()
     candidate = (root_resolved / name / "SKILL.md").resolve()
     try:
@@ -191,8 +176,6 @@ def make_skill_read_tool() -> ToolDefinition:
     )
 
 
-# --------------------------------------------------------------------------- memory.remember
-
 class MemoryRememberArgs(BaseModel):
     content: str = Field(
         min_length=1,
@@ -237,7 +220,6 @@ async def memory_remember_handler(ctx: ToolContext, args: MemoryRememberArgs) ->
             layer=layer,
         )
     except LLMError:
-        # Infrastructure failures keep the service/registry LLMError contract.
         raise
     except (ValueError, RuntimeError) as exc:
         return ToolResult(
@@ -276,8 +258,6 @@ def make_memory_remember_tool() -> ToolDefinition:
         phase="exploration",
     )
 
-
-# --------------------------------------------------------------------------- todo.write
 
 TodoStatus = Literal["pending", "in_progress", "completed"]
 
@@ -374,8 +354,6 @@ def make_todo_write_tool() -> ToolDefinition:
         phase="expansion",
     )
 
-
-# --------------------------------------------------------------------------- registration
 
 def register_skills_memory_todo_tools(register) -> None:
     register(make_skill_list_tool())

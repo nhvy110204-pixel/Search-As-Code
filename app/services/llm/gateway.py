@@ -1,39 +1,3 @@
-"""LLMGateway — the single entry point for every LLM call (Phase 1).
-
-Callers never construct provider clients themselves any more::
-
-    prepared = gateway.prepare_call(user_llm_config=..., legacy_api_keys=...)
-    result   = await gateway.complete(prepared, messages)
-    async for chunk in gateway.stream(prepared, messages): ...
-    vectors  = await gateway.embed(texts)
-
-Guarantees:
-* one precedence everywhere (``resolver.resolve_llm_route``);
-* platform-key rotation + 2-strike cooldown (``RedisKeyPool``);
-* step-boundary retry with backoff honouring ``Retry-After``, and route
-  fallback to ``PLATFORM_FALLBACK_ROUTES`` for platform calls only;
-* idle watchdog (per-chunk timeout + usage-trailer grace) on streams;
-* overall time budgets: one ``complete()`` call (attempts + backoff
-  included) is bounded by ``LLM_COMPLETE_TIMEOUT_SECONDS``, each
-  ``complete()`` attempt by ``LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS`` and each
-  stream attempt by ``LLM_STREAM_ATTEMPT_TIMEOUT_SECONDS``, so a stalled or
-  slow-dripping provider fails fast instead of hanging the turn;
-* per-route circuit breaker (``core.llm.circuit_breaker``): counted
-  provider-health failures fast-fail the route for a cool-down instead of
-  hammering a sick provider; auth/config failures never trip it;
-* normalized streaming/non-streaming results (``LLMStreamChunk`` /
-  ``LLMResult``) with structured ``LLMError`` failures;
-* runtime tool-capability probing per route: a 400/invalid-request that
-  names ``tools`` marks just that (provider, model, base_url) route as
-  tools-unsupported in this process, retries the current call plain
-  (no tools, no attempt consumed, no circuit-breaker strike), and drops
-  tools up front on later calls to the same route;
-* **no** ``as_langchain_model()`` and no custom ``BaseChatModel``: every
-  provider is served by a native adapter (OpenAI-compatible, Anthropic,
-  Google), and every production caller (chat stream, agent steps, SDK)
-  goes through this gateway. ``llm_factory`` remains only as a legacy
-  LangChain construction helper for tests/offline parity checks.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -78,17 +42,10 @@ logger = logging.getLogger(__name__)
 
 
 def _provider_safe_name(value: Any) -> str:
-    """Provider tool/function names must match ``^[A-Za-z0-9_-]+$``."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(value or ""))
 
 
 def _bounded_timeout(value: Any, default: float) -> float:
-    """Positive finite timeout budget; invalid/non-positive falls back.
-
-    Mirrors the harness ``clampTimeout`` discipline (supplied values must be
-    positive) without failing the process on a misconfigured env value:
-    the gateway falls back to the documented default instead.
-    """
     try:
         parsed = float(value)
     except (TypeError, ValueError):
@@ -97,13 +54,6 @@ def _bounded_timeout(value: Any, default: float) -> float:
 
 
 def _normalize_tools(tools: Sequence[Mapping[str, Any]] | None) -> tuple[dict[str, Any], ...]:
-    """Copy caller-supplied neutral (OpenAI function) schemas into a tuple.
-
-    Defensive: rewrite any tool/function name to the provider-safe wire
-    form (canonical catalog names use dots, e.g. ``retrieval.fanout``,
-    which every provider rejects). ``ToolDefinition.openai_schema()``
-    already emits wire names; this guards other callers.
-    """
     if not tools:
         return ()
     normalized: list[dict[str, Any]] = []
@@ -124,14 +74,6 @@ def _normalize_tools(tools: Sequence[Mapping[str, Any]] | None) -> tuple[dict[st
 
 
 def _tool_route_key(route: LLMRouteConfig) -> tuple[str, str, str]:
-    """Identity of one runtime-probed route: provider + model + base URL.
-
-    ``base_url`` is part of the key so one failing custom endpoint does
-    not condemn the whole provider (a second endpoint serving the same
-    model is probed on its own). The API key is deliberately excluded:
-    key rotation must share the verdict, and keys never belong in logs
-    or process-memory keys. Empty base URL = the provider default.
-    """
     return (
         normalize_provider(route.provider),
         (route.model or "").strip().lower(),
@@ -140,16 +82,6 @@ def _tool_route_key(route: LLMRouteConfig) -> tuple[str, str, str]:
 
 
 def _error_is_tools_rejection(exc: BaseException, mapped: LLMError) -> bool:
-    """True when a mapped failure is the provider rejecting ``tools``.
-
-    Signal, deliberately narrow: the structured error ``map_provider_error``
-    produced must be ``INVALID_REQUEST`` (HTTP 400/422 family) *and* the
-    error payload it carries must mention tools — the mapped message
-    (``str(exc)`` for SDK errors, which embeds the provider body such as
-    ``{"param": "tools", ...}``), the SDK ``param`` attribute when present,
-    or the SDK ``body`` attribute. Other 400s (bad ``max_tokens``, invalid
-    message shape, ...) have no ``tool`` mention and never mark a route.
-    """
     if mapped.code != LLMFailureCode.INVALID_REQUEST:
         return False
     parts = [mapped.message]
@@ -163,8 +95,6 @@ def _error_is_tools_rejection(exc: BaseException, mapped: LLMError) -> bool:
 
 
 class LLMGateway:
-    """Unified LLM entry point (see module docstring)."""
-
     def __init__(
         self,
         *,
@@ -183,28 +113,17 @@ class LLMGateway:
         self._anthropic_adapter = anthropic_adapter or AnthropicAdapter()
         self._google_adapter = google_adapter or GoogleAdapter()
         self._retry_policy = retry_policy or RetryPolicy.from_settings()
-        # Per-instance registry by default: the process-wide singleton
-        # gateway shares one breaker set, while test/fake gateways stay
-        # isolated from each other's failure history. Explicit None check:
-        # an empty registry is falsy via __len__.
+
         self._circuit_breakers = (
             circuit_breakers if circuit_breakers is not None else CircuitBreakerRegistry()
         )
-        # Runtime-probed tool capability per route (see ``_route_tools``):
-        # (provider, model, base_url) keys whose endpoint rejected a
-        # ``tools`` payload with a tools-related 400. Process memory only
-        # (lost on restart, like the breaker registry above); per-instance
-        # so the shared singleton remembers while test/fake gateways stay
-        # isolated. The warned set keeps the drop warning to once per route.
+
         self._tool_unsupported_routes: set[tuple[str, str, str]] = set()
         self._tool_probe_warned_routes: set[tuple[str, str, str]] = set()
-        # Deprecated no-op: Anthropic/Google routes use the native adapters
-        # now; the parameter is retained so existing constructions (and the
-        # old bridge tests) keep working until they are updated.
+
         self._langchain_factory = langchain_factory
         _ = langchain_factory
 
-    # -- preparation -------------------------------------------------------
     @service_boundary("LLM Gateway")
     def prepare_call(
         self,
@@ -223,15 +142,12 @@ class LLMGateway:
         reasoning_effort: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> PreparedLLMCall:
-        # Resolver ValueErrors (invalid BYOK provider/config) reach callers
-        # typed: service_boundary preserves exact-type ValueError.
         route = resolve_llm_route(
             user_llm_config=user_llm_config,
             legacy_api_keys=legacy_api_keys,
             model_override=model_override,
         )
-        # A level the resolved model does not accept would 400 at the
-        # provider; drop it to the provider default instead of failing.
+
         effort = reasoning_effort or None
         if effort is not None and effort not in supported_reasoning_efforts(route.provider, route.model):
             effort = None
@@ -258,7 +174,6 @@ class LLMGateway:
             caller=caller,
         )
 
-    # -- internal helpers --------------------------------------------------
     def _record(self, operation: str, provider: str, ok: bool, error: LLMError | None = None) -> None:
         try:
             LLM_GATEWAY_CALLS_TOTAL.labels(
@@ -303,13 +218,6 @@ class LLMGateway:
                 logger.debug("LLM key pool success recording failed", exc_info=True)
 
     def _breaker_open_error(self, route: LLMRouteConfig) -> LLMError | None:
-        """Fast-fail error when this route's circuit breaker is OPEN.
-
-        Checked before each attempt (outside the try, so the rejection
-        itself is never recorded as a breaker failure). The error is
-        retryable so platform route fallback can still proceed to the
-        next route; for BYOK (single route) it surfaces after the loop.
-        """
         breaker = self._circuit_breakers.get_or_create(breaker_key_for_route(route))
         if breaker.allow():
             return None
@@ -326,13 +234,6 @@ class LLMGateway:
         return (prepared.route, *prepared.fallback_routes)
 
     def _attempts_for(self, route: LLMRouteConfig) -> int:
-        """Attempts budget for one route (DeepTutor rotation parity).
-
-        DeepTutor's rotating client tries ``max(2, len(pool))`` keys; here
-        the retry policy is the floor and every configured key gets at
-        least one attempt, capped so a very large key list cannot turn one
-        call into an unbounded retry storm.
-        """
         return max(
             1,
             self._retry_policy.max_attempts,
@@ -347,16 +248,6 @@ class LLMGateway:
         tools: tuple[dict[str, Any], ...],
         route: LLMRouteConfig,
     ) -> tuple[dict[str, Any], ...]:
-        """Tools negotiable on one route (capability gate, per attempt).
-
-        Re-checked per route because fallback attempts may land on a
-        different provider/model than the prepared route. Static catalog
-        capability and runtime-probed routes both degrade to a plain call
-        (callers keep their text-protocol fallback) instead of sending a
-        ``tools=`` payload the provider would reject. The probed-route
-        drop logs one warning per route key, however often it recurs.
-        Empty ``tools`` short-circuits: the no-tool path is untouched.
-        """
         if not tools:
             return tools
         if not supports_tool_calling(route.provider, route.model):
@@ -376,7 +267,6 @@ class LLMGateway:
         return tools
 
     def _mark_route_tools_unsupported(self, route: LLMRouteConfig) -> None:
-        """Remember (in-process) that this route rejects ``tools``."""
         key = _tool_route_key(route)
         if key in self._tool_unsupported_routes:
             return
@@ -390,7 +280,6 @@ class LLMGateway:
         )
 
     def _adapter_for(self, route: LLMRouteConfig):
-        """Native adapter for a route, or ``None`` for unsupported providers."""
         provider = normalize_provider(route.provider)
         if provider == "anthropic":
             return self._anthropic_adapter
@@ -400,7 +289,6 @@ class LLMGateway:
             return self._adapter
         return None
 
-    # -- complete ------------------------------------------------------------
     @service_boundary("LLM Gateway")
     async def complete(
         self,
@@ -414,10 +302,6 @@ class LLMGateway:
         reasoning_effort: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResult:
-        # Overall budget for the whole call — every route attempt and every
-        # backoff sleep included — so a provider that stalls mid-answer or
-        # trickles slowly cannot stretch one complete() without bound
-        # (attempts multiplied by SDK read timeouts did exactly that).
         budget = _bounded_timeout(settings.LLM_COMPLETE_TIMEOUT_SECONDS, 120.0)
         try:
             return await asyncio.wait_for(
@@ -498,9 +382,7 @@ class LLMGateway:
                             is_retryable=False,
                         )
                     attempt_tools = self._route_tools(eff_tools, route)
-                    # Per-attempt bound: even if an SDK ignores its own
-                    # request timeout, one stalled provider call cannot
-                    # consume the whole overall budget (attempts + backoff).
+
                     attempt_budget = _bounded_timeout(
                         settings.LLM_COMPLETE_ATTEMPT_TIMEOUT_SECONDS, 90.0
                     )
@@ -530,13 +412,6 @@ class LLMGateway:
                         exc, provider=route.provider, model=route.model
                     )
                     if attempt_tools and _error_is_tools_rejection(exc, mapped):
-                        # Runtime probe: this endpoint rejects ``tools``
-                        # itself. Remember the route and retry the same
-                        # attempt plain — ``attempt`` is NOT consumed (the
-                        # plain retry re-enters with ``attempt_tools == ()``
-                        # via ``_route_tools``, so this cannot loop), and
-                        # the rejection counts neither as a key-pool failure
-                        # nor as a circuit-breaker failure.
                         self._mark_route_tools_unsupported(route)
                         continue
                     last_error = mapped
@@ -618,7 +493,6 @@ class LLMGateway:
         )
         return await self.complete(prepared, messages)
 
-    # -- stream --------------------------------------------------------------
     @service_boundary("LLM Gateway")
     async def stream(
         self,
@@ -700,9 +574,7 @@ class LLMGateway:
                         emitted_any = True
                         if getattr(chunk, "usage", None):
                             attempt_usage = chunk.usage
-                        # Stamp the route that actually served this attempt
-                        # so callers can distinguish requested vs actual
-                        # provider/model (adapters leave both empty).
+
                         if not getattr(chunk, "provider", "") or not getattr(chunk, "model", ""):
                             chunk = replace(
                                 chunk,
@@ -728,11 +600,6 @@ class LLMGateway:
                         and not emitted_any
                         and _error_is_tools_rejection(exc, mapped)
                     ):
-                        # Same runtime probe as ``complete``: mark the
-                        # route and re-enter this attempt plain without
-                        # consuming it or tripping the breaker. Only
-                        # before the first chunk — after content reached
-                        # the caller a retry would duplicate it.
                         self._mark_route_tools_unsupported(route)
                         continue
                     last_error = mapped
@@ -741,8 +608,6 @@ class LLMGateway:
                         breaker_key_for_route(route), mapped.code
                     )
                     if emitted_any:
-                        # Partial content already reached the caller: retrying
-                        # would duplicate it, so surface the failure.
                         self._record("stream", route.provider, False, mapped)
                         record_usage(
                             route.provider,
@@ -791,7 +656,6 @@ class LLMGateway:
         self._record("stream", prepared.provider, False, last_error)
         raise last_error
 
-    # -- embed -----------------------------------------------------------------
     @service_boundary("LLM Gateway")
     async def embed(
         self,
@@ -804,8 +668,6 @@ class LLMGateway:
         legacy_api_keys: dict[str, Any] | None = None,
         caller: str = "",
     ) -> list[list[float]]:
-        # Exact-type ValueError is preserved by service_boundary, matching
-        # the embedding-provider interface contract.
         if not texts:
             raise ValueError("Texts list cannot be empty")
         base_route = route
@@ -884,7 +746,6 @@ def get_llm_gateway() -> LLMGateway:
 
 
 async def close_llm_gateway() -> None:
-    """Close the shared client pool (FastAPI shutdown)."""
     await get_default_client_pool().close_all()
 
 
@@ -895,13 +756,6 @@ def prepare_gateway_call(
     caller: str = "",
     tools: Sequence[dict[str, Any]] | None = None,
 ) -> tuple["LLMGateway", PreparedLLMCall]:
-    """Resolve ``(gateway, prepared)`` from an agent-step RunnableConfig.
-
-    Steps receive ``{"configurable": {"user_api_keys": ..., "user_llm_config":
-    ...}}``; this is the single extraction point so every step (and the
-    direct-RAG fallback) resolves credentials, provider/model and the
-    validated reasoning effort identically.
-    """
     configurable: dict[str, Any] = {}
     if isinstance(config, dict):
         candidate = config.get("configurable")

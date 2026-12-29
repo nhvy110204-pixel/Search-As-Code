@@ -1,14 +1,3 @@
-"""Durable audit writer for agent tool calls (``agent_tool_calls`` table).
-
-Lifecycle: the tool registry (see AGENT_TOOLS_PROD_PLAN.md) records a call at
-start and settles the same row with its outcome. Both operations are
-fail-safe: audit failures are logged and swallowed so bookkeeping can never
-fail or delay the answer path. Summaries are bounded recursively (long
-strings truncated, wide dicts trimmed) and keys that look secret-bearing
-are dropped by the caller-side convention of only passing display-safe
-summaries; the writer never invents payloads.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -30,7 +19,6 @@ _MAX_ERROR_CHARS = 1000
 
 
 def _bound_summary(value: Any, depth: int = 0) -> Any:
-    """Recursively bound a summary payload to small, log-safe sizes."""
     if depth > 3:
         return "..."
     if isinstance(value, str):
@@ -67,8 +55,6 @@ def _settle_call(session: Session, call_id: str, **fields: Any) -> bool:
 
 
 class ToolCallAuditService:
-    """Fail-safe audit writes for agent tool invocations."""
-
     @staticmethod
     @service_boundary("tool_call.record_start")
     async def record_start(
@@ -84,7 +70,6 @@ class ToolCallAuditService:
         args_summary: dict[str, Any] | None = None,
         attempt: int = 0,
     ) -> uuid.UUID | None:
-        """Insert a ``started`` audit row; return its id (None on failure)."""
         try:
             row_id = await run_db_task(
                 _insert_call,
@@ -124,7 +109,6 @@ class ToolCallAuditService:
         cached_tokens: int | None = None,
         attempt: int | None = None,
     ) -> bool:
-        """Settle a previously recorded call; False when unwritten/missing."""
         if not call_id:
             return False
         try:

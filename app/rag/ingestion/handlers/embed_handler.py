@@ -108,50 +108,50 @@ async def embed_handler(
     task_id: Optional[UUID] = None
 ) -> Dict[str, Any]:
     document = uow.documents.get(document_id)
-    
+
     if not document:
         raise ValueError(f"Document {document_id} not found")
-    
+
     new_chunk_ids = pipeline_state.new_chunk_ids
-    
+
     if not new_chunk_ids:
         logger.info(f"No new chunks to embed for document {document_id}")
         return {
             "embedded_chunk_ids": [],
             "failed_chunk_ids": [],
         }
-    
+
     embedding_service = EmbeddingService()
-    
+
     embedded_chunk_ids = []
     failed_chunk_ids = []
-    
+
     for i in range(0, len(new_chunk_ids), BATCH_SIZE):
         batch_chunk_ids = new_chunk_ids[i:i + BATCH_SIZE]
-        
+
         track_embedding_batch_size(len(batch_chunk_ids))
-        
+
         batch_data = []
         batch_chunk_id_map = {}
-        
+
         for chunk_id_str in batch_chunk_ids:
             chunk_id = UUID(chunk_id_str)
             chunk = uow.document_chunks.get(chunk_id)
-            
+
             if not chunk:
                 logger.warning(f"Chunk {chunk_id} not found")
                 failed_chunk_ids.append(chunk_id_str)
                 uow.document_chunks.update_embed_status(chunk_id, "failed")
                 continue
-            
+
             content = chunk.content
-            
+
             if not content:
                 logger.warning(f"Chunk {chunk_id} has no content")
                 failed_chunk_ids.append(chunk_id_str)
                 uow.document_chunks.update_embed_status(chunk_id, "failed")
                 continue
-            
+
             batch_data.append({
                 "chunk_id": chunk_id,
                 "chunk_id_str": chunk_id_str,
@@ -159,30 +159,29 @@ async def embed_handler(
                 "chunk_index": chunk.chunk_index,
             })
             batch_chunk_id_map[chunk_id_str] = chunk
-        
+
         if not batch_data:
             continue
         try:
             texts = [item["content"] for item in batch_data]
             vectors = await _embed_batch_with_retry(embedding_service, texts)
-            
+
             tokens = count_tokens_batch(texts, settings.EMBEDDING_MODEL_NAME)
             cost = get_embedding_cost(tokens, settings.EMBEDDING_MODEL_NAME)
             track_cost("embedding", cost)
-            
+
             for idx, (item, vector) in enumerate(zip(batch_data, vectors)):
                 chunk_id = item["chunk_id"]
                 chunk_id_str = item["chunk_id_str"]
-                
+
                 try:
                     chunk = batch_chunk_id_map[chunk_id_str]
                     embedding_id = chunk.embedding_id or uuid4()
-                    
-                    # 4-tier Embedding Fingerprint: tracks model versioning and vector deterministic cache
+
                     hasher = blake3.blake3()
                     hasher.update(f"{chunk_id}:{settings.EMBEDDING_MODEL_NAME}:{DEFAULT_EMBEDDING_VERSION}".encode('utf-8'))
                     embedding_fingerprint = hasher.hexdigest()
-                    
+
                     await _upsert_qdrant_with_retry(
                         collection_name=settings.QDRANT_COLLECTION_CHUNKS,
                         embedding_id=embedding_id,
@@ -197,21 +196,21 @@ async def embed_handler(
                             chunk,
                         ),
                     )
-                    
+
                     track_qdrant_upsert("success")
-                    
+
                     chunk.embedding_id = embedding_id
                     uow.document_chunks.update_embed_status(chunk_id, "done")
                     embedded_chunk_ids.append(chunk_id_str)
-                    
+
                 except Exception as e:
                     logger.error(f"Failed to embed chunk {chunk_id}: {e}")
                     uow.document_chunks.update_embed_status(chunk_id, "failed")
                     failed_chunk_ids.append(chunk_id_str)
                     track_qdrant_upsert("failed")
-            
+
             uow.commit()
-            
+
         except Exception as e:
             logger.warning(
                 f"Batch embedding failed for document {document_id}: {e}. "
@@ -220,14 +219,14 @@ async def embed_handler(
             for item in batch_data:
                 chunk_id = item["chunk_id"]
                 chunk_id_str = item["chunk_id_str"]
-                
+
                 try:
                     vector = await _embed_single_with_retry(embedding_service, item["content"])
-                    
+
                     tokens = count_tokens(item["content"], settings.EMBEDDING_MODEL_NAME)
                     cost = get_embedding_cost(tokens, settings.EMBEDDING_MODEL_NAME)
                     track_cost("embedding", cost)
-                    
+
                     chunk = batch_chunk_id_map[chunk_id_str]
                     embedding_id = chunk.embedding_id or uuid4()
                     hasher = blake3.blake3()
@@ -248,22 +247,21 @@ async def embed_handler(
                             chunk,
                         ),
                     )
-                    
+
                     track_qdrant_upsert("success")
-                    
+
                     chunk.embedding_id = embedding_id
                     uow.document_chunks.update_embed_status(chunk_id, "done")
                     embedded_chunk_ids.append(chunk_id_str)
-                    
+
                 except Exception as inner_e:
                     logger.error(f"Failed to embed individual chunk {chunk_id}: {inner_e}")
                     uow.document_chunks.update_embed_status(chunk_id, "failed")
                     failed_chunk_ids.append(chunk_id_str)
                     track_qdrant_upsert("failed")
-            
+
             uow.commit()
 
-        # Real-time incremental progress update in DB: Embedding phase is [75.0% -> 95.0%]
         if uow and task_id and len(new_chunk_ids) > 0:
             try:  
                 from datetime import datetime
@@ -316,13 +314,13 @@ async def embed_handler(
     pipeline_state.embedded_chunk_ids = embedded_chunk_ids
     pipeline_state.failed_chunk_ids = failed_chunk_ids
     pipeline_state.actual_embedded_count = len(embedded_chunk_ids) + len(pipeline_state.existing_chunk_ids)
-    
+
     logger.info(
         f"Embedding completed for document {document_id}: "
         f"{len(embedded_chunk_ids)} newly embedded, {len(pipeline_state.existing_chunk_ids)} existing, "
         f"{len(failed_chunk_ids)} failed (actual_embedded_count={pipeline_state.actual_embedded_count})"
     )
-    
+
     return {
         "embedded_chunk_ids": embedded_chunk_ids,
         "failed_chunk_ids": failed_chunk_ids,

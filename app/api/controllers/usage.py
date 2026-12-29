@@ -21,5 +21,4 @@ def get_usage(
     current_user: User = Depends(get_current_user),
     service: UsageService = Depends(get_usage_service),
 ):
-    """Mức sử dụng hiện tại của tài khoản so với hạn mức gói miễn phí."""
     return service.get_usage(current_user.id)

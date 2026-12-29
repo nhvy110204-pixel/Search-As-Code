@@ -1,5 +1,3 @@
-"""facets.check tool over ``sdk.utils.check_facets``."""
-
 from __future__ import annotations
 
 import logging

@@ -17,7 +17,6 @@ LIMIT_ERROR_CODE_HEADER = "X-Error-Code"
 
 
 def _limit_error(code: str, detail: str) -> HTTPException:
-    """Lỗi 429 kèm mã máy đọc được để client biết loại giới hạn nào bị chạm."""
     return HTTPException(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         detail=detail,
@@ -26,7 +25,6 @@ def _limit_error(code: str, detail: str) -> HTTPException:
 
 
 class ChatStreamValidator:
-
     def __init__(self, stream_run_repo: ChatStreamRunRepository):
         self.stream_run_repo = stream_run_repo
 
@@ -56,14 +54,12 @@ class ChatStreamValidator:
             if r is None:
                 raise RuntimeError("Redis client is not available")
 
-            # 1. Concurrent Limits
             active_key = f"chat:active:{user_id}"
             r.zremrangebyscore(active_key, 0, now_ts)
             active_count = r.zcard(active_key)
             if active_count >= limits.concurrent_streams:
                 raise _limit_error("too_many_streams", "Too many active chat streams")
 
-            # 2. Minute Rate Limits
             minute_key = f"chat:minute:{user_id}"
             one_minute_ago_ts = (now - timedelta(minutes=1)).timestamp()
             r.zremrangebyscore(minute_key, 0, one_minute_ago_ts)
@@ -71,7 +67,6 @@ class ChatStreamValidator:
             if minute_count >= limits.messages_per_minute:
                 raise _limit_error("rate_limit_exceeded", "Chat stream rate limit exceeded")
 
-            # 3. Daily Rate Limits
             daily_key = f"chat:daily:{user_id}"
             one_day_ago_ts = (now - timedelta(days=1)).timestamp()
             r.zremrangebyscore(daily_key, 0, one_day_ago_ts)
@@ -98,9 +93,6 @@ class ChatStreamValidator:
         limits = limits or get_plan(None)
         message_limit = message_limit if message_limit is not None else limits.daily_messages
 
-        # Bound the window by the stream deadline: runs left in STARTED/
-        # STREAMING by a crashed/restarted process are zombies and must not
-        # block the user forever.
         active_count = self.stream_run_repo.count_user_runs(
             user_id,
             statuses={ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING},

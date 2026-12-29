@@ -1,22 +1,3 @@
-"""Context-overflow recovery for chat turns (production compaction, Việc 1).
-
-When a provider rejects a turn because the input exceeds the model's real
-context window — which can happen even below our own compaction trigger,
-because our token estimate can be lower than the provider's — the turn
-force-compacts its history once and retries the main model call exactly
-once. The classifier is the pure ``is_context_overflow_error`` in
-``app.core.llm.retry``; this module owns the one-shot retry wrapper and
-the in-memory (dict-entry) forced compaction used when the failure
-surfaces inside the agent loop, where only ``conversation_history``
-entries (no DB rows) are at hand.
-
-The normal prepare-time path (trigger / manual ``/compact``) still goes
-through ``ChatStreamPreparer`` and its DB-persisted ``_llm_compacted_block``
-fold-in; the entry-level compaction here mirrors its excerpt rules
-(``ContextCompactor.compact_message``) so a recovered turn looks exactly
-like a prepare-time compacted one to every downstream consumer.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -41,18 +22,6 @@ async def run_with_overflow_recovery(
     rebuild: Callable[[], Awaitable[Any] | Any],
     enabled: bool = True,
 ) -> T:
-    """Run ``operation(None)``; on a context overflow, rebuild once, retry once.
-
-    ``rebuild`` is an async (or sync) callable producing the replacement
-    input for the retry (e.g. a forced-compaction result), or ``None``
-    when compaction cannot shrink the history — in that case the original
-    error propagates unchanged. Only genuine overflow errors trigger the
-    rebuild (see ``is_context_overflow_error``); every other error, and a
-    second overflow after the retry, surfaces without further attempts —
-    this wrapper never loops and never swallows a failure. Normal turns
-    pay nothing: the rebuild callable is only invoked after a real
-    provider overflow.
-    """
     try:
         return await operation(None)
     except Exception as exc:
@@ -73,8 +42,6 @@ async def run_with_overflow_recovery(
     except Exception as second:
         OVERFLOW_RECOVERY_TOTAL.labels(result="failed").inc()
         if is_context_overflow_error(second):
-            # Still overflowing after compaction: surface the original
-            # error exactly as the pre-recovery behaviour did.
             raise original from second
         raise
     OVERFLOW_RECOVERY_TOTAL.labels(result="recovered").inc()
@@ -86,7 +53,6 @@ def _entry_role(entry: dict[str, Any]) -> str:
 
 
 def _entry_message(entry: dict[str, Any]) -> SimpleNamespace:
-    """ChatMessage-shaped view of a history entry for the excerpt helper."""
     raw_id = str(entry.get("message_id") or "")
     try:
         message_id = uuid.UUID(raw_id)
@@ -129,12 +95,6 @@ def _entries_transcript(entries: list[dict[str, Any]]) -> str:
 def split_forced_history(
     entries: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(recent verbatim tail, older span) keeping the newest pair verbatim.
-
-    Mirrors ``ChatStreamPreparer._select_forced_compaction_window`` for
-    dict entries: the newest user+assistant pair always stays verbatim;
-    a history not ending in a pair keeps only its newest message.
-    """
     usable = [
         entry
         for entry in entries
@@ -157,16 +117,6 @@ async def compact_history_entries_async(
     llm_summarize: Any = None,
     reason: str = "overflow_recovery",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    """Force-compact ``conversation_history`` dict entries.
-
-    Returns ``(new_entries, checkpoint_payload)`` or ``None`` when there
-    is nothing older than the newest pair to compact, or when the
-    resulting block is not smaller than the verbatim older span (a retry
-    would not help, so the caller surfaces the original overflow). The
-    LLM path (``llm_summarize(system, human)``) is tried first — the same
-    structured-checkpoint prompt as prepare-time compaction — and any
-    failure falls back to the deterministic extractive block.
-    """
     selected, older = split_forced_history(list(entries or []))
     if not older:
         logger.info("nothing_to_compact reason=%s entries=%s", reason, len(entries or []))

@@ -29,13 +29,6 @@ from app.services.agent.steps.reasoning import (  # noqa: E402,F401
 )
 
 async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict:
-    """
-    Node Reasoner: Node tư duy nhận thức của agent SaC.
-    Tạo bộ nhớ làm việc ngắn gọn, gọi LLM, trích xuất code Python
-    từ phản hồi, và lưu nó vào `_pending_code` cho Executor.
-    """
-    # 1. Lấy SystemMessage chứa các quy tắc SDK SaC
-    # Nó nên là tin nhắn đầu tiên trong lịch sử được khởi tạo bởi Planner
     system_message = None
     for msg in state.get("messages", []):
         if isinstance(msg, SystemMessage):
@@ -74,16 +67,12 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
             ],
         }
 
-    # 2. Biên dịch prompt bộ nhớ làm việc ngắn gọn
     working_memory = build_working_memory(state)
 
-    # 3. Resolve the gateway route for this step's credentials/effort
     gateway, prepared_call = prepare_gateway_call(
         config, stream=True, caller="agent.reasoner"
     )
 
-    # 4. Gọi LLM chỉ với system prompt và bộ nhớ làm việc
-    # Điều này giữ cửa sổ ngữ cảnh nhỏ và ngăn chặn phình token.
     messages_payload = [
         system_message,
         HumanMessage(content=working_memory)
@@ -103,20 +92,10 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
         response_text = f"LLM error: {str(e)}"
         logger.error("Lỗi khi gọi mô hình qua LLMGateway: %s", str(e), exc_info=True)
         if not state.get("selected_evidence") and not state.get("history_evidence"):
-            # No evidence anywhere to fall back on: do not disguise a
-            # provider failure (e.g. 429 quota exhausted) as a model that
-            # finished without code — the finalizer would invent a
-            # "missing evidence" refusal. Re-raise so AgentLoopRunner can
-            # map it to RecoverableAgentError/TerminalAgentError (direct-RAG
-            # fallback or a truthful SSE error). With evidence already
-            # collected, keep the graceful path below.
             raise
 
-    # 5. Trích xuất code block
     code = _extract_code_block(response_text)
     if code and not model_call_failed:
-        # Models often await synchronous SDK helpers (document_outline etc.);
-        # strip the await deterministically instead of burning retry turns.
         code = _strip_await_on_sync_sdk_calls(code)
     if _should_normalize_multifaceted_retrieval(
         str(state.get("directive", "")), code
@@ -131,8 +110,6 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
             and _is_short_or_nonenglish_query(_extracted_query)
             and not _is_identifier_like_query(_extracted_query)
         ):
-            # Short-query case: fan out over variants of the model's own
-            # query rather than re-deriving facets from the directive.
             code = _build_safe_retrieval_recovery_code(
                 str(state.get("directive", "")),
                 base_query=_extracted_query,
@@ -173,12 +150,8 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
         and not artifact_error
     )
 
-    # 6. Xây dựng AIMessage để ghi log lịch sử
     ai_message = AIMessage(content=response_text)
 
-    # A rejected identical recovery script ends the search with the previous
-    # turn's evidence when reuse was approved; that is a completion via
-    # evidence reuse, not a retrieval failure.
     recovery_exhausted = bool(
         code is None and state.get("artifact_recovery_required")
     )
@@ -198,4 +171,3 @@ async def reasoner_node(state: AgentState, config: Optional[RunnableConfig] = No
         "is_complete": recovery_exhausted or state.get("is_complete", False),
         "messages": [ai_message],
     }
-

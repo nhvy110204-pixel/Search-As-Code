@@ -12,7 +12,7 @@ try:
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
     from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
-    # Thành phần cốt lõi xử lý truyền và nhận ngữ cảnh Trace ID phân tán
+
     from opentelemetry.trace.propagation.trace_context import TraceContextTextMapPropagator
     OTEL_AVAILABLE = True
 except Exception:
@@ -22,7 +22,7 @@ except Exception:
 def _sanitize_prompt_light(text: Optional[str]) -> Optional[str]:
     if text is None:
         return None
-    # Xóa bỏ các chuỗi ký tự nhạy cảm dạng PII/Tokens ngay trên Hot-path
+
     text = re.sub(r"[\w\.-]+@[\w\.-]+", "[EMAIL]", text)
     text = re.sub(r"\b\d{5,}\b", "[NUM]", text)
     text = re.sub(r"[A-Za-z0-9_-]{40,}", "[TOKEN]", text)
@@ -30,10 +30,6 @@ def _sanitize_prompt_light(text: Optional[str]) -> Optional[str]:
 
 
 def init_tracing() -> None:
-    """Khởi tạo OpenTelemetry Tracer Provider tích hợp BatchSpanProcessor nhằm đẩy
-
-    toàn bộ tác vụ Network I/O xuất Trace dữ liệu chạy ẩn dưới nền.
-    """
     if not settings.TRACING_ENABLED or not OTEL_AVAILABLE:
         return
 
@@ -51,10 +47,6 @@ def init_tracing() -> None:
 
 @asynccontextmanager
 async def trace_task_span(task_id: Optional[str], name: str, attrs: Optional[Dict[str, Any]] = None):
-    """Async context manager bọc các bước của agent loop.
-
-    Tự động liên đới (Correlate) và duy trì cây phân cấp Span Cha-Con của OpenTelemetry.
-    """
     if OTEL_AVAILABLE and settings.TRACING_ENABLED:
         tracer = trace.get_tracer("sac.core_engine")
         with tracer.start_as_current_span(name) as span:
@@ -72,10 +64,6 @@ async def trace_task_span(task_id: Optional[str], name: str, attrs: Optional[Dic
 
 
 def inject_trace_context() -> Dict[str, str]:
-    """Gọi hàm này ở tầng API trước khi ném Task vào Message Queue.
-
-    Nó sẽ trả về một bộ dictionary chứa W3C 'traceparent' token.
-    """
     carrier = {}
     if OTEL_AVAILABLE and settings.TRACING_ENABLED:
         TraceContextTextMapPropagator().inject(carrier)
@@ -83,10 +71,6 @@ def inject_trace_context() -> Dict[str, str]:
 
 
 def extract_trace_context(carrier: Dict[str, str]) -> Optional[Any]:
-    """Gọi hàm này ở tầng Worker (Celery/ARQ) ngay khi vừa lôi Task ra khỏi Queue.
-
-    Nó giúp Worker bắt được Trace ID gốc ban đầu của API và nối tiếp dòng chảy log.
-    """
     if OTEL_AVAILABLE and settings.TRACING_ENABLED:
         return TraceContextTextMapPropagator().extract(carrier)
     return None

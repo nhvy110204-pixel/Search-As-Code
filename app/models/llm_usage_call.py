@@ -10,14 +10,6 @@ from .base import Base, UUIDMixin
 
 
 class LlmUsageCall(UUIDMixin, Base):
-    """Durable per-call LLM usage ledger row (DeepTutor usage-ledger parity).
-
-    One row per gateway-recorded LLM call (chat completions, streams,
-    embeddings) aggregated from a run's ``TokenUsageCollector`` at run end.
-    Only identifiers and numeric measurements are stored — never prompts,
-    responses, credentials, or endpoint URLs.
-    """
-
     __tablename__ = "llm_usage_calls"
 
     created_at: Mapped[datetime] = mapped_column(

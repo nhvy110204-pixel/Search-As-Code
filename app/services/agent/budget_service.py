@@ -1,10 +1,3 @@
-"""Per-task spend limits and per-user platform-key daily quotas.
-
-Phase 0.5: every write in this module can be executed off the event loop. The
-sync entry points stay for Celery/worker and script callers, the ``*_async``
-wrappers run the same logic in a worker thread with their own session so the
-FastAPI event loop is never blocked by a budget round trip.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -38,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_plan(user_id: UUID, db: Session | None = None):
-    """Gói tài khoản quyết định hạn mức; lỗi đọc DB thì dùng gói mặc định."""
     owns_session = db is None
     session = db if db is not None else SessionLocal()
     try:
@@ -63,7 +55,6 @@ def _apply_task_usage(
     cost_usd: float,
     count_step: bool,
 ) -> bool:
-    """Apply one usage record to the task row and report a budget overrun."""
     task = SACTaskRepository(db).get_for_update(task_id)
     if task is None or task.status != TaskStatus.RUNNING:
         raise HTTPException(status_code=429, detail="Task is no longer active")
@@ -92,13 +83,6 @@ def record_task_usage(
     *,
     count_step: bool = True,
 ) -> bool:
-    """Persist usage atomically; return whether the task budget was exceeded.
-
-    ``count_step`` keeps ``task.total_steps`` aligned with the number of
-    accounted LLM steps. It is only disabled for the residual flush that
-    happens when a stream is cancelled or fails, where the tokens belong to a
-    step that was already counted.
-    """
     db = SessionLocal()
     try:
         return _apply_task_usage(db, task_id, tokens, cost_usd, count_step)
@@ -116,8 +100,6 @@ async def record_task_usage_async(
     *,
     count_step: bool = True,
 ) -> bool:
-    """Async variant of :func:`record_task_usage` that never blocks the loop."""
-
     def _task(db: Session) -> bool:
         try:
             return _apply_task_usage(db, task_id, tokens, cost_usd, count_step)
@@ -133,7 +115,6 @@ async def record_task_usage_async(
 
 @service_boundary("Record Platform Daily Usage")
 def record_platform_daily_usage(user_id: UUID, tokens: int, cost_usd: float) -> bool:
-    """Atomically charge platform usage and report whether a daily quota was crossed."""
     redis = redis_cache_service.redis
     if redis is None:
         if settings.APP_ENV == "prod":
@@ -165,11 +146,6 @@ def record_platform_daily_usage(user_id: UUID, tokens: int, cost_usd: float) -> 
 async def record_platform_daily_usage_async(
     user_id: UUID, tokens: int, cost_usd: float
 ) -> bool:
-    """Async variant of :func:`record_platform_daily_usage`.
-
-    The Redis round trip and the plan lookup are both blocking, so the whole
-    body runs in a worker thread.
-    """
     return await asyncio.to_thread(
         record_platform_daily_usage, user_id, tokens, cost_usd
     )
@@ -177,7 +153,6 @@ async def record_platform_daily_usage_async(
 
 @service_boundary("Get Platform Daily Usage")
 def get_platform_daily_usage(user_id: UUID) -> tuple[int, float]:
-    """Token và chi phí đã dùng hôm nay với khóa nền tảng."""
     redis = redis_cache_service.redis
     if redis is None:
         return 0, 0.0
@@ -216,8 +191,6 @@ def mark_task_budget_exceeded(task_id: UUID, *, reason: str = "daily_platform_bu
 async def mark_task_budget_exceeded_async(
     task_id: UUID, *, reason: str = "daily_platform_budget"
 ) -> None:
-    """Async variant of :func:`mark_task_budget_exceeded`."""
-
     def _task(db: Session) -> None:
         try:
             _apply_budget_exceeded(db, task_id, reason)

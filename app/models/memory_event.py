@@ -15,11 +15,6 @@ if TYPE_CHECKING:
 
 
 class MemoryEvent(UUIDMixin, TimestampMixin, Base):
-    """L1 recent-activity stamp: one cheap row per user action (chat /
-    document-ready / preference change). No body text beyond a short
-    sanitized ``label``; recall renders these with a Python-computed
-    ``days_ago``. Rows are purged after the retention window by Celery beat.
-    """
     __tablename__ = "memory_events"
 
     user_id: Mapped[uuid.UUID] = mapped_column(

@@ -1,13 +1,3 @@
-"""User preferences service (SPEED_ACCURACY_PLAN slice H).
-
-The backend is the source of truth for the settings tabs: this service
-builds the ``GET /users/me/preferences`` payload from the live catalogs
-(model-callable tools + readiness gates, the command registry, and the
-mode registry) merged with the per-user toggles stored in
-``users.metadata_["preferences"]``, and validates/applies partial
-updates through :class:`UserRepository`.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -37,8 +27,6 @@ _MODE_LABELS = {
 
 
 class InvalidPreferencesError(ValueError):
-    """A preferences update carried ids outside the valid catalogs."""
-
     def __init__(
         self,
         *,
@@ -60,13 +48,11 @@ class InvalidPreferencesError(ValueError):
 
 
 def preferences_from_metadata(metadata_: Any) -> dict[str, Any]:
-    """Normalized preferences out of a ``users.metadata_`` mapping."""
     metadata = metadata_ if isinstance(metadata_, dict) else {}
     return normalize_user_preferences(metadata.get("preferences"))
 
 
 def preferences_from_user(user: Any) -> dict[str, Any]:
-    """Normalized preferences from a loaded user object (no DB read)."""
     return preferences_from_metadata(getattr(user, "metadata_", None))
 
 
@@ -86,13 +72,6 @@ def _dedupe_stripped(values: Any) -> list[str]:
 
 
 def validate_preferences_update(partial: dict[str, Any]) -> dict[str, Any]:
-    """Validate a partial update and return its normalized form.
-
-    ``disabled_tools`` must be a subset of ``MODEL_CALLABLE``;
-    ``disabled_commands`` a subset of the *available* command registry
-    ids (canonical ids, case-insensitive input). Raises
-    :class:`InvalidPreferencesError` carrying every offending id.
-    """
     normalized: dict[str, Any] = {}
     invalid_tools: list[str] = []
     invalid_commands: list[str] = []
@@ -138,12 +117,10 @@ def validate_preferences_update(partial: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_preferences_payload(preferences: dict[str, Any]) -> dict[str, Any]:
-    """Full GET/PUT response shape from normalized stored preferences."""
     prefs = normalize_user_preferences(preferences)
     disabled_tools = set(prefs["disabled_tools"])
     disabled_commands = set(prefs["disabled_commands"])
 
-    # Tools: every model-callable, gated by the readiness probes.
     readiness = readiness_flags()
     from app.services.agent.tools.catalog import build_default_registry
 
@@ -168,7 +145,6 @@ def build_preferences_payload(preferences: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    # Commands: the whole registry menu (available + beta-unavailable).
     catalog = list_commands()
     commands: list[dict[str, Any]] = []
     for entry in list(catalog.get("commands") or []) + list(catalog.get("unavailable") or []):
@@ -183,7 +159,6 @@ def build_preferences_payload(preferences: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    # Modes: registered/enabled ids available, the rest beta-locked.
     enabled_mode_ids = set(
         build_default_mode_registry(settings.AGENT_MODES_ENABLED).enabled_ids()
     )
@@ -209,33 +184,24 @@ def build_preferences_payload(preferences: dict[str, Any]) -> dict[str, Any]:
 
 
 class UserPreferencesService:
-    """Slice-H preferences: read the merged catalog view, write toggles."""
-
     def __init__(self, repository, uow=None):
         self.repo = repository
         self.uow = uow
 
     @service_boundary("Get User Preferences")
     def get_preferences_for_user(self, user) -> dict[str, Any]:
-        """Payload from an already-loaded user object (no extra DB read)."""
         return build_preferences_payload(preferences_from_user(user))
 
     @service_boundary("Get User Preferences")
     def get_preferences(self, user_id: UUID) -> dict[str, Any]:
         return build_preferences_payload(self.repo.get_user_preferences(user_id))
 
-    # No @service_boundary here: it wraps non-ValueError exceptions into
-    # RuntimeError, which would hide InvalidPreferencesError (a ValueError
-    # subclass) from the controller's 400 mapping.
     def update_preferences(self, user_id: UUID, partial: dict[str, Any]) -> dict[str, Any]:
-        """Validate, persist the merge, and return the fresh GET shape."""
         normalized = validate_preferences_update(partial)
         merged = self.repo.update_user_preferences(user_id, normalized)
         if merged is None:
             raise LookupError(f"User {user_id} not found")
-        # The session cache can serve a stale transient user (with the old
-        # metadata_) for up to its TTL; drop it like UserService.update
-        # does so the next turn reads the new preferences. Best-effort.
+
         try:
             from app.services.core.redis_service import redis_cache_service
 

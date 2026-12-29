@@ -15,16 +15,10 @@ from app.services.agent.runtime.db import run_db_task
 
 logger = logging.getLogger(__name__)
 
-# Phase 0.5: the Langfuse flush is fire-and-forget. The pending tasks are kept
-# in a module level set so they are not garbage collected before they finish -
-# a fire-and-forget task without a reference can be dropped silently, which
-# would lose the SDK operation spans.
+
 _PENDING_FLUSH_TASKS: set[asyncio.Task] = set()
 
-# Process-local registry of explicit clients, keyed by (public_key, host):
-# constructing a Langfuse client per stream churns the SDK's global client
-# registry, so each distinct configuration is built exactly once. Keys are
-# never logged; the dict holds client objects only.
+
 _LANGFUSE_CLIENTS: dict[tuple[str, str], Any] = {}
 
 
@@ -35,14 +29,6 @@ def get_langfuse_callback(
     project_id: Optional[uuid.UUID] = None,
     assistant_message_id: Optional[uuid.UUID] = None
 ) -> None:
-    """
-    Register the explicit Langfuse client for this process (Phase 4).
-
-    The langchain callback integration was removed together with the
-    legacy graph engine; observability now flows through the explicit
-    client here plus the TelemetryRecorder step spans, so this accessor
-    intentionally returns None (callers pass no langchain callbacks).
-    """
     if not settings.LANGFUSE_ENABLED:
         return None
 
@@ -55,8 +41,6 @@ def get_langfuse_callback(
         return None
 
     try:
-        # Phase 2b: explicit client only — never mutate os.environ (the
-        # process environment is shared with sandbox subprocess plumbing).
         client = Langfuse(
             public_key=settings.LANGFUSE_PUBLIC_KEY,
             secret_key=settings.LANGFUSE_SECRET_KEY,
@@ -70,7 +54,6 @@ def get_langfuse_callback(
 
 
 def _read_sdk_operations(session, task_id: uuid.UUID, turn_number: int) -> list[Dict[str, Any]]:
-    """Read the SDK operations of a turn (worker thread, plain data out)."""
     from sqlalchemy import select
 
     stmt = select(SDKOperation).where(
@@ -79,7 +62,7 @@ def _read_sdk_operations(session, task_id: uuid.UUID, turn_number: int) -> list[
     ).order_by(SDKOperation.created_at)
 
     operations = session.execute(stmt).scalars().all()
-    # Only plain data may leave the worker thread - no ORM instances.
+
     return [
         {
             "operation_type": op.operation_type,
@@ -104,12 +87,6 @@ def _emit_langfuse_span(
     output: Any,
     metadata: dict[str, Any],
 ):
-    """Create one Langfuse span across SDK versions.
-
-    Langfuse v4 removed ``client.span()`` in favour of
-    ``start_observation(as_type="span", trace_context={...})`` (trace ids
-    must be 32 hex chars, no dashes). Older builds keep ``client.span``.
-    """
     trace_id_hex = str(trace_id).replace("-", "")
     start_observation = getattr(client, "start_observation", None)
     if callable(start_observation):
@@ -149,7 +126,6 @@ def _push_operations_to_langfuse(
     turn_number: int,
     operations: list[Dict[str, Any]],
 ) -> None:
-    """Create the Langfuse spans for the operations and flush them."""
     langfuse_client = Langfuse(
         public_key=settings.LANGFUSE_PUBLIC_KEY,
         secret_key=settings.LANGFUSE_SECRET_KEY,
@@ -157,10 +133,8 @@ def _push_operations_to_langfuse(
     )
 
     for op in operations:
-        # Redact input parameters
         redacted_input = redact_sensitive_data(op["input_params"])
 
-        # Apply source snippet truncation if necessary
         if isinstance(redacted_input, dict):
             for k, v in redacted_input.items():
                 if isinstance(v, str):
@@ -168,7 +142,6 @@ def _push_operations_to_langfuse(
                         v, settings.TRACE_SOURCE_SNIPPET_MAX_CHARS
                     )
 
-        # Create span directly linked to the trace_id (task_id)
         op_created_at = op["created_at"] or datetime.now(timezone.utc)
         _emit_langfuse_span(
             langfuse_client,
@@ -185,12 +158,10 @@ def _push_operations_to_langfuse(
             },
         )
 
-    # Flush to send events immediately
     langfuse_client.flush()
 
 
 def _flush_sdk_operations_sync(task_id: uuid.UUID, turn_number: int) -> None:
-    """Blocking flush used when there is no running event loop."""
     db = SessionLocal()
     try:
         operations = _read_sdk_operations(db, task_id, turn_number)
@@ -205,7 +176,6 @@ def _flush_sdk_operations_sync(task_id: uuid.UUID, turn_number: int) -> None:
 
 
 async def _flush_sdk_operations_async(task_id: uuid.UUID, turn_number: int) -> None:
-    """Run the flush completely off the event loop."""
     try:
         operations = await run_db_task(
             _read_sdk_operations,
@@ -225,7 +195,6 @@ async def _flush_sdk_operations_async(task_id: uuid.UUID, turn_number: int) -> N
 
 
 def _on_flush_done(task: asyncio.Task) -> None:
-    """Release the task reference and report a failed flush."""
     _PENDING_FLUSH_TASKS.discard(task)
     if task.cancelled():
         return
@@ -236,15 +205,6 @@ def _on_flush_done(task: asyncio.Task) -> None:
 
 
 def flush_sdk_operations_to_langfuse(task_id: uuid.UUID, turn_number: int):
-    """
-    Query SDKOperation logs for a specific task and turn from the database,
-    redact sensitive data, and push them to Langfuse as spans.
-
-    Phase 0.5: the flush never blocks the caller. Inside a running event loop
-    the work is scheduled as a background task (with a short timeout and a
-    retained reference so no span is lost); outside an event loop the original
-    blocking behaviour is kept for scripts and workers.
-    """
     if not settings.LANGFUSE_ENABLED:
         return
 

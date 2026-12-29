@@ -1,5 +1,3 @@
-"""ModeRegistry: lazy registration of built-in modes, fail-closed lookup."""
-
 from __future__ import annotations
 
 import logging
@@ -98,13 +96,6 @@ def _normal_definition() -> ModeDefinition:
 
 
 def _chat_definition() -> ModeDefinition:
-    """Thường mode (free loop): one append-only conversation, no planner
-    or facet/citation stages. The model itself decides tool use per round
-    (a round without tool calls finishes the turn); mounted tools are
-    derived from the mount policy at run start and frozen for the turn
-    (ToolStep), so ``tools_used`` stays empty here by design — see
-    ``docs/normal-free-loop-pattern.md`` §3.
-    """
     return ModeDefinition(
         id=AgentMode.CHAT,
         display_name="Thường",
@@ -123,13 +114,6 @@ def _chat_definition() -> ModeDefinition:
 
 
 def _plan_definition() -> ModeDefinition:
-    """Plan mode: plan first, wait for the user's approval, then execute.
-
-    Same agent loop as NORMAL plus two things: the plan guidance in the
-    planner/reasoner prompt, and a pre-execution approval gate
-    (``approval_gates``) that holds the turn until the user reviews the
-    plan (Lát J of ``docs/plans/SPEED_ACCURACY_PLAN.md``).
-    """
     return ModeDefinition(
         id=AgentMode.PLAN,
         display_name="Plan",
@@ -171,8 +155,6 @@ def _plan_definition() -> ModeDefinition:
 
 
 class ModeRegistry:
-    """Registry of mode factories; unknown ids fail closed to NORMAL."""
-
     def __init__(self, enabled_modes: Iterable[str] | None = None) -> None:
         self._factories: dict[str, Callable[[], ModeDefinition]] = {}
         self._enabled: set[str] | None = (
@@ -187,7 +169,6 @@ class ModeRegistry:
         self._factories[key] = factory
 
     def get(self, mode_id: str | None) -> ModeDefinition:
-        """Resolve a mode; unknown/disabled ids fail closed to NORMAL."""
         key = str(mode_id or "normal").strip().lower()
         factory = self._factories.get(key)
         if factory is None:

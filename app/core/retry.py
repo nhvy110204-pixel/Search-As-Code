@@ -28,10 +28,6 @@ def retry_with_backoff(
         asyncio.CancelledError,
     )
 ):
-    """
-    Production-grade Async Retry Decorator with Exponential Backoff, Full Jitter, and Timeout.
-    Automatically respects is_retryable flag on RAGFlashException hierarchy.
-    """
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         async def wrapper(*args, **kwargs) -> Any:
@@ -60,7 +56,6 @@ def retry_with_backoff(
                     )
 
                 except retryable_exceptions as err:
-                    # Check custom is_retryable attribute if present on exception
                     if hasattr(err, "is_retryable") and not err.is_retryable:
                         logger.warning(
                             f"Exception flagged as non-retryable in {func.__name__}: {err}"
@@ -73,13 +68,11 @@ def retry_with_backoff(
                     )
 
                 if attempt < max_retries:
-                    # Calculate exponential backoff delay with full jitter
                     calculated_delay = min(max_delay, base_delay * (2 ** (attempt - 1)))
                     delay = random.uniform(0, calculated_delay) if jitter else calculated_delay
                     logger.info(f"Retrying {func.__name__} in {delay:.2f}s (attempt {attempt + 1}/{max_retries})...")
                     await asyncio.sleep(delay)
 
-            # All attempts exhausted
             logger.error(
                 f"Function {func.__name__} failed permanently after {max_retries} attempts. Last error: {last_exception}"
             )

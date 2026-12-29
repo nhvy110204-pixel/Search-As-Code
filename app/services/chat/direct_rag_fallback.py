@@ -1,5 +1,3 @@
-"""Direct RAG fallback orchestration for recoverable SaC failures."""
-
 import asyncio
 import logging
 import re
@@ -66,16 +64,10 @@ def _is_abstention_answer(answer: str) -> bool:
 
 
 def _retrieval_limit(execution_mode: str, is_fallback: bool) -> int:
-    """Fallbacks gather more sources; direct (non-fallback) calls keep one."""
     return 6 if is_fallback else 1
 
 
 def _lookup_document_names(session_factory, project_id) -> dict[str, str]:
-    """Resolve the document file names of a project (worker thread).
-
-    Phase 0.5: the session is opened and closed inside the worker thread so
-    no session ever crosses the thread boundary.
-    """
     if not project_id:
         return {}
     db_lookup = session_factory()
@@ -125,8 +117,6 @@ async def _translate_retrieval_query(query: str, project_id: str, keys: dict[str
 
 
 class DirectRAGFallbackService:
-    """Run the explicitly enabled, evidence-validated fallback path."""
-
     def __init__(self, chat_service: Any) -> None:
         self.chat = chat_service
 
@@ -190,8 +180,7 @@ class DirectRAGFallbackService:
         timings.set_execution_mode(execution_mode)
         try:
             response_language = detect_response_language(directive_text)
-            # Phase 0.5: the execution-mode write is blocking - run it in a
-            # worker thread so the event loop keeps serving other streams.
+
             await asyncio.to_thread(
                 self.chat._mark_execution_mode, prepared, execution_mode, fallback_reason
             )
@@ -202,7 +191,6 @@ class DirectRAGFallbackService:
             )
             event_id += 1
 
-            # 1. Direct Qdrant Search
             provider = EmbeddingManager.get_provider(async_mode=False)
             with timings.measure("simple_rag_query_embedding"):
                 query_vector = await asyncio.to_thread(provider.embed_text, directive_text)
@@ -252,16 +240,11 @@ class DirectRAGFallbackService:
                                 qdrant=qdrant_manager,
                                 collection_name=settings.QDRANT_COLLECTION_CHUNKS,
                             )
-                        # The original Vietnamese pass triggered translation because
-                        # it had no strong match. Do not blend its noisy top results
-                        # back into the translated ranking.
+
                         search_results = translated_results
                 except Exception:
                     logger.warning("Cross-language query expansion failed; keeping Vietnamese retrieval", exc_info=True)
 
-            # Query document file_name map via UnitOfWork
-            # Phase 0.5: the lookup runs in a worker thread with its own
-            # session so the event loop is not blocked by the query.
             doc_name_map = {}
             document_lookup_started = time.perf_counter()
             try:
@@ -318,8 +301,6 @@ class DirectRAGFallbackService:
                     project_id=str(project_id) if project_id else None,
                 )
                 if evidence_records:
-                    # Phase 0.5: validation touches the database, Qdrant and the
-                    # file system - run it in a worker thread.
                     validation_statuses, source_contents = await asyncio.to_thread(
                         evidence_service.validate_evidence_with_content,
                         evidence_records,
@@ -359,7 +340,6 @@ class DirectRAGFallbackService:
                     f"(Trang {evidence.page_number}):\n{content_value}"
                 )
 
-            # 2. Synthesize answer with LLM
             fb_parts = []
             first_delta_at = None
             usage_input_tokens = 0
@@ -405,12 +385,7 @@ class DirectRAGFallbackService:
                 first_token_recorded = False
                 usage_input_tokens = 0
                 usage_output_tokens = 0
-                # The pre-gateway path streamed via a raw LangChain client
-                # with no idle watchdog. The gateway now owns both timers
-                # (idle per chunk + total per attempt), so the fallback
-                # inherits the default idle watchdog instead of disabling
-                # it — otherwise a stalled provider could keep this branch
-                # alive until the attempt deadline.
+
                 gateway = get_llm_gateway()
                 prepared_call = gateway.prepare_call(
                     user_llm_config=personal_llm_config,
@@ -435,8 +410,7 @@ class DirectRAGFallbackService:
                                 usage_output_tokens,
                                 int(usage.get("output_tokens", 0) or 0),
                             )
-                        # Synthesis uses answer text only; reasoning deltas
-                        # are not part of the grounded fallback answer.
+
                         c_text = extract_text_content(
                             getattr(chunk, "delta_text", "") or ""
                         )
@@ -447,9 +421,7 @@ class DirectRAGFallbackService:
                             fb_parts.append(c_text)
                 finally:
                     timings.record("simple_rag_llm_generation", llm_started_at)
-                # Fallback chỉ phát delta sau khi câu trả lời đã được tổng hợp,
-                # nên thời điểm delta đầu tiên là lúc phát hành, không phải lúc
-                # LLM trả về token đầu tiên.
+
                 first_delta_at = time.perf_counter()
                 prompt_text = f"{sys_prompt}\n\n{human_text}"
             else:
@@ -474,8 +446,6 @@ class DirectRAGFallbackService:
                     )
                     event_id += 1
             else:
-                # Evidence can be authentic yet unrelated. Keep it out of the
-                # finished answer when synthesis abstains.
                 fallback_citations = []
                 fallback_evidence_records = []
             if "".join(fb_parts) != final_fb_text:
@@ -488,8 +458,6 @@ class DirectRAGFallbackService:
             fb_tps = round(fb_completion_tokens / (elapsed_fb or 1))
 
             with timings.measure("simple_rag_response_persistence"):
-                # Phase 0.5: the outcome write is blocking - run it in a worker
-                # thread so the event loop keeps serving other streams.
                 await asyncio.to_thread(
                     self.chat.outcome.mark_completed,
                     prepared,

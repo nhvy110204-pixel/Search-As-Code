@@ -1,5 +1,3 @@
-"""Tổng hợp mức sử dụng của người dùng để hiển thị trên giao diện (gói miễn phí)."""
-
 from __future__ import annotations
 
 import logging
@@ -39,8 +37,7 @@ class UsageService:
         personal = resolved.personal_config
 
         message_limit = plan.message_limit(bool(active_keys))
-        # Hạn mức tài liệu được áp theo từng dự án; đổi sang tổng số tài liệu tối đa của gói
-        # để "đã dùng / hạn mức" so sánh được với nhau.
+
         documents_limit = (
             None
             if plan.unlimited_documents or plan.unlimited_projects

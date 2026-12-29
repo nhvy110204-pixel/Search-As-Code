@@ -12,8 +12,6 @@ logger = logging.getLogger(__name__)
 
 
 class CitationManager:
-    """Build deterministic, public-safe citations from validated search hits."""
-
     @service_boundary("Build Search Citations")
     def build(self, hits: list[SearchHit]) -> dict[str, SourceRefResponse]:
         citations: dict[str, SourceRefResponse] = {}

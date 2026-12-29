@@ -10,7 +10,6 @@ logger = logging.getLogger(__name__)
 
 
 class CachedChatMessage:
-    """Rút gọn tin nhắn chat để lưu trữ/truy xuất bộ nhớ đệm (cache)."""
     def __init__(self, role: str, content: str):
         self._role = role
         self.content = content
@@ -47,7 +46,6 @@ class RedisCacheService:
         return f"chat_history:session:{session_id}"
 
     def get_cached_history(self, session_id: uuid.UUID) -> Optional[List[CachedChatMessage]]:
-        """Lấy lịch sử chat gần đây từ Redis, trả về None nếu không tìm thấy cache (miss) hoặc xảy ra lỗi."""
         if not self.redis:
             return None
         key = self._get_key(session_id)
@@ -65,7 +63,6 @@ class RedisCacheService:
         return None
 
     def set_cached_history(self, session_id: uuid.UUID, history: List[Any], ttl: int = 43200) -> None:
-        """Lưu lịch sử chat gần đây vào Redis với thời gian sống TTL (mặc định 12 giờ)."""
         if not self.redis:
             return
         key = self._get_key(session_id)
@@ -85,7 +82,6 @@ class RedisCacheService:
             logger.error(f"Lỗi không xác định trong quá trình lưu lịch sử vào cache (set_cached_history): {e}")
 
     def invalidate_history(self, session_id: uuid.UUID) -> None:
-        """Xóa bỏ/hủy lịch sử đã lưu trong cache cho một session."""
         if not self.redis:
             return
         key = self._get_key(session_id)
@@ -98,7 +94,6 @@ class RedisCacheService:
             logger.error(f"Lỗi không xác định trong quá trình hủy cache (invalidate_history): {e}")
 
     def publish_ingestion_event(self, project_id: str | uuid.UUID, event_data: dict) -> None:
-        """Phát sự kiện tiến trình Ingestion qua Redis Pub/Sub và lưu snapshot mới nhất."""
         if not self.redis:
             return
         try:
@@ -114,7 +109,6 @@ class RedisCacheService:
             logger.debug(f"Không thể publish ingestion event lên Redis: {e}")
 
     def get_ingestion_snapshot(self, task_id: str | uuid.UUID) -> Optional[dict]:
-        """Đọc snapshot tiến trình mới nhất từ Redis cache (sub-millisecond)."""
         if not self.redis:
             return None
         try:
@@ -127,7 +121,6 @@ class RedisCacheService:
         return None
 
     def get_pubsub(self):
-        """Khởi tạo PubSub listener từ Redis client."""
         if not self.redis:
             return None
         return self.redis.pubsub()

@@ -1,8 +1,3 @@
-"""Shared helpers for extracting/sanitizing model text content.
-
-Leaf module (no app imports) so both the chat presentation layer and the
-agent steps can use it without cross-service coupling.
-"""
 from __future__ import annotations
 
 import re
@@ -29,7 +24,6 @@ def extract_text_content(content: Any) -> str:
 
 
 def sanitize_user_facing_content(content: str) -> str:
-    """Remove explicitly tagged private reasoning from assistant output."""
     without_thinking = _THINK_BLOCK_PATTERN.sub("", content)
     return re.sub(
         r"</think\s*>", "", without_thinking, flags=re.IGNORECASE

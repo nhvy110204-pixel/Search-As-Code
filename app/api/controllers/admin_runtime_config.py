@@ -28,7 +28,6 @@ def get_runtime_config(
     _admin: User = Depends(require_admin),
     service: RuntimeConfigService = Depends(get_runtime_config_service),
 ) -> RuntimeConfigResponse:
-    """Lấy cấu hình runtime feature flags hiện tại (DB override + mặc định .env)."""
     return service.get_effective_config()
 
 
@@ -39,7 +38,6 @@ def update_runtime_config(
     admin_user: User = Depends(require_admin),
     service: RuntimeConfigService = Depends(get_runtime_config_service_write),
 ) -> RuntimeConfigResponse:
-    """Cập nhật hoặc reset về mặc định .env cho các runtime feature flags."""
     ip_address = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
     return service.update_config(

@@ -20,21 +20,21 @@ from app.services.agent.sandbox_slot_limiter import SandboxSlotLimiter
 
 logger = logging.getLogger(__name__)
 
-# Allowlist imports — chỉ các module này được phép trong model-generated code
+
 ALLOWED_IMPORTS = {
     "json", "re", "math", "datetime", "collections",
     "itertools", "functools", "pathlib", "typing",
-    "asyncio", "os", "app.sdk",  # only the public SDK package is importable
+    "asyncio", "os", "app.sdk",
 }
 
-# Blocked built-ins và call patterns — reject ngay nếu xuất hiện trong AST
+
 BLOCKED_CALLS = {
     "eval", "exec", "compile", "__import__",
-    "open",   # filesystem access phải qua STATE_DIR, không phải bare open()
+    "open",
     "breakpoint", "input", "getattr", "setattr", "vars", "globals", "locals", "dir",
 }
 
-# Blocked dangerous OS attributes/methods — ngăn chặn toàn bộ các lệnh can thiệp hệ điều hành
+
 BLOCKED_OS_ATTRIBUTES = {
     "system", "popen", "Popen", "spawn", "spawnl", "spawnv", "spawnlp", "spawnvp",
     "spawnle", "spawnve", "spawnlpe", "spawnvpe", "execl", "execv", "execle", "execve",
@@ -50,15 +50,10 @@ class ExecutionResult:
     stdout: str
     stderr: str
     returncode: int
-    # Phase 2 settlement reported by the runner:
-    # completed | timed_out | cancelled | killed | failed
+
     settlement: str = "completed"
 
 class ASTValidator(ast.NodeVisitor):
-    """
-    Validate model-generated code trước khi execute.
-    Chạy trên AST tree — không thể bị bypass bằng string tricks.
-    """
     def __init__(self):
         self.errors: List[str] = []
 
@@ -84,17 +79,16 @@ class ASTValidator(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
-        # Detect bare calls: eval(...), exec(...), open(...)
         if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALLS:
             self.errors.append(f"Blocked call: {node.func.id}()")
-        # Detect attribute calls: os.system(...), subprocess.run(...)
+
         if isinstance(node.func, ast.Attribute):
             full = f"{getattr(node.func.value, 'id', '?')}.{node.func.attr}"
             attr = node.func.attr
-            # Block dangerous OS and system operations
+
             if attr in BLOCKED_OS_ATTRIBUTES:
                 self.errors.append(f"Blocked call: {full}()")
-            # Block run and call specifically on subprocess-like prefix objects
+
             elif attr in {"run", "call"} and getattr(node.func.value, 'id', '?') in {"subprocess", "sp"}:
                 self.errors.append(f"Blocked call: {full}()")
         self.generic_visit(node)
@@ -110,12 +104,6 @@ class ASTValidator(ast.NodeVisitor):
         self.generic_visit(node)
 
 def validate_code(code: str) -> List[str]:
-    """
-    Parse và validate code bằng AST.
-    Trả về list errors — empty list = code hợp lệ.
-    Phải gọi TRƯỚC khi execute, không phải sau.
-    """
-    # Bọc tạm thời code vào hàm async để cho phép cú pháp 'await' ở mức top-level
     validation_code = "async def __validation_main():\n" + "\n".join("    " + line for line in code.splitlines())
     try:
         tree = ast.parse(validation_code)
@@ -126,9 +114,6 @@ def validate_code(code: str) -> List[str]:
     return validator.errors
 
 def to_posix_mount_path(path_str: str) -> str:
-    r"""
-    Convert Windows path (e.g. C:\path\to\dir) to POSIX-compatible format for Docker volume mount (e.g. /c/path/to/dir)
-    """
     path_str = os.path.abspath(path_str)
     match = re.match(r'^([a-zA-Z]):(.*)', path_str)
     if match:
@@ -147,24 +132,20 @@ def _classify_docker_error(returncode: int, stdout: str, stderr: str) -> Executi
         return ExecutionResult(stdout=stdout, stderr=f"DockerImageError: {stderr.strip()}", returncode=-3)
     if "permission denied" in stderr_lower:
         return ExecutionResult(stdout=stdout, stderr=f"DockerPermissionError: {stderr.strip()}", returncode=-3)
-    
+
     if returncode in {125, 126, 127}:
         return ExecutionResult(stdout=stdout, stderr=f"DockerEngineError: {stderr.strip()}", returncode=-3)
-        
+
     return ExecutionResult(stdout=stdout, stderr=stderr, returncode=returncode)
 
-# Phase 2: one shared httpx client per event loop for runner calls
-# (connection pooling; a client must never cross loops). Keyed by the loop
-# object itself — never by id(loop), whose value can be recycled after the
-# loop is garbage-collected and would resurrect a dead-loop client.
+
 _RUNNER_CLIENTS: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
 _PENDING_CANCEL_POSTS: set[asyncio.Task] = set()
 
 
 def _get_runner_http_client() -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
-    # Prune buckets of closed loops so the registry cannot grow unboundedly
-    # in long-lived test/dev processes with many short-lived loops.
+
     for stale_loop in [item for item in _RUNNER_CLIENTS if item.is_closed()]:
         _RUNNER_CLIENTS.pop(stale_loop, None)
     client = _RUNNER_CLIENTS.get(loop)
@@ -178,7 +159,6 @@ def _get_runner_http_client() -> httpx.AsyncClient:
 
 
 async def _post_runner_cancel(client: httpx.AsyncClient, task_id: str, headers: dict) -> None:
-    """POST /cancel/{task_id} — explicit kill fallback (Phase 2)."""
     try:
         runner_url = settings.SANDBOX_RUNNER_URL.rstrip("/")
         await client.post(
@@ -191,7 +171,6 @@ async def _post_runner_cancel(client: httpx.AsyncClient, task_id: str, headers: 
 
 
 def _is_cancel_requested(cancel_event: Any) -> bool:
-    """Accept asyncio.Event or CancellationController-like objects."""
     if cancel_event is None:
         return False
     flag = getattr(cancel_event, "is_cancelled", None)
@@ -222,30 +201,19 @@ class SandboxExecutor:
         turn_number: int = 1,
         cancel_event: Any = None,
     ) -> ExecutionResult:
-        """
-        Execute model-generated Python code trong sandbox.
-        AST validation chạy TRƯỚC subprocess — không bao giờ execute code chưa được validate.
-
-        Phase 2: ``cancel_event`` (asyncio.Event or CancellationController)
-        makes runner execution stop promptly — the in-flight HTTP request is
-        aborted and ``POST /cancel/{task_id}`` is fired as the explicit
-        fallback, and the sandbox slot is always released in ``finally``.
-        """
         if _is_cancel_requested(cancel_event):
             return ExecutionResult(
                 "", "Sandbox execution cancelled.", -4, settlement="cancelled"
             )
 
-        # Bước 1: AST validation — reject sớm, không tốn subprocess
         errors = validate_code(code)
         if errors:
             return ExecutionResult(
                 stdout="",
                 stderr="\n".join(errors),
-                returncode=2,  # 2 = validation failure (phân biệt với runtime error)
+                returncode=2,
             )
 
-        # Bước 2: Wrap code với SDK imports và state dir injection
         wrapped_code = self._wrap_with_sdk(code)
 
         if settings.SANDBOX_RUNTIME == "runner":
@@ -314,8 +282,6 @@ class SandboxExecutor:
                     if cancel_task is not None and not cancel_task.done():
                         cancel_task.cancel()
                 if cancel_task is not None and cancel_task in done and exec_task not in done:
-                    # Cancellation won: abort the HTTP call and explicitly
-                    # tell the runner to kill the process group.
                     exec_task.cancel()
                     cancel_post = asyncio.create_task(
                         _post_runner_cancel(client, self.task_id, headers)
@@ -346,9 +312,6 @@ class SandboxExecutor:
                     settlement=settlement,
                 )
             except asyncio.CancelledError:
-                # Outer task cancelled (ASGI disconnect/graceful abort): the
-                # HTTP request may still be open, so fire the explicit runner
-                # cancel endpoint and drop the in-flight request.
                 if exec_task is not None and not exec_task.done():
                     exec_task.cancel()
                 try:
@@ -366,8 +329,6 @@ class SandboxExecutor:
                 logger.exception("Sandbox runner request failed task_id=%s", self.task_id)
                 return ExecutionResult("", f"Sandbox runner unavailable: {type(exc).__name__}", -3, settlement="failed")
             finally:
-                # Shielded: the slot release must run even when the awaiting
-                # task was cancelled (the worker thread completes it).
                 try:
                     await asyncio.shield(
                         asyncio.to_thread(limiter.release, self.user_id, slot_id)
@@ -378,7 +339,6 @@ class SandboxExecutor:
                     logger.exception("Unable to release sandbox execution slot task_id=%s", self.task_id)
 
         if settings.SANDBOX_RUNTIME == "docker":
-            # Pre-flight check: Docker daemon online and runtime registration
             try:
                 proc_info = await asyncio.create_subprocess_exec(
                     "docker", "info", "--format", "{{json .Runtimes}}",
@@ -394,7 +354,7 @@ class SandboxExecutor:
                         stderr=f"DockerDaemonError: Cannot connect to the Docker daemon. Detail: {err_msg}",
                         returncode=-3
                     )
-                # Verify runtime if configured
+
                 if settings.SANDBOX_DOCKER_RUNTIME:
                     runtimes = {}
                     try:
@@ -420,7 +380,6 @@ class SandboxExecutor:
                     returncode=-3
                 )
 
-            # Write script to state_dir so it is accessible inside container mount
             script_filename = f"script_{uuid.uuid4().hex}.py"
             script_path = self.state_dir / script_filename
             try:
@@ -443,7 +402,7 @@ class SandboxExecutor:
                     "--cap-drop=ALL",
                     "--security-opt", "no-new-privileges:true",
                     "--pids-limit", "50",
-                    # Never bind-mount the backend root: it contains local .env secrets.
+
                     "-v", f"{app_source_posix}:/app:ro",
                     "-v", f"{state_dir_posix}:/workspace:rw,noexec",
                     "-v", f"{evidence_dir_posix}:/evidence:rw,noexec",
@@ -451,9 +410,7 @@ class SandboxExecutor:
                     "-e", "PYTHONPATH=/app",
                     "-e", "STATE_DIR=/workspace",
                     "-e", "SAC_EVIDENCE_DIR=/evidence",
-                    # Sandbox output is captured for the chat transcript. Keep SQL
-                    # echo disabled so Unicode query parameters cannot break the
-                    # container's output stream or flood the execution log.
+
                     "-e", "APP_DEBUG=false",
                     "-e", "PYTHONIOENCODING=utf-8:backslashreplace",
                     "-e", f"TASK_ID={self.task_id}",
@@ -469,8 +426,7 @@ class SandboxExecutor:
                 ])
 
                 logger.info(f"Running sandbox in Docker: docker {' '.join(docker_args)}")
-                
-                # Execute asynchronously
+
                 proc = await asyncio.create_subprocess_exec(
                     "docker", *docker_args,
                     stdout=asyncio.subprocess.PIPE,
@@ -484,7 +440,7 @@ class SandboxExecutor:
                     stdout_str = stdout_bytes.decode(errors="replace")
                     stderr_str = stderr_bytes.decode(errors="replace")
                     returncode = proc.returncode
-                    
+
                     return _classify_docker_error(returncode, stdout_str, stderr_str)
                 except asyncio.TimeoutError:
                     try:
@@ -503,7 +459,6 @@ class SandboxExecutor:
                     except Exception:
                         pass
         else:
-            # Write to temp file (Windows requires delete=False during write because subprocess needs to open it)
             fd, script_path = tempfile.mkstemp(suffix='.py', text=True)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -511,11 +466,6 @@ class SandboxExecutor:
 
                 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 
-                # Prefer the HTTP SDK client in the subprocess: importing the
-                # service-backed SDK pulls the whole LLM gateway chain
-                # (~10s on Windows) into every turn, while the API process
-                # is already warm. Falls back to in-process imports when a
-                # task token cannot be issued (missing ownership context).
                 sdk_env: dict[str, str] = {}
                 if self.user_id and self.project_id:
                     try:
@@ -550,9 +500,7 @@ class SandboxExecutor:
                         custom_env.update({
                             "PYTHONPATH": project_root,
                             "STATE_DIR": str(self.state_dir),
-                            # The subprocess is isolated from the API's debug
-                            # environment; SQL echo logs Vietnamese query values
-                            # and can fail on Windows' legacy console encoding.
+
                             "APP_DEBUG": "false",
                             "PYTHONIOENCODING": "utf-8:backslashreplace",
                             "PYTHONUTF8": "1",

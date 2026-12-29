@@ -19,10 +19,6 @@ if TYPE_CHECKING:
 
 
 class Project(AIEntityMixin, Base):
-    """
-    Knowledge workspace trung tâm cho mô hình NotebookLM-style.
-    Một user có nhiều project, và mỗi project gom nhiều document thành một knowledge scope.
-    """
     __tablename__ = "projects"
 
     owner_user_id: Mapped[uuid.UUID] = mapped_column(

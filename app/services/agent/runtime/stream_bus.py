@@ -1,22 +1,3 @@
-"""In-process StreamBus for native agent events (Phase 3).
-
-Publishers (the native loop) push ``AgentEvent``s with monotonically
-increasing ``seq``; consumers subscribe from a sequence number and receive a
-replay of the bounded in-memory history followed by live events. Replay is
-**in-process only** — same-process SSE reconnect resumes from this history
-via the chat stream registry, but it does not promise resume across
-processes (that would need durable storage, Phase 4).
-
-The bus is bound to the event loop of its subscribers: ``publish`` and
-``subscribe`` must be called from that loop's tasks (the native runner and
-the SSE consumer live on the same loop).
-
-Backpressure: subscriber queues are bounded. The loop emits a finite,
-small number of events per run (bounded by max_turns × steps plus the
-synthesis attempts), so a full queue means the consumer is wedged; the
-bus fails fast with ``RuntimeError`` instead of growing memory without
-limit while a slow consumer stalls.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -39,9 +20,6 @@ class AgentEvent:
 
 
 class StreamBus:
-    """No ``@service_boundary`` by design: high-frequency in-process plumbing
-    whose owning boundary is ``AgentLoopRunner.run``/``stream_events``."""
-
     def __init__(
         self,
         run_id: str,
@@ -65,7 +43,6 @@ class StreamBus:
         return self._seq
 
     def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> AgentEvent:
-        """Append one event and fan it out to live subscribers."""
         if self._closed:
             raise RuntimeError("StreamBus is closed")
         self._seq += 1
@@ -89,14 +66,8 @@ class StreamBus:
     async def subscribe(
         self, from_seq: int = 0
     ) -> AsyncIterator[AgentEvent]:
-        """Yield events with ``seq > from_seq``: history replay, then live.
-
-        Ends when the bus is closed and the queue is drained.
-        """
         queue: asyncio.Queue = asyncio.Queue(maxsize=self._max_subscriber_queue)
-        # Register before snapshotting history so no live event can slip
-        # between the replay and the live stream (single-loop, no awaits
-        # between these two steps).
+
         self._subscribers.add(queue)
         replay = [event for event in self._history if event.seq > from_seq]
         already_closed = self._closed
@@ -104,8 +75,6 @@ class StreamBus:
             for event in replay:
                 yield event
             if already_closed:
-                # Closed before we subscribed: the sentinel was already sent
-                # (to nobody), so return after the replay instead of hanging.
                 return
             while True:
                 item = await queue.get()
@@ -118,7 +87,6 @@ class StreamBus:
             self._subscribers.discard(queue)
 
     def mark_closed(self) -> None:
-        """Close the bus (idempotent): subscribers drain then stop."""
         if self._closed:
             return
         self._closed = True
@@ -126,9 +94,6 @@ class StreamBus:
             try:
                 queue.put_nowait(_CLOSED)
             except asyncio.QueueFull:
-                # Wedged consumer: drop the oldest queued event so the
-                # close sentinel still lands and the subscriber can drain
-                # and terminate instead of hanging forever.
                 try:
                     queue.get_nowait()
                 except asyncio.QueueEmpty:

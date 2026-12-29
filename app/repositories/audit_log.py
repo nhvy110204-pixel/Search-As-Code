@@ -21,7 +21,6 @@ class AuditLogRepository(BaseRepository[AuditLog, object, object]):
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> AuditLog:
-        """Create audit log entry directly with kwargs"""
         db_obj = AuditLog(
             user_id=user_id,
             project_id=project_id,
@@ -43,7 +42,6 @@ class AuditLogRepository(BaseRepository[AuditLog, object, object]):
         limit: int = 100,
         action: Optional[str] = None
     ):
-        """Get audit logs for a specific user"""
         filters = {"user_id": user_id}
         if action:
             filters["action"] = action
@@ -56,7 +54,6 @@ class AuditLogRepository(BaseRepository[AuditLog, object, object]):
         limit: int = 100,
         action: Optional[str] = None
     ):
-        """Get audit logs for a specific project"""
         filters = {"project_id": project_id}
         if action:
             filters["action"] = action

@@ -22,7 +22,6 @@ class IngestionTaskRepository(BaseRepository[IngestionTask, dict, dict]):
         chunking_strategy: str = "structural_markdown",
         embedding_model: str = "bge-small-en-v1.5"
     ) -> IngestionTask:
-
         task_data = {
             "document_id": document_id,
             "project_id": project_id,
@@ -48,13 +47,12 @@ class IngestionTaskRepository(BaseRepository[IngestionTask, dict, dict]):
         attempts: Optional[int] = None,
         progress_metadata: Optional[dict] = None
     ) -> None:
-
         status_val = status.value if hasattr(status, "value") else str(status)
         update_dict = {
             "status": status_val,
             "progress": progress,
         }
-        
+
         if started_at is not None:
             update_dict["started_at"] = started_at
         if completed_at is not None:
@@ -69,19 +67,17 @@ class IngestionTaskRepository(BaseRepository[IngestionTask, dict, dict]):
             update_dict["attempts"] = attempts
 
         if progress_metadata:
-            # Merge with existing metadata_
             current_task = self.get(task_id)
             if current_task:
                 merged_meta = dict(current_task.metadata_ or {})
                 merged_meta.update(progress_metadata)
                 update_dict["metadata_"] = merged_meta
-        
+
         stmt = update(IngestionTask).where(IngestionTask.id == task_id).values(**update_dict)
         self.db.execute(stmt)
         self.db.flush()
 
     def get_task_by_document(self, document_id: UUID) -> Optional[IngestionTask]:
-
         query = select(IngestionTask).where(
             IngestionTask.document_id == document_id,
             IngestionTask.is_deleted.is_(False)
@@ -89,7 +85,6 @@ class IngestionTaskRepository(BaseRepository[IngestionTask, dict, dict]):
         return self.db.execute(query).scalar_one_or_none()
 
     def increment_attempts(self, task_id: UUID) -> None:
-
         stmt = update(IngestionTask).where(IngestionTask.id == task_id).values(
             attempts=IngestionTask.attempts + 1
         )

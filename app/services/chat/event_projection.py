@@ -1,4 +1,3 @@
-"""Pure projection of session events to LangChain messages."""
 from __future__ import annotations
 
 import json
@@ -12,9 +11,7 @@ _CHECKPOINT_EVENT_TYPES = frozenset({
     "message.system",
 })
 
-#: Event types worth loading for projection. ``loop.model_request`` and
-#: friends are deliberately excluded: they are large/right-size telemetry
-#: the projector never reads.
+
 PROJECTOR_EVENT_TYPES = (
     "message.user",
     "message.assistant",
@@ -31,7 +28,6 @@ _SYNTHETIC_TOOL_STATUSES = frozenset({"ABORTED_BEFORE_DISPATCH", "TOOL_OUTCOME_U
 
 
 def project_event_messages(events: list[Any], branch_ids: list[str]) -> list[dict[str, str]] | None:
-    """Return None for incomplete/legacy logs so callers retain the current history."""
     by_id: dict[str, dict[str, str]] = {}
     for event in events:
         payload = event.payload or {}
@@ -51,7 +47,6 @@ def project_event_messages(events: list[Any], branch_ids: list[str]) -> list[dic
 
 
 def _event_fields(event: Any) -> tuple[str, dict[str, Any], Any]:
-    """(event_type, payload, seq) for dict events and ORM/namespace rows."""
     if isinstance(event, dict):
         return (
             str(event.get("event_type") or ""),
@@ -71,7 +66,6 @@ def _event_run_id(event: Any) -> str:
 
 
 def _projector_args(raw: Any) -> dict[str, Any]:
-    """Tool args in the same sanitised shape stored tool_records carry."""
     args: Any = raw
     if isinstance(args, str):
         try:
@@ -98,7 +92,6 @@ def _projector_wire_name(registry: Any, name: str) -> str:
 
 
 def _tool_result_text(payload: dict[str, Any], *, call_id: str, dispatched: bool) -> str:
-    """ToolMessage content for one projected call (4000-char legacy cap)."""
     text = ""
     for key in ("result_summary", "result", "content"):
         value = payload.get(key)
@@ -113,8 +106,6 @@ def _tool_result_text(payload: dict[str, Any], *, call_id: str, dispatched: bool
         if status in _SYNTHETIC_TOOL_STATUSES or payload.get("synthetic"):
             text = status or "TOOL_OUTCOME_UNKNOWN"
         elif not payload:
-            # No result event at all for this call: close it the way
-            # settlement does (dispatched -> unknown, else aborted).
             text = "TOOL_OUTCOME_UNKNOWN" if dispatched else "ABORTED_BEFORE_DISPATCH"
     return text[:4000]
 
@@ -126,25 +117,6 @@ def project_messages_from_events(
     native_supported: bool = True,
     branch_message_ids: list[Any] | None = None,
 ) -> list[Any]:
-    """Project session events to messages, anchored to the branch chain.
-
-    Ordering (phase B): ``seq`` is *recording* order, not conversation
-    order — an assistant can settle before its user event lands when
-    turns race. Messages are therefore ordered by the branch chain:
-
-    * when ``branch_message_ids`` is given (the cutover path, ids in
-      conversation order from the preparer), only messages in that list
-      are projected, in exactly that order; tool events attach via the
-      run of their assistant message (falling back to the next
-      assistant in seq order for run-less/backfilled events), and the
-      single most-covering ``history.checkpoint`` replaces
-      every message up to its ``covered_through_id`` and stands at the
-      head (later messages stay verbatim; when that id is outside the
-      selected window it also stands at the head, replacing nothing);
-    * otherwise messages are walked along ``parent_message_id`` payload
-      links (roots sorted by seq, children after their parent), with
-      messages lacking a parent falling back to seq order among roots.
-    """
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
     records: list[dict[str, Any]] = []
@@ -175,7 +147,6 @@ def project_messages_from_events(
         if not branch:
             return []
 
-    # --- message nodes (first event per message_id wins) -------------------
     nodes_by_id: dict[str, dict[str, Any]] = {}
     nodes: list[dict[str, Any]] = []
     for record in by_seq:
@@ -248,7 +219,6 @@ def project_messages_from_events(
     ordered_ids = {node["message_id"] for node in ordered}
     branch_index = {mid: idx for idx, mid in enumerate(branch or [])}
 
-    # --- tool calls: assign each call to its assistant ----------------------
     seq_rank = {id(r): idx for idx, r in enumerate(by_seq)}
     next_assistant_by_rank: list[str | None] = [None] * (len(by_seq) + 1)
     upcoming: str | None = None
@@ -298,7 +268,6 @@ def project_messages_from_events(
     for call_list in calls_by_assistant.values():
         call_list.sort(key=lambda c: (c.get("_sort_seq", 0), c.get("_pos", 0)))
 
-    # --- checkpoint events ---------------------------------------------------
     def _checkpoint_text(payload: dict[str, Any]) -> str:
         for key in ("content", "summary", "text"):
             value = payload.get(key)
@@ -382,7 +351,6 @@ def project_messages_from_events(
     for insert_at, text in checkpoint_blocks:
         checkpoints_at.setdefault(max(0, min(insert_at, len(ordered))), []).append(text)
 
-    # --- assemble -------------------------------------------------------------
     projected: list[Any] = []
 
     def _emit_checkpoints(index: int) -> None:

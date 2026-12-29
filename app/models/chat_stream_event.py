@@ -13,14 +13,6 @@ if TYPE_CHECKING:
 
 
 class ChatStreamEvent(AuditLogMixin, Base):
-    """Durable SSE event journal row for one chat stream run.
-
-    Every event pumped by ``ChatStreamService`` is persisted here keyed by
-    (run_id, seq) where ``seq`` is the SSE event id, so a reconnect can
-    replay missed events after a process restart or from another worker
-    (the in-memory ``StreamAttachment`` buffer is only the fast path).
-    """
-
     __tablename__ = "chat_stream_events"
 
     run_id: Mapped[uuid.UUID] = mapped_column(

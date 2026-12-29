@@ -1,12 +1,3 @@
-"""Shared LLM resolution for pipeline LLM tools (facet.plan/compose/verify).
-
-The route always comes from the current run config (``prepare_gateway_call``
-over ``ToolContext.gateway_config``) or a host-injected
-``prepared_call_factory(caller=...) -> (gateway, prepared)``. No tool ever
-switches to a platform key on its own (plan §11.1): a 429 surfaces as the
-usual LLMError, feature-unsupported fallbacks are handled by callers.
-"""
-
 from __future__ import annotations
 
 import logging

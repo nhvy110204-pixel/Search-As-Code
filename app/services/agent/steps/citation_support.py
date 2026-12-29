@@ -1,9 +1,3 @@
-"""Citation validation support for the citation-validator step.
-
-Canonical implementations of the deterministic citation helpers and the
-semantic entailment checker live here (Tier 5); the
-``citation_validator_node`` step in this package orchestrates them.
-"""
 from __future__ import annotations
 
 import json
@@ -29,7 +23,6 @@ _NUMBER_TOKEN_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def numbers_in_text(text: str) -> set[float]:
-    """All numeric literals in a text as normalized floats (30 == 30.0)."""
     tokens: set[float] = set()
     for raw in _NUMBER_TOKEN_PATTERN.findall(text or ""):
         try:
@@ -60,7 +53,6 @@ def _normalized_evidence_text(value: str) -> str:
 
 
 def _missing_requested_subparts(directive: str, answer: str) -> list[str]:
-    """Return explicit numbered/lettered request labels omitted in the answer."""
     requested = [
         (match.group(1) or match.group(2)).casefold()
         for match in _SUBPART_LABEL_PATTERN.finditer(directive or "")
@@ -87,7 +79,6 @@ def _subpart_blocks(text: str) -> list[tuple[str, str]]:
 
 
 def _incomplete_requested_subparts(directive: str, answer: str) -> list[str]:
-    """Catch answers that echo a label but never answer its requested distinction."""
     answer_by_label = dict(_subpart_blocks(answer))
     incomplete: list[str] = []
     sanction_question = re.compile(
@@ -130,7 +121,6 @@ def _incomplete_requested_subparts(directive: str, answer: str) -> list[str]:
 
 
 def _missing_answer_facets(directive: str, answer: str) -> list[str]:
-    """Catch unanswered details in natural-language compound questions."""
     question = _normalized_evidence_text(directive or "")
     body_lines: list[str] = []
     for line in (answer or "").splitlines():
@@ -274,7 +264,6 @@ def _missing_answer_facets(directive: str, answer: str) -> list[str]:
 
 
 def _empty_numbered_answer_items(answer: str) -> list[str]:
-    """Return numbered answer labels that contain no answer text."""
     return list(dict.fromkeys(
         match.group(1)
         for match in re.finditer(r"(?m)^\s*(\d{1,2})[.)]\s*$", answer or "")
@@ -282,7 +271,6 @@ def _empty_numbered_answer_items(answer: str) -> list[str]:
 
 
 def _citation_concept_mismatch(claim: str, source: str) -> bool:
-    """Reject a source that does not cover a claim's named concept."""
     claim_text = _normalized_evidence_text(claim)
     source_text = _normalized_evidence_text(source)
     sanctions_claim = re.search(
@@ -304,8 +292,6 @@ def _citation_concept_mismatch(claim: str, source: str) -> bool:
         )
         and not _SPECIFIC_SANCTION_PATTERN.search(source_text)
     ):
-        # Do not let a prohibited-conduct list stand in for named penalties,
-        # even when the same page also mentions disciplinary handling.
         return True
 
     requirements = (
@@ -345,7 +331,6 @@ def _citation_concept_mismatch(claim: str, source: str) -> bool:
 
 
 def _citation_article_mismatch(claim: str, source: str) -> bool:
-    """Reject article numbers that belong to adjacent, unrelated headings."""
     claim_text = _normalized_evidence_text(claim)
     source_text = _normalized_evidence_text(source)
     article_numbers = {
@@ -391,7 +376,6 @@ def _citation_article_mismatch(claim: str, source: str) -> bool:
 
 
 def _citation_page_mismatch(claim: str, source_page: int) -> bool:
-    """Reject a stated PDF page that differs from the cited evidence locator."""
     claim_text = _normalized_evidence_text(claim)
     stated_pages = {
         int(match.group(1))
@@ -401,7 +385,6 @@ def _citation_page_mismatch(claim: str, source_page: int) -> bool:
 
 
 def _citation_page_locator_supported(claim: str, source: str, source_page: int) -> bool:
-    """Accept a matching page-location claim when its cited excerpt shares the topic."""
     claim_text = _normalized_evidence_text(claim)
     source_text = _normalized_evidence_text(source)
     stated_pages = {
@@ -426,7 +409,6 @@ def _citation_page_locator_supported(claim: str, source: str, source_page: int) 
 
 
 def _article_section_supports_scoped_gap(claim: str, source: str) -> bool:
-    """Accept bounded completeness conclusions when the cited excerpt contains that whole article section."""
     claim_text = _normalized_evidence_text(claim)
     source_text = _normalized_evidence_text(source)
     article_numbers = {
@@ -461,8 +443,6 @@ def _article_section_supports_scoped_gap(claim: str, source: str) -> bool:
             if procedure_gap and re.search(
                 r"\b(?:trinh tu|thu tuc|tham quyen|khieu nai|to cao)\b", section
             ):
-                # Treat the article text as a complete unit only when another
-                # article heading or the end of the excerpt closes this section.
                 if sanction_gap and re.search(r"\bhinh thuc.{0,60}ky luat\b", section):
                     return True
                 if not sanction_gap:
@@ -484,7 +464,6 @@ _LEXICAL_STOP_WORDS = {
 
 
 def _strong_lexical_support(claim: str, source: str) -> bool:
-    """Avoid false negatives for a close paraphrase that repeats the source's distinctive wording."""
     claim_text = _normalized_evidence_text(claim)
     source_text = _normalized_evidence_text(source)
     if re.search(r"\b(?:khong|chua|not|no|never|without)\b", claim_text):
@@ -538,9 +517,7 @@ def _overall_status(
     return CitationValidationStatus.UNSUPPORTED
 
 
-
 def _citation_occurrences(answer: str) -> list[tuple[str, int, str]]:
-    """Return each citation occurrence with its own claim and per-marker index."""
     occurrences: list[tuple[str, int, str]] = []
     occurrence_counts: dict[str, int] = {}
     lines = (answer or "").splitlines()
@@ -553,8 +530,7 @@ def _citation_occurrences(answer: str) -> list[tuple[str, int, str]]:
         for boundary_match in re.finditer(r"[.!?]", answer[line_start:match.start()]):
             boundary_position = line_start + boundary_match.start()
             prefix = answer[line_start:boundary_position].strip()
-            # Keep Markdown numbered-list labels ("1. **Heading**") attached
-            # to the claim instead of treating the list number as a sentence.
+
             if boundary_match.group() == "." and re.fullmatch(r"\d+", prefix):
                 continue
             start = boundary_position + 1
@@ -595,7 +571,6 @@ def _citation_occurrences(answer: str) -> list[tuple[str, int, str]]:
 
 
 def _claims_by_marker(answer: str) -> dict[str, list[str]]:
-    """Associate each citation with only the sentence that precedes it."""
     claims: dict[str, list[str]] = {}
     for marker, _, claim in _citation_occurrences(answer):
         if claim:
@@ -604,7 +579,6 @@ def _claims_by_marker(answer: str) -> dict[str, list[str]]:
 
 
 def _section_heading_context(answer: str, position: int) -> str | None:
-    """Carry a numbered Markdown heading into its cited answer paragraph."""
     heading: str | None = None
     for line in answer[:position].splitlines():
         if re.match(r"^\s*(?:\d+[.)]|\([a-z0-9]{1,2}\))\s+", line, flags=re.I):
@@ -644,22 +618,16 @@ def _is_uncited_claim(piece: str) -> bool:
         return False
     if re.fullmatch(r"\*\*[^*]*\?\*\*\s*", piece.strip()):
         return False
-    # Structural labels are not factual claims: markdown headings and
-    # bold-only lead-in lines carry no citation by design (the factual
-    # sentences under them still require their own markers).
+
     stripped_piece = piece.strip()
     if stripped_piece.startswith("#"):
         return False
     if re.fullmatch(r"\*\*[^*]+\*\*:?\s*", stripped_piece):
         return False
-    # Pure arithmetic/equation lines ("150% x 22.000.000 = 33.000.000 dong")
-    # carry at most a couple of alphabetic tokens (operator words, units);
-    # the premises they combine are cited in the surrounding sentences.
+
     if len(re.findall(r"[^\W\d_]+", cleaned, flags=re.UNICODE)) <= 2:
         return False
     if _RETRIEVAL_SCOPE_PATTERN.search(_normalized_evidence_text(cleaned)):
-        # A qualified statement about what this retrieval pass returned is a
-        # scope note, not a claim that the full source document omits the rule.
         return False
     return len(cleaned.split()) >= 4
 
@@ -677,11 +645,6 @@ _SYNTHESIS_LEAD_INS = (
 
 
 def _is_synthesis_lead_in(piece: str) -> bool:
-    """True for sentences that restate/synthesise already-cited claims
-    ("The main difference is...", "Therefore...") rather than introducing
-    new factual claims. Only exempted by the caller when an earlier part
-    of the same draft already carries a citation marker; the LLM verifier
-    still judges entailment of the whole draft."""
     normalized = _normalized_evidence_text(piece.strip().lstrip("*#- "))
     return any(normalized.startswith(lead) for lead in _SYNTHESIS_LEAD_INS)
 
@@ -703,9 +666,6 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
             continue
 
         if stripped.startswith("#"):
-            # Heading line: structural label, never a factual claim. When a
-            # heading shares its line with the first factual sentence, only
-            # the remainder after the heading fragment is claim-checked.
             remainder_match = re.search(r"[.!?]\s+", stripped)
             if remainder_match:
                 lines[index] = stripped[remainder_match.end():]
@@ -742,22 +702,15 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
                 end += 1
             block_lines = lines[index:end + 1]
             if _CITATION_PATTERN.search("\n".join(block_lines)):
-                # Paragraph-level citation, mirroring the bullet-block rule:
-                # a marker anywhere in the paragraph covers its sentences
-                # for this deterministic pre-filter; the LLM verifier still
-                # judges entailment per claim.
                 seen_marker = True
                 index = end + 1
                 continue
         for line in block_lines:
             if _is_table_row(line):
-                # Table rows are atomic: a row carrying any citation is
-                # cited as a whole; sentence-splitting it would flag every
-                # pre-citation cell as an uncited claim.
                 if _CITATION_PATTERN.search(line) or _is_table_separator(line):
                     continue
                 if index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
-                    continue  # header row
+                    continue
                 row_text = line.strip().strip("|").replace("|", " ")
                 if _is_uncited_claim(row_text) and line.strip() not in uncited:
                     uncited.append(line.strip())
@@ -776,13 +729,6 @@ def _uncited_factual_sentences(answer: str) -> list[str]:
 
 
 def is_fragmented_answer(answer: str) -> bool:
-    """True when filtering left only a dangling numbered fragment.
-
-    After unverified sentences are removed, the surviving text can be a
-    lone item such as ``2. **Các thông tin khác**: … [1].`` whose first
-    item was cut. Emitting that as the final answer is worse than the
-    safe refusal: it looks broken and does not address the question.
-    """
     for line in (answer or "").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -793,7 +739,6 @@ def is_fragmented_answer(answer: str) -> bool:
 
 
 def _split_table_row(line: str) -> list[str]:
-    """Split a Markdown table row into its raw cell texts (outer pipes dropped)."""
     stripped = line.strip()
     parts = re.split(r"(?<!\\)\|", stripped)
     if parts and not parts[0].strip():
@@ -804,8 +749,6 @@ def _split_table_row(line: str) -> list[str]:
 
 
 def _cell_matches_source(cell_text: str, source: str) -> bool:
-    """Deterministic per-cell support: strong lexical overlap, or every
-    number in the cell appears in the excerpt with shared wording."""
     if _strong_lexical_support(cell_text, source):
         return True
     cell_numbers = numbers_in_text(cell_text)
@@ -826,14 +769,6 @@ def _rescue_table_row_cells(
     invalid_markers: set[str],
     marker_sources: Mapping[str, str] | None,
 ) -> str | None:
-    """Per-cell rescue for a rejected table row.
-
-    Keeps cells the excerpt deterministically supports, replaces the rest
-    with ``—`` (same column count), and drops the row entirely when no data
-    cell is supported. Cells carrying an invalid marker never survive, so
-    the invalid marker disappears from the output. Returns None when the
-    row cannot be rescued.
-    """
     if not marker_sources:
         return None
     sources = [
@@ -852,7 +787,6 @@ def _rescue_table_row_cells(
             continue
         text_without_markers = _CITATION_PATTERN.sub("", cell).strip()
         if not text_without_markers:
-            # Empty cell or a marker-only source cell: preserve as-is.
             rescued_cells.append(cell.strip())
             continue
         if any(_cell_matches_source(text_without_markers, source) for source in sources):
@@ -931,17 +865,11 @@ def _remove_unverified_sentences(
             else:
                 bullet_shared_citation_lines.update(range(block_start, block_end + 1))
         elif len(block_markers) > 1:
-            # In a multi-bullet block with mixed citations, keep lines that aren't explicitly unsupported
             for b_idx in range(block_start, block_end + 1):
                 if b_idx not in unsupported_lines:
                     bullet_shared_citation_lines.add(b_idx)
         index = block_end + 1
 
-    # Markdown table rows are atomic: sentence-splitting a row keeps only
-    # the fragment containing the citation marker and destroys the row
-    # (observed live: all cells before the last period were dropped).
-    # Keep a data row whole when it carries a supported citation; keep the
-    # header/separator of a block only when at least one data row survives.
     supported_by_line: set[int] = set()
     for (marker, occurrence_index), cited_line in citation_line_by_occurrence.items():
         if marker in invalid_markers or (marker, occurrence_index) in occurrence_keys:
@@ -969,8 +897,7 @@ def _remove_unverified_sentences(
         data_rows = [
             i for i in block if i != header_idx and i not in separator_idxs
         ]
-        # Whole-row support first; otherwise try to rescue the individual
-        # cells the excerpt supports (a row is many facts, not one).
+
         for i in data_rows:
             if i in supported_by_line:
                 table_keep_lines.add(i)
@@ -1031,8 +958,7 @@ def _remove_unverified_sentences(
         if not orphan_heading:
             cleaned_lines.append(line)
     cleaned = "\n".join(cleaned_lines).strip()
-    # A dangling fragment (starts at item 2+) is not a usable answer: return
-    # empty so callers fall through to the safe-refusal path.
+
     return "" if is_fragmented_answer(cleaned) else cleaned
 
 
@@ -1081,7 +1007,6 @@ async def _semantically_unsupported_markers(
     physically_supported_markers: set[str],
     config: RunnableConfig | None,
 ) -> tuple[set[str], list[tuple[str, int, str]]]:
-    """Return globally invalid markers and individually unsupported claim uses."""
     source_blocks: list[str] = []
     marker_to_source: dict[str, str] = {}
     marker_to_page: dict[str, int] = {}
@@ -1150,8 +1075,6 @@ async def _semantically_unsupported_markers(
             )
         }
 
-    # The deterministic concept check also protects direct graph invocations
-    # where no model configuration is supplied.
     if config is None:
         return missing_content | globally_unsupported(unsupported_occurrences), unsupported_occurrences
 
@@ -1217,7 +1140,5 @@ async def _semantically_unsupported_markers(
             "Citation entailment check failed; keeping physically validated sources",
             extra={"error_type": type(exc).__name__},
         )
-        # Source identity, ownership, digest, and page locator have already been
-        # validated. A malformed verifier response must not turn a partial answer
-        # into a blanket refusal; the finalizer still receives only supplied excerpts.
+
         return missing_content | globally_unsupported(unsupported_occurrences), unsupported_occurrences

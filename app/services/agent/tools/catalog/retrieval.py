@@ -1,5 +1,3 @@
-"""Retrieval tools wrapping the SDK low-level functions (one source of truth)."""
-
 from __future__ import annotations
 
 import logging
@@ -23,8 +21,7 @@ class RetrievalQueryArgs(BaseModel):
     source: str = Field(default="index", description="Retrieval source index; keep the default unless you know a specialised index.")
     limit: int = Field(default=10, ge=1, le=100, description="Maximum hits to return (1-100).")
     filters: dict[str, Any] | None = Field(default=None, description="Optional typed filters (document_id, asset_type, page_number); project scope is always forced server-side.")
-    # Accepted for schema compatibility but ALWAYS replaced by the project
-    # from ToolContext at execution time (server-side scope, plan §3.1).
+
     project_id: str | None = None
 
 

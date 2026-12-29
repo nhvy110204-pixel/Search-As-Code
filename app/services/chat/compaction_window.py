@@ -1,4 +1,3 @@
-"""Compaction window selection, extractive summary, and message metadata helpers."""
 from __future__ import annotations
 
 import re
@@ -15,17 +14,6 @@ _CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
 
 
 class ContextCompactor:
-    """Cross-run history compaction.
-
-    The synchronous path is deterministic (extractive): older messages are
-    compressed to their first lines with any citation markers preserved,
-    and the full validated ``citation_evidence`` metadata stays attached
-    in ``history_context`` so the finalizer can still revalidate
-    follow-ups that rewrite a previous answer. Recent messages stay
-    verbatim. The async path additionally tries an LLM structured
-    checkpoint and falls back to this extractive block on any failure.
-    """
-
     HEADER_EXTRACTIVE = (
         "[Compacted earlier conversation — extractive summary, oldest first; "
         "citation markers/metadata are preserved for revalidation.]"
@@ -75,11 +63,6 @@ class ContextCompactor:
 def select_forced_compaction_window(
     usable_history: list[ChatMessage],
 ) -> tuple[list[ChatMessage], list[ChatMessage]]:
-    """Forced split (manual ``/compact`` / overflow recovery).
-
-    Always keeps the newest completed user+assistant pair verbatim (or
-    the single newest message) and compacts everything older.
-    """
     if not usable_history:
         return [], []
     if (
@@ -95,11 +78,6 @@ def select_compaction_window(
     usable_history: list[ChatMessage],
     current_message: str,
 ) -> tuple[list[ChatMessage], list[ChatMessage]]:
-    """Split history into (recent verbatim window, older span).
-
-    Guarantees the single newest user+assistant pair is ALWAYS retained
-    verbatim, even if it alone exceeds the budget.
-    """
     reserve = min(
         ContextCompactor.MAX_COMPACTED_CHARS,
         max(1000, settings.CHAT_HISTORY_MAX_CHARS // 5),
@@ -127,7 +105,6 @@ def select_compaction_window(
 
 
 def tool_records_metadata(message: ChatMessage) -> list[dict[str, Any]]:
-    """FREE_LOOP tool history stored on the assistant message."""
     if message.role != MessageRole.ASSISTANT:
         return []
     metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
@@ -155,7 +132,6 @@ def tool_records_metadata(message: ChatMessage) -> list[dict[str, Any]]:
 
 
 def tool_order_metadata(message: ChatMessage) -> list[str]:
-    """Frozen wire-name order stored on the assistant message."""
     if message.role != MessageRole.ASSISTANT:
         return []
     metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
@@ -172,7 +148,6 @@ def tool_order_metadata(message: ChatMessage) -> list[str]:
 
 
 def validated_citation_metadata(message: ChatMessage) -> list[dict[str, Any]]:
-    """Validated EvidenceRecord entries attached to an assistant message."""
     if message.role != MessageRole.ASSISTANT:
         return []
     metadata = message.metadata_ if isinstance(message.metadata_, dict) else {}
@@ -190,7 +165,6 @@ def validated_citation_metadata(message: ChatMessage) -> list[dict[str, Any]]:
 
 
 def with_tool_metadata(entry: dict[str, Any], message: ChatMessage) -> dict[str, Any]:
-    """Attach FREE_LOOP ``tool_records``/``tool_order`` when stored."""
     tool_records = tool_records_metadata(message)
     if tool_records:
         entry["tool_records"] = tool_records

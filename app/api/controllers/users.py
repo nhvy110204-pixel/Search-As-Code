@@ -27,25 +27,21 @@ router = APIRouter(prefix="/users", tags=["users"])
 
 
 def get_user_service(db: Session = Depends(get_db)):
-    """Dependency that yields a `UserService` within a UnitOfWork transaction."""
     with UnitOfWork(db) as uow:
         yield UserService(repository=uow.users, uow=uow)
 
 
 def get_user_service_readonly(db: Session = Depends(get_db)):
-    """Dependency that yields a `UserService` within a read-only UnitOfWork."""
     with UnitOfWork(db, read_only=True) as uow:
         yield UserService(repository=uow.users, uow=uow)
 
 
 def get_preferences_service(db: Session = Depends(get_db)):
-    """Dependency that yields a slice-H `UserPreferencesService` (writable)."""
     with UnitOfWork(db) as uow:
         yield UserPreferencesService(repository=uow.users, uow=uow)
 
 
 def get_preferences_service_readonly(db: Session = Depends(get_db)):
-    """Dependency that yields a slice-H `UserPreferencesService` (read-only)."""
     with UnitOfWork(db, read_only=True) as uow:
         yield UserPreferencesService(repository=uow.users, uow=uow)
 
@@ -67,7 +63,6 @@ def get_me_preferences(
     current_user: User = Depends(get_current_user),
     service: UserPreferencesService = Depends(get_preferences_service_readonly),
 ):
-    """Slice H: catalog (tools/commands/modes) merged with this user's toggles."""
     return service.get_preferences_for_user(current_user)
 
 
@@ -77,10 +72,7 @@ def update_me_preferences(
     current_user: User = Depends(get_current_user),
     service: UserPreferencesService = Depends(get_preferences_service),
 ):
-    """Slice H: persist a partial preferences update; returns the GET shape."""
     try:
-        # Validate at the HTTP edge so bad ids map to 400 (the service
-        # re-validates defensively; the normalized form is idempotent).
         normalized = validate_preferences_update(
             payload.model_dump(exclude_unset=True)
         )

@@ -19,7 +19,6 @@ async def summary_handler(
     project_id: UUID,
     pipeline_state
 ) -> Dict[str, Any]:
-
     document = uow.documents.get(document_id)
 
     if not document:
@@ -37,8 +36,6 @@ async def summary_handler(
         "parser_signature": parser_metadata.get("parser_signature"),
     }
 
-    # Phase 1: no hard-coded proxy check — the shared resolver decides
-    # whether a platform/BYOK route is configured at all.
     route = resolve_llm_route()
     if not route.api_key:
         logger.warning("Summary generation skipped because no LLM route is configured")
@@ -57,7 +54,7 @@ async def summary_handler(
 
     try:
         content = document.markdown_content
-        max_chars = 10000  # Approx 4000 tokens
+        max_chars = 10000
         if len(content) > max_chars:
             content = content[:max_chars] + "..."
 
@@ -103,7 +100,6 @@ async def summary_handler(
         logger.info(f"Generated summary for document {document_id}")
 
     except LLMError as exc:
-        # Structured gateway failures: never leak provider details downstream.
         logger.error(
             "Document summary generation failed code=%s",
             exc.code.value,

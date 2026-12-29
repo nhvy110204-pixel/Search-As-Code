@@ -1,18 +1,3 @@
-"""Celery tasks for the session event log lifecycle (beat-driven).
-
-- ``backfill_session_events_task`` (hourly): synthesise missing events from
-  ``chat_messages`` via the canonical ``backfill_one_session`` logic.
-- ``archive_cold_session_events_task`` (daily): export idle sessions to
-  sha256-verified cold archives, then stub their hot payloads.
-- ``purge_session_event_payloads_task`` (daily, offset from archive):
-  strip heavy payloads past retention; delete rows only for soft-deleted
-  sessions past retention.
-
-All heavy lifting lives in ``app/services/chat/session_event_lifecycle.py``
-(also used by the retention CLI — one source of truth). Per-session
-failures are counted in the returned stats and never stop the batch;
-global failures roll back and propagate typed (DatabaseTask session scope).
-"""
 import logging
 
 from app.config.settings import settings

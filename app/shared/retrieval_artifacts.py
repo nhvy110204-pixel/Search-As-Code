@@ -18,7 +18,6 @@ _last_sequence = 0
 
 
 def _next_sequence() -> int:
-    """Return a process-wide monotonic sequence even on coarse Windows clocks."""
     global _last_sequence
     with _sequence_lock:
         _last_sequence = max(time.monotonic_ns(), _last_sequence + 1)
@@ -26,7 +25,7 @@ def _next_sequence() -> int:
 
 
 class RetrievalArtifactWriteError(RuntimeError):
-    """Raised when a retrieval result cannot be persisted for graph validation."""
+    pass
 
 
 def begin_retrieval_artifact(
@@ -34,7 +33,6 @@ def begin_retrieval_artifact(
     run_id: str,
     turn_id: int,
 ) -> tuple[Path, dict[str, Any]]:
-    # Monotonic time preserves call order if the wall clock is adjusted during a turn.
     sequence = _next_sequence()
     retrieval_id = str(uuid.uuid4())
     artifact = {
@@ -95,11 +93,6 @@ def fail_retrieval_artifact(
 def write_retrieval_artifact(path: Path, artifact: dict[str, Any]) -> None:
     temporary_path: Path | None = None
     try:
-        # This trusted SDK writer runs inside the same process as generated code.
-        # The sandbox patches Path.is_dir() to block reads outside STATE_DIR, so
-        # Path.mkdir(exist_ok=True) would invoke that guard when the separately
-        # mounted evidence directory already exists. Use the OS primitive here;
-        # generated code still cannot inspect this private directory.
         os.makedirs(os.fspath(path.parent), exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",

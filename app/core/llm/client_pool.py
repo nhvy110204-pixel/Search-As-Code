@@ -1,15 +1,3 @@
-"""Event-loop-local LRU pool of ``AsyncOpenAI`` clients (Phase 1).
-
-An ``AsyncOpenAI`` client is bound to the event loop that created it, so the
-pool key is ``(loop_id, provider, base_url, key_fingerprint, timeout_profile)``
-and buckets are kept per loop object: a client created on one loop is never
-handed out on another. Evicted clients (and every client on shutdown) are
-closed with ``aclose()``.
-
-The SDK-level retry is disabled (``max_retries=0``): retry/backoff/rotation
-policy lives in the gateway (``retry.py``), which needs to observe each
-failure itself.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -39,7 +27,6 @@ def timeout_for_profile(profile: str) -> float:
 
 
 def pool_key_for(route: LLMRouteConfig) -> tuple[Any, ...]:
-    """The documented LRU key for a route on the running loop."""
     try:
         loop_id = id(asyncio.get_running_loop())
     except RuntimeError:
@@ -73,8 +60,6 @@ async def _aclose_client(client: Any) -> None:
 
 
 class AsyncClientPool:
-    """LRU pool, partitioned by event loop object."""
-
     def __init__(
         self,
         maxsize: int | None = None,
@@ -105,7 +90,6 @@ class AsyncClientPool:
         )
 
     async def get(self, route: LLMRouteConfig) -> Any:
-        """Return the pooled client for ``route`` on the running loop."""
         loop = asyncio.get_running_loop()
         key = pool_key_for(route)
         evicted: list[Any] = []
@@ -128,7 +112,6 @@ class AsyncClientPool:
         return client
 
     def peek(self, route: LLMRouteConfig) -> Any | None:
-        """Return the pooled client without creating one (tests/introspection)."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -144,7 +127,6 @@ class AsyncClientPool:
             return sum(len(bucket) for bucket in self._by_loop.values())
 
     async def close_all(self, loop: Any | None = None) -> None:
-        """Close every pooled client (optionally only one loop's bucket)."""
         with self._lock:
             if loop is not None:
                 buckets = [self._by_loop.pop(loop, OrderedDict())]
@@ -173,7 +155,6 @@ def get_default_client_pool() -> AsyncClientPool:
 
 
 async def close_default_client_pool() -> None:
-    """FastAPI shutdown hook: close every pooled client on every loop."""
     pool = _default_pool
     if pool is not None:
         await pool.close_all()

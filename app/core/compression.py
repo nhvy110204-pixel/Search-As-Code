@@ -7,7 +7,7 @@ logger = logging.getLogger(__name__)
 def compress_data(data: bytes, compression_level: int = 6) -> bytes:
     if not data:
         return data
-    
+
     try:
         compressed = gzip.compress(data, compresslevel=compression_level)
         logger.debug(f"Compressed {len(data)} bytes to {len(compressed)} bytes (ratio: {len(compressed)/len(data):.2%})")
@@ -20,7 +20,7 @@ def compress_data(data: bytes, compression_level: int = 6) -> bytes:
 def decompress_data(data: bytes) -> bytes:
     if not data:
         return data
-    
+
     try:
         decompressed = gzip.decompress(data)
         logger.debug(f"Decompressed {len(data)} bytes to {len(decompressed)} bytes")

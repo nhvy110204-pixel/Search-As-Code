@@ -1,21 +1,3 @@
-"""TelemetryRecorder — unified Trace/Span recording (Phase 2b).
-
-Stable interface for Phase 3's native loop:
-
-* ``start_trace`` / ``record_span`` / ``finish_trace`` — async, DB-backed via
-  ``run_db_task`` (own session in a worker thread, plain dicts across the
-  thread boundary, never blocks the event loop);
-* ``schedule_*`` fire-and-forget variants for hot paths (kept alive by a
-  module-level pending-task set, failures logged + metered, never raised);
-* ``record_timing_spans`` — converts ``ChatStageTimings`` stage durations
-  into spans and mirrors them to OpenTelemetry (``trace_task_span``);
-* Langfuse export through an **explicit** client (no ``os.environ``
-  mutation) with ``redact_sensitive_data`` + snippet truncation applied to
-  every payload before it leaves the process.
-
-In the test environment DB persistence is disabled by default (tests that
-exercise persistence inject a session factory + ``enabled=True``).
-"""
 from __future__ import annotations
 
 import asyncio
@@ -47,13 +29,11 @@ from app.services.agent.runtime.db import run_db_task
 
 logger = logging.getLogger(__name__)
 
-# Fire-and-forget telemetry tasks keep a strong reference until done.
+
 _PENDING_TELEMETRY_TASKS: set[asyncio.Task] = set()
 
 
 def _sanitize(value: Any) -> Any:
-    """Redact secrets and truncate long strings in telemetry payloads."""
-
     def _walk(item: Any) -> Any:
         if isinstance(item, str):
             return truncate_source_snippets(
@@ -65,8 +45,6 @@ def _sanitize(value: Any) -> Any:
             return [_walk(element) for element in item]
         return item
 
-    # redact_sensitive_data handles well-known secret fields/patterns first,
-    # then the recursive walk catches key-shaped strings anywhere else.
     return _walk(redact_sensitive_data(value))
 
 
@@ -143,8 +121,6 @@ def _finish_trace(session, trace_id: str, output: Any, status: str) -> None:
 
 
 class TelemetryRecorder:
-    """Async Trace/Span recorder (DB + Langfuse + OTel mirror)."""
-
     def __init__(
         self,
         *,
@@ -167,7 +143,6 @@ class TelemetryRecorder:
     def enabled(self) -> bool:
         return self._enabled
 
-    # -- Langfuse (explicit client, no environment mutation) ------------------
     def _client(self):
         if self._langfuse_resolved:
             return self._langfuse_client
@@ -211,7 +186,6 @@ class TelemetryRecorder:
             logger.debug("Langfuse telemetry span push failed", exc_info=True)
             SAC_TELEMETRY_ERRORS_TOTAL.labels(operation="telemetry_langfuse").inc()
 
-    # -- DB-backed API ---------------------------------------------------------
     @service_boundary("Telemetry Start Trace")
     async def start_trace(
         self,
@@ -272,7 +246,7 @@ class TelemetryRecorder:
                 operation="telemetry.record_span",
                 session_factory=self._session_factory,
             )
-        # Langfuse export always runs off the event loop.
+
         await asyncio.to_thread(self._push_span_to_langfuse, payload)
 
     @service_boundary("Telemetry Finish Trace")
@@ -301,7 +275,6 @@ class TelemetryRecorder:
         parent_span_id: uuid.UUID | None = None,
         input: Any = None,
     ) -> AsyncIterator[SpanRecord]:
-        """Record one span around a block; mirrors to OTel when enabled."""
         span = SpanRecord(
             name=name,
             span_type=span_type,
@@ -327,7 +300,6 @@ class TelemetryRecorder:
     async def record_timing_spans(
         self, trace_id: uuid.UUID, stage_timings_ms: dict[str, float]
     ) -> None:
-        """Turn ChatStageTimings durations into spans (single hook point)."""
         now = datetime.now(timezone.utc)
         for stage, duration_ms in (stage_timings_ms or {}).items():
             span = SpanRecord(
@@ -340,13 +312,10 @@ class TelemetryRecorder:
             )
             await self.record_span(trace_id, span)
 
-    # -- fire-and-forget scheduling (hot paths) ---------------------------------
     def _schedule(self, coro) -> None:
         try:
             task = asyncio.ensure_future(coro)
         except RuntimeError:
-            # No running loop (sync caller): run the DB write in a thread is
-            # not possible for coroutines; telemetry is best-effort here.
             coro.close()
             return
         _PENDING_TELEMETRY_TASKS.add(task)
@@ -395,7 +364,6 @@ def get_telemetry_recorder() -> TelemetryRecorder:
 
 
 async def close_telemetry_recorder() -> None:
-    """Wait briefly for pending fire-and-forget writes on shutdown."""
     if not _PENDING_TELEMETRY_TASKS:
         return
     try:

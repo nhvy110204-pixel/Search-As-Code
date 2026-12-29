@@ -1,30 +1,3 @@
-"""Scope gate for mode Thường (``chat`` / FREE_LOOP).
-
-Mode Thường is a free loop, so unlike the grounded Tài liệu pipeline it
-has no facet planner to keep it on-topic. The per-project policy in
-``projects.settings["chat_mode_policy"]`` bounds what a Thường turn may
-do, and (except for ``open``) one small classifier call checks the latest
-message against that scope before the free loop starts:
-
-* ``meta`` — about the conversation itself; always allowed.
-* ``in``   — related to the project's documents/topic, including creative
-  work *on* the documents; with policy ``research`` also web-research
-  questions on the project topic.
-* ``out``  — unrelated to the project; the turn is scope-blocked and the
-  stream answers with a fixed refusal (no LLM call).
-
-Failure policy (the classifier must never silently widen the scope on
-platform keys): any provider/parse/timeout failure is **fail-closed**
-(blocked) when the turn uses the platform key, and **fail-open**
-(allowed) when the user pays with their own BYOK key
-(``effective_key_id`` is not None) — a BYOK user's broken classifier must
-not brick their own key, while platform spend stays bounded to scope.
-
-The tool/system-prompt tightening inside the free loop
-(``app/services/agent/runtime/loop.py``) is a second line of defence; this
-gate is the first and decides whether the loop runs at all.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -41,18 +14,16 @@ from app.services.chat.followup import build_recent_transcript
 
 logger = logging.getLogger(__name__)
 
-# A ``complete`` callable: messages (OpenAI-style dicts) -> raw model text.
+
 CompleteFn = Callable[[list[dict[str, str]]], Awaitable[str]]
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
-#: Valid ``projects.settings["chat_mode_policy"]`` values.
+
 CHAT_MODE_POLICIES = frozenset({"off", "doc_creative", "research", "open"})
 DEFAULT_CHAT_MODE_POLICY = "doc_creative"
 
-#: Tool names removed from the FREE_LOOP model-visible schemas per policy
-#: (the loop applies this after composing schemas; sandbox is always out
-#: unless the policy is ``open`` — see loop.py). Canonical dotted names.
+
 POLICY_EXCLUDED_TOOLS: dict[str, frozenset[str]] = {
     "doc_creative": frozenset({"sandbox.exec", "web.search", "web.fetch"}),
     "research": frozenset({"sandbox.exec", "web.fetch"}),
@@ -62,11 +33,6 @@ POLICY_EXCLUDED_TOOLS: dict[str, frozenset[str]] = {
 
 
 def resolve_chat_mode_policy(project_or_settings: Any) -> str:
-    """Policy from a Project entity or a raw settings mapping.
-
-    Missing/invalid values fall back to ``doc_creative`` so an untouched
-    project gets the bounded-default behaviour, never the open one.
-    """
     raw_settings: Any = None
     if isinstance(project_or_settings, dict):
         raw_settings = project_or_settings
@@ -81,13 +47,12 @@ def resolve_chat_mode_policy(project_or_settings: Any) -> str:
 
 @dataclass(frozen=True)
 class ScopeDecision:
-    scope: str = "in"  # "in" | "out" | "meta"
+    scope: str = "in"
     blocked: bool = False
-    reason: str | None = None  # out_of_scope | policy_off | classifier_failed_closed/open
+    reason: str | None = None
 
 
 def parse_scope_response(raw: str | None) -> str | None:
-    """Strict-JSON parse; anything malformed returns ``None``."""
     if not raw or not str(raw).strip():
         return None
     match = _JSON_OBJECT_RE.search(str(raw))
@@ -104,7 +69,6 @@ def parse_scope_response(raw: str | None) -> str | None:
 
 
 def scope_refusal_text(policy: str) -> str:
-    """Fixed refusal for a scope-blocked Thường turn (never LLM-generated)."""
     if policy == "off":
         return (
             "Mode Thường hiện đang tắt cho project này nên mình chưa xử lý yêu cầu này được. "
@@ -136,12 +100,6 @@ async def classify_scope(
     timeout_seconds: float | None = None,
     document_titles: list[str] | None = None,
 ) -> ScopeDecision:
-    """One small LLM call classifying a Thường turn against project scope.
-
-    Never raises: provider, timeout and parse failures degrade by the
-    fail-closed (platform key) / fail-open (BYOK) rule in the module
-    docstring. Every decision is logged like the follow-up classifier.
-    """
     transcript = build_recent_transcript(history)
     titles = [str(t).strip() for t in (document_titles or []) if str(t).strip()][:20]
     documents_block = (
@@ -199,11 +157,8 @@ async def classify_scope(
 
 def _failure_decision(effective_key_id: uuid.UUID | str | None) -> ScopeDecision:
     if effective_key_id is not None:
-        # BYOK: the user pays for their own key; a broken classifier must
-        # not brick the turn -> fail open.
         return ScopeDecision(scope="in", blocked=False, reason="classifier_failed_open")
-    # Platform key: unbounded spend on an unclassifiable turn is exactly
-    # what the gate exists to prevent -> fail closed.
+
     return ScopeDecision(scope="out", blocked=True, reason="classifier_failed_closed")
 
 
@@ -219,17 +174,6 @@ async def gate_for_turn(
     timeout_seconds: float | None = None,
     document_titles: list[str] | None = None,
 ) -> ScopeDecision:
-    """Decide whether a Thường turn is scope-blocked, without calling the
-    classifier when the policy/setting already decides.
-
-    * ``open`` — never blocked, classifier not called.
-    * ``off`` — always blocked (mode Thường disabled for the project),
-      classifier not called. This is enforced even when the classifier
-      gate setting is off: ``HISTORY_SCOPE_GATE_ENABLED`` only switches
-      the classifier call, not the project's own on/off policy.
-    * gate disabled (other policies) — allowed, classifier not called.
-    * otherwise — one classifier call via :func:`classify_scope`.
-    """
     normalized = policy if policy in CHAT_MODE_POLICIES else DEFAULT_CHAT_MODE_POLICY
     if normalized == "open":
         logger.info("Scope gate skipped policy=open")

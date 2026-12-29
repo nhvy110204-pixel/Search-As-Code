@@ -28,7 +28,7 @@ MIN_RENDER_DPI = 36
 
 
 class SourcePreviewError(ValueError):
-    """Base error for safe source preview resolution."""
+    pass
 
 
 class SourceNotFoundError(SourcePreviewError):
@@ -67,8 +67,6 @@ class RenderedAsset:
 
 
 class VisualAssetStore:
-    """Deterministic, private cache for rendered source-page media."""
-
     def __init__(self, root: str | Path):
         self.root = Path(root)
 
@@ -104,10 +102,6 @@ class VisualAssetStore:
         return None
 
     def _replace_with_retry(self, source: Path, target: Path) -> None:
-        # On Windows, os.replace raises PermissionError when the destination
-        # is briefly locked (antivirus scanning the new file, or a concurrent
-        # request reading/writing the same cached page). The lock is
-        # transient, so retry with a small backoff before giving up.
         attempts = 5
         for attempt in range(attempts):
             try:
@@ -115,8 +109,6 @@ class VisualAssetStore:
                 return
             except PermissionError:
                 if attempt == attempts - 1:
-                    # A concurrent writer may already have produced a valid
-                    # cache entry for this deterministic asset; keep it.
                     if self.read(target) is not None:
                         return
                     raise
@@ -230,12 +222,6 @@ class SourcePreviewService:
         source = _source_bytes(document)
         self._validate_digest(document, source, source_digest)
         if document.mime_type != "application/pdf" and Path(document.file_name).suffix.lower() != ".pdf":
-            # Page-preview rendering is PDF-only, but citation *reference*
-            # validation is not: ownership and source digest were verified
-            # above, and the caller additionally matches the chunk row
-            # (page_index/crop/parser signature). Rejecting non-PDF sources
-            # here marked every .md/.txt/.docx citation INVALID_REFERENCE,
-            # which made those documents unanswerable.
             return None
         try:
             with pymupdf.open(stream=source, filetype="pdf") as pdf:
@@ -333,9 +319,6 @@ class SourcePreviewService:
         try:
             self.asset_store.write(cache_path, data)
         except OSError as exc:
-            # The cache is only an optimization: the page rendered fine, so
-            # serve it uncached instead of failing the whole preview (e.g.
-            # transient Windows file locks on the destination).
             logger.warning(
                 "Unable to cache rendered source page; serving uncached asset: %s",
                 exc,

@@ -1,5 +1,3 @@
-"""Document tools: outline + summaries over the SDK low-level functions."""
-
 from __future__ import annotations
 
 import asyncio
@@ -23,11 +21,11 @@ logger = logging.getLogger(__name__)
 class DocumentOutlineArgs(BaseModel):
     document_id: str | None = Field(default=None, description="Optional single document to outline; omit for every document in the project.")
     limit: int = Field(default=200, ge=1, le=1000, description="Maximum headings to return per document (1-1000).")
-    project_id: str | None = None  # ignored; scope comes from ToolContext
+    project_id: str | None = None
 
 
 class DocumentSummariesArgs(BaseModel):
-    project_id: str | None = None  # ignored; scope comes from ToolContext
+    project_id: str | None = None
 
 
 def _in_context(ctx: ToolContext, fn: Any, *a: Any, **kw: Any) -> Any:

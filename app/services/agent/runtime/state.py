@@ -1,11 +1,3 @@
-"""Native agent-loop state (Phase 3).
-
-``AgentRunState`` is a structured view over the working state dict the step
-services operate on. The components mirror plan §3.2.B.1; ``values`` keeps
-the plain working dict so existing step functions can run unchanged
-against it, while the structured fields give the native loop (and Phase 4)
-a typed surface that does not depend on LangChain message reducers.
-"""
 from __future__ import annotations
 
 import uuid
@@ -132,10 +124,8 @@ class MetricsAccumulator:
 
 @dataclass
 class StepResult:
-    """Outcome of one host step invocation inside the native loop."""
-
     step: str
-    status: str = "ok"  # ok | degraded | error
+    status: str = "ok"
     detail: str = ""
 
 
@@ -146,15 +136,11 @@ class AgentRunState:
     search: SearchProgress = field(default_factory=SearchProgress)
     synthesis: SynthesisState = field(default_factory=SynthesisState)
     metrics: MetricsAccumulator = field(default_factory=MetricsAccumulator)
-    # Agent-tools framework (T0/T3): frozen ModeSnapshot for this run, plus
-    # the run-scoped EvidenceRegistry / FacetTracker objects when the tool
-    # host created them. Typed as Any to avoid a runtime/state import cycle;
-    # the authoritative snapshot also lives in ``values`` as plain data.
+
     mode_snapshot: Any = None
     evidence_registry: Any = None
     facet_tracker: Any = None
-    # Working state dict the step services read/write. Structured
-    # components above are refreshed from it after every merge.
+
     values: dict[str, Any] = field(default_factory=dict)
     is_complete: bool = False
 
@@ -169,13 +155,6 @@ class AgentRunState:
         return run_state
 
     def merge(self, partial: dict[str, Any] | None) -> None:
-        """Merge one step's returned partial state into ``values``.
-
-        Reducer semantics defined by the loop: ``messages`` extends,
-        ``turns``/``turn_summaries`` replace when the step returned the full
-        prefix-extended list (executor style) otherwise extend, everything
-        else is assigned.
-        """
         if not partial:
             return
         for key, value in partial.items():

@@ -26,7 +26,6 @@ from app.shared.text_content import (  # noqa: F401  (re-exported for compatibil
 
 
 class ChatStreamer:
-
     def __init__(self, provider: ChatCompletionProvider):
         self.provider = provider
 
@@ -39,7 +38,7 @@ class ChatStreamer:
         on_complete: Callable,
         on_error: Callable,
         on_timeout: Callable,
-        run_id: uuid.UUID | None = None,  # Thêm run_id cho việc kiểm tra cờ hủy từ xa
+        run_id: uuid.UUID | None = None,
     ) -> AsyncIterator[dict[str, str]]:
         event_id = 1
         started_at = time.perf_counter()
@@ -63,7 +62,6 @@ class ChatStreamer:
                     record_chat_stream_disconnected(time.perf_counter() - started_at)
                     return
 
-                # Kiểm tra cờ hủy phân tán từ Redis (async: không chặn loop)
                 if run_id:
                     if await stream_state_manager.is_cancelled_async(run_id):
                         logger.info(f"Ngắt luồng stream sớm do nhận được tín hiệu hủy: run_id={run_id}")
@@ -140,9 +138,6 @@ class ChatStreamer:
                 },
             )
         except Exception as exc:
-            # Phase 1: LLMGateway surfaces timeouts as structured LLMError
-            # (code="timeout") rather than asyncio.TimeoutError; keep the
-            # public provider_timeout SSE code for that failure class.
             if getattr(exc, "code", None) == "timeout" or (
                 getattr(exc, "__cause__", None) is not None
                 and getattr(exc.__cause__, "code", None) == "timeout"  # type: ignore[union-attr]

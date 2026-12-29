@@ -11,12 +11,6 @@ from .base import Base
 
 
 class ChatHistoryCheckpoint(Base):
-    """Derived LLM compaction checkpoint for one chat session (1 row/session).
-
-    Plain ``Base`` (no ``AIEntityMixin``): this is a derived cache keyed by
-    session, not an audited entity — no soft-delete, no JSONB metadata.
-    """
-
     __tablename__ = "chat_history_checkpoints"
 
     session_id: Mapped[uuid.UUID] = mapped_column(
@@ -26,8 +20,7 @@ class ChatHistoryCheckpoint(Base):
         nullable=False,
     )
     summary: Mapped[str] = mapped_column(Text, nullable=False)
-    # No FK by design: hard-deleting a covered message must not break the
-    # checkpoint; readers only compare this id against their older span.
+
     covered_through_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), nullable=False
     )

@@ -31,12 +31,11 @@ logger = logging.getLogger(__name__)
 
 
 class UnitOfWork(AbstractContextManager):
-
     def __init__(self, db: Session, read_only: bool = False):
         self.db: Session = db
         self.read_only = read_only
         self._committed = False
-        # add repositories
+
         self.users = UserRepository(self.db)
         self.projects = ProjectRepository(self.db)
         self.documents = DocumentRepository(self.db)
@@ -89,7 +88,6 @@ class UnitOfWork(AbstractContextManager):
                 raise
 
     def _safe_rollback(self) -> None:
-        """Rollback không được làm mất lỗi gốc đang được xử lý."""
         try:
             self.db.rollback()
         except Exception:

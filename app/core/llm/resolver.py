@@ -1,20 +1,3 @@
-"""Single LLM route resolver (Phase 1).
-
-``resolve_llm_route`` is the one precedence used by Chat, SaC, Guardrails,
-the internal SDK, ingestion and embeddings::
-
-    user_llm_config (BYOK, per-session key)
-      > legacy_api_keys["openai"] (legacy per-user key)
-      > platform keys (PLATFORM_API_KEYS, rotated by RedisKeyPool)
-      > OPENAI_API_KEY
-      > PLATFORM_FALLBACK_ROUTES (first configured entry)
-
-Rules:
-* never reads the deprecated proxy settings and never mutates ``os.environ``;
-* returns a frozen :class:`LLMRouteConfig` (keys are ``repr=False``);
-* BYOK Anthropic/Google validation messages are preserved from the old
-  ``llm_factory`` so existing callers/tests see identical failures.
-"""
 from __future__ import annotations
 
 import logging
@@ -33,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 
 def _platform_keys() -> tuple[str, ...]:
-    """Platform credentials in precedence order (rotation pool source)."""
     keys: list[str] = []
     for key in getattr(settings, "PLATFORM_API_KEYS", []) or []:
         if key and str(key) not in keys:
@@ -45,7 +27,6 @@ def _platform_keys() -> tuple[str, ...]:
 
 
 def _parse_fallback_routes(model: str) -> tuple[LLMRouteConfig, ...]:
-    """Parse ``PLATFORM_FALLBACK_ROUTES`` dicts into route configs."""
     routes: list[LLMRouteConfig] = []
     for entry in getattr(settings, "PLATFORM_FALLBACK_ROUTES", []) or []:
         if not isinstance(entry, dict):
@@ -115,14 +96,11 @@ def resolve_llm_route(
     legacy_api_keys: dict[str, Any] | None = None,
     model_override: str | None = None,
 ) -> LLMRouteConfig:
-    """Resolve the route for one LLM call (see module docstring precedence)."""
     model = model_override or settings.CHAT_MODEL_NAME
 
-    # 1. BYOK: per-session personal key (any provider).
     if user_llm_config and user_llm_config.get("api_key"):
         return _byok_route(user_llm_config, model_override=model_override)
 
-    # 2. Legacy per-user OpenAI key.
     legacy_openai = (legacy_api_keys or {}).get("openai")
     if legacy_openai:
         logger.info("LLM route: legacy user OpenAI key model=%s", model)
@@ -136,7 +114,6 @@ def resolve_llm_route(
 
     fallback_routes = _parse_fallback_routes(model)
 
-    # 3/4. Platform keys (rotated) then the direct OPENAI_API_KEY.
     platform_keys = _platform_keys()
     if platform_keys:
         logger.info(
@@ -154,14 +131,10 @@ def resolve_llm_route(
             fallback_routes=fallback_routes,
         )
 
-    # 5. Configured platform fallback routes (primary = first entry).
     if fallback_routes:
         primary, rest = fallback_routes[0], fallback_routes[1:]
         return replace(primary, fallback_routes=rest)
 
-    # Nothing configured: keep a key-less platform route. ``llm_factory``
-    # substitutes the historical "mock-key" placeholder so constructing a
-    # LangChain model offline still works; the gateway refuses to call it.
     logger.warning("LLM route: no API key configured (model=%s)", model)
     return LLMRouteConfig(
         provider="openai",

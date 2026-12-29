@@ -1,8 +1,3 @@
-"""Pure reasoning helpers for the reasoner step.
-
-Canonical implementations live here (Tier 5); the ``reasoner_node`` step
-in this package re-imports them.
-"""
 from __future__ import annotations
 
 import ast
@@ -17,12 +12,11 @@ from app.core.utils import count_tokens
 
 
 def _cap_text_to_tokens(text: str, max_tokens: int) -> str:
-    """Hard-cap ``text`` at ``max_tokens`` (tiktoken), preserving the tail."""
     if max_tokens <= 0 or count_tokens(text) <= max_tokens:
         return text
     suffix = "\n[working memory truncated to fit the token budget]"
     budget = max(1, max_tokens - count_tokens(suffix))
-    # Tokens are sub-linear in chars for most text; iterate a couple times.
+
     cut = text
     for _ in range(4):
         over = count_tokens(cut) - budget
@@ -36,17 +30,6 @@ def _cap_text_to_tokens(text: str, max_tokens: int) -> str:
 
 
 def build_working_memory(state: Mapping[str, Any]) -> str:
-    """
-    Biên dịch tóm tắt ngắn gọn của trạng thái thực thi hiện tại.
-    Ngăn chặn phình token bằng cách thay thế các bản ghi stdout/stderr đầy đủ
-    bằng các tóm tắt hành động-kết quả và danh sách các file trạng thái có sẵn.
-
-    Token budget (M0): ``WORKING_MEMORY_MAX_TOKENS`` caps the whole emit.
-    History keeps the newest messages that fit its section budget; turn
-    summaries keep the last 3 turns in full detail and older turns as a
-    single outcome line (the selected-evidence / last-failed-code notices
-    below are always preserved).
-    """
     current_turn = state.get("current_turn", 0)
     max_turns = state.get("max_turns", 10)
     constraints = state.get("constraints", [])
@@ -75,7 +58,7 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
         memory_lines.append(
             "\n--- PRIOR CONVERSATION (context only; not independent evidence) ---"
         )
-        # Keep newest messages first within the history section budget.
+
         kept: list[dict[str, Any]] = []
         used = 0
         for item in reversed(usable_history):
@@ -116,7 +99,7 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
                     else ""
                 )
                 summary_lines.append(f"  Turn {ts['turn']}: {ts['outcome']}{marker}")
-        # Drop oldest compressed lines first if the section is over budget.
+
         while summary_lines and count_tokens("\n".join(summary_lines)) > summaries_budget:
             summary_lines.pop(0)
         memory_lines.extend(summary_lines)
@@ -198,11 +181,6 @@ def build_working_memory(state: Mapping[str, Any]) -> str:
     return _cap_text_to_tokens("\n".join(memory_lines), max_tokens)
 
 
-# SDK primitives that are synchronous (plain ``def``) in both the local and
-# runner SDKs. Models frequently ``await`` them anyway (every neighbouring
-# retrieval call is async), which fails turn after turn with
-# ``TypeError: object list can't be used in 'await' expression`` — observed
-# live with ``sdk.document_outline()`` repeating the same error 3 turns.
 _SYNC_SDK_METHODS = (
     "document_outline",
     "list_document_summaries",
@@ -228,15 +206,10 @@ _SYNC_SDK_CALL_RE = re.compile(
 
 
 def _strip_await_on_sync_sdk_calls(code: str) -> str:
-    """Remove ``await`` before synchronous SDK calls (deterministic fix)."""
     return _SYNC_SDK_CALL_RE.sub(r"\1", code)
 
 
 def _extract_code_block(text: str) -> Optional[str]:
-    """
-    Trích xuất code Python từ Markdown code fences.
-    Hỗ trợ ```python ... ``` và dự phòng ``` ... ```.
-    """
     pattern = r"```python\s+(.*?)\s+```"
     match = re.search(pattern, text, re.DOTALL)
     if match:
@@ -251,7 +224,6 @@ def _extract_code_block(text: str) -> Optional[str]:
 
 
 def _retrieval_query_parts(directive: str) -> tuple[str, list[str]]:
-    """Keep question facets and drop trailing answer-format instructions."""
     normalized = re.sub(r"\s+", " ", directive).strip()
     query = re.split(
         r"\s+(?:nếu\s+(?:tài\s+liệu|văn\s+bản)\s+không\s+"
@@ -301,10 +273,6 @@ def _retrieval_query_parts(directive: str) -> tuple[str, list[str]]:
 
 
 def _extract_retrieve_query(code: str) -> str | None:
-    """Return the first string argument of an ``sdk.retrieve(...)`` call,
-    or the base query of an ``sdk.fanout(...)`` call (positional or
-    ``base_query=`` keyword). Model-written fanout otherwise bypasses the
-    short-query normalization entirely (Phase 4 review P1)."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -335,7 +303,6 @@ _IDENTIFIER_LIKE_QUERY = re.compile(
 
 
 def _is_identifier_like_query(query: str) -> bool:
-    """True for CVE/URL/hash-style queries a fanout would only dilute."""
     return bool(_IDENTIFIER_LIKE_QUERY.search(query or ""))
 
 
@@ -346,14 +313,6 @@ _VIETNAMESE_DIACRITICS = re.compile(
 
 
 def _is_short_or_nonenglish_query(query: str) -> bool:
-    """True when a single retrieve on this query is too brittle to trust.
-
-    Short queries (≤3 words) have almost no embedding signal, and
-    Vietnamese queries against predominantly English corpora retrieve
-    weakly with a single phrasing — both benefit from a bounded fanout.
-    Context-resolved English queries of 4+ words (e.g. a follow-up rewrite
-    from conversation history) are left untouched.
-    """
     words = (query or "").split()
     if len(words) <= 3:
         return True
@@ -361,19 +320,12 @@ def _is_short_or_nonenglish_query(query: str) -> bool:
 
 
 def _fold_vietnamese(query: str) -> str:
-    """Strip Vietnamese diacritics (and đ/Đ) for an ASCII-folded variant."""
     decomposed = unicodedata.normalize("NFD", query or "")
     folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
     return folded.replace("đ", "d").replace("Đ", "D")
 
 
 def _short_query_variants(query: str) -> list[str]:
-    """Generic expansion variants for a short, ambiguous retrieve query.
-
-    Includes the diacritic-folded query first: embedding/BM25 retrieval
-    over predominantly English corpora handles the folded form more
-    reliably than the accented one (Phase 4 review P1).
-    """
     variants: list[str] = []
     seen = {re.sub(r"\W+", " ", query).casefold().strip()}
     folded = _fold_vietnamese(query)
@@ -401,15 +353,12 @@ def _build_safe_retrieval_recovery_code(
     base_query: str | None = None,
     variants: list[str] | None = None,
 ) -> str:
-    """Build a single bounded SDK fanout over substantive question facets."""
     if base_query is not None:
         query = base_query
         variants = list(variants or [])
     else:
         query, variants = _retrieval_query_parts(directive)
 
-    # JSON string literals are valid Python string literals and safely preserve
-    # arbitrary user text without interpolating it as executable Python.
     base_literal = json.dumps(query, ensure_ascii=False)
     variants_literal = json.dumps(variants, ensure_ascii=False)
     return (
@@ -431,9 +380,6 @@ def _should_normalize_multifaceted_retrieval(directive: str, code: str | None) -
     if not code or not re.search(r"sdk\.(?:retrieve|fanout|search\.web_many|search\.deep_search)\s*\(", code):
         return False
     if "document_outline" in code:
-        # Outline-aware code (whole-document/count/list questions) must not
-        # be flattened into the fanout template: the deterministic heading
-        # scan is the point of the plan, and replacing it loses the outline.
         return False
     if re.search(
         r"(?:viết|tạo|chạy|sinh)\s+(?:mã|code|script)|"
@@ -445,11 +391,7 @@ def _should_normalize_multifaceted_retrieval(directive: str, code: str | None) -
     _, variants = _retrieval_query_parts(directive)
     if len(variants) >= 2:
         return True
-    # Short/ambiguous single-query retrievals ("list in Python", 3 words)
-    # split into no facets, so clause variants never reach the threshold
-    # and one weak retrieve decides the run. Normalize those to a bounded
-    # fanout over the model's own query — unless the query is a specific
-    # identifier (CVE, URL, hash), which a fanout would only dilute.
+
     extracted = _extract_retrieve_query(code)
     return bool(
         extracted

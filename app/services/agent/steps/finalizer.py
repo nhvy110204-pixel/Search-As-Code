@@ -22,12 +22,9 @@ from app.services.rag.citation_evidence import create_citation_evidence_service
 from app.shared.language import detect_response_language, response_language_instruction
 
 logger = logging.getLogger(__name__)
-# _MAX_FINALIZER_EVIDENCE / _MAX_EVIDENCE_PER_PAGE canonical definitions live
-# in app/services/agent/steps/finalizer_repairs.py (imported below).
 
 
 def _read_cached_project_metadata(cache_key: str) -> list[dict[str, Any]] | None:
-    """Read the cached project metadata (blocking Redis call, worker thread)."""
     from app.services.core.redis_service import redis_cache_service
 
     r = redis_cache_service.redis
@@ -41,7 +38,6 @@ def _read_cached_project_metadata(cache_key: str) -> list[dict[str, Any]] | None
 
 
 def _cache_project_metadata(cache_key: str, metadata: list[dict[str, Any]]) -> None:
-    """Store the project metadata in Redis (blocking call, worker thread)."""
     from app.services.core.redis_service import redis_cache_service
 
     r = redis_cache_service.redis
@@ -50,7 +46,6 @@ def _cache_project_metadata(cache_key: str, metadata: list[dict[str, Any]]) -> N
 
 
 def _load_project_metadata(session, project_uuid: uuid.UUID) -> list[dict[str, Any]]:
-    """Load the project document metadata (blocking query, worker thread)."""
     docs = session.query(Document).filter(
         Document.project_id == project_uuid,
         Document.is_deleted.is_(False)
@@ -72,7 +67,6 @@ def _load_project_metadata(session, project_uuid: uuid.UUID) -> list[dict[str, A
     return cached_metadata
 
 
-
 from app.services.agent.steps.finalizer_repairs import (  # noqa: E402,F401
     _MAX_EVIDENCE_PER_PAGE,
     _MAX_FINALIZER_EVIDENCE,
@@ -89,14 +83,6 @@ async def _finalize_compute_answer(
     project_files: list[str],
     response_language: str,
 ) -> dict:
-    """Answer from a verified sandbox execution instead of retrieved evidence.
-
-    Reached only when the execution validator marked the current turn
-    compute-completed: code ran with returncode 0 over input data grounded
-    in the directive/history and produced stdout. The citation validator's
-    compute bypass re-checks that every number in this answer appears in
-    that stdout, so the LLM here may only restate the executed result.
-    """
     directive = str(state.get("directive") or "")
     code = str(state.get("compute_code") or "")
     stdout = str(state.get("compute_stdout") or "")
@@ -157,21 +143,12 @@ async def _finalize_compute_answer(
 
 
 async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict:
-    """
-    Finalizer Node: Generates the final grounded answer with citations,
-    handles self-correction loops for invalid citations, or falls back to
-    a proactive refusal listing project files if evidence is insufficient or citation fails.
-    """
     project_id = state.get("project_id")
     stop_reason = state.get("stop_reason")
     directive = state.get("directive", "")
     response_language = detect_response_language(directive)
     unverified_claims = state.get("unverified_claims")
-    
-    # 1. Fetch available project files for refusal guidance
-    # Phase 0.5: the Redis read/write and the document query are blocking
-    # calls - they run in worker threads so the event loop keeps serving
-    # other streams while the finalizer waits.
+
     project_files = []
     if project_id:
         cache_key = f"project:{project_id}:documents_metadata"
@@ -200,15 +177,13 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
                 project_files = [doc["file_name"] for doc in cached_metadata]
                 logger.info(f"Cache MISS for project documents metadata: project_id={project_id}, queried {len(project_files)} from DB")
 
-                # Write to Redis
                 await asyncio.to_thread(
                     _cache_project_metadata, cache_key, cached_metadata
                 )
                 logger.info(f"Cached project documents metadata for project_id={project_id}")
             except Exception as e:
                 logger.error("Failed to query/cache project files in finalizer: %s", e)
-            
-    # 2. Consume only the evidence set selected by the graph for this run.
+
     run_id = state.get("task_id")
     selected_run_id = state.get("selected_evidence_run_id")
     selected_turn = state.get("selected_evidence_turn")
@@ -251,8 +226,6 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         project_id=project_id,
     )
     if evidence_records:
-        # Phase 0.5: validation touches the database, Qdrant and the file
-        # system - run it in a worker thread so the event loop is not blocked.
         validation_statuses, source_contents = await asyncio.to_thread(
             evidence_service.validate_evidence_with_content,
             evidence_records,
@@ -301,15 +274,9 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         evidence.evidence_id: evidence.evidence_index
         for evidence in verified_records
     }
-    # Preserve the service-assigned evidence indexes. Recontiguifying here would
-    # renumber valid evidence after earlier invalid items and make citation
-    # markers ambiguous between the graph prompt and validation records.
+
     evidence_records = verified_records
 
-    # 2b. Compute completion: no retrieved evidence, but the current turn
-    # was verified by the execution validator as a grounded computation.
-    # The executed stdout — re-checked number-by-number by the citation
-    # validator — is the proof artifact for this answer.
     if (
         not evidence_records
         and stop_reason != StopReason.CITATION_VALIDATION_FAILED
@@ -320,7 +287,6 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             state, config, project_files, response_language
         )
 
-    # 3. Check hard refusal conditions. Weak retrieval alone is not evidence.
     if stop_reason == StopReason.CITATION_VALIDATION_FAILED or not evidence_records:
         logger.info(
             "Finalizer triggering proactive refusal",
@@ -337,8 +303,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             "evidence": evidence_records,
             "evidence_issues": evidence_issues,
         }
-        
-    # 4. Compile evidence string for LLM
+
     hits_by_index = {
         index: hit
         for index, hit in enumerate(evidence_hits, 1)
@@ -374,11 +339,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             "evidence": evidence_records,
             "evidence_issues": evidence_issues,
         }
-        
-    # Mixed case: retrieved evidence supplied the input data and a verified
-    # computation produced the result — expose the artifact to the writer
-    # alongside the evidence (numbers from stdout are computed, inputs are
-    # cited from the evidence entries above).
+
     if state.get("compute_completed") and state.get("compute_turn") == state.get("current_turn"):
         evidence_str += (
             "\n[Compute artifact — executed in sandbox]\n"
@@ -386,7 +347,6 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             f"Output:\n{state.get('compute_stdout') or ''}\n"
         )
 
-    # 5. Generate or correct grounded answer via LLM
     try:
         gateway, prepared_call = prepare_gateway_call(
             config, stream=True, caller="agent.finalizer"
@@ -413,8 +373,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
         evidence_discipline = (
             load_prompt("finalizer_discipline.txt")
         )
-        
-        # Self-correction check: if unverified_claims exist, we prompt for correction
+
         if unverified_claims:
             logger.info("Finalizer running in citation self-correction path. Unverified claims: %s", unverified_claims)
             missing_facets = [
@@ -457,9 +416,6 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
                 f"Retrieved Evidence:\n{evidence_str}"
             )
 
-        # Slice G: append the command formatting instruction (structured
-        # state from the registry template) at the end of the human
-        # prompt instructions; existing citation rules stay untouched.
         _command_instruction = str(state.get("command_instruction") or "").strip()
         if _command_instruction:
             human_prompt += (
@@ -470,7 +426,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             SystemMessage(content=system_prompt),
             HumanMessage(content=human_prompt)
         ]
-        
+
         response_parts: list[str] = []
         async for chunk in gateway.stream(prepared_call, messages):
             if chunk.delta_text:
@@ -497,7 +453,7 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             "evidence": evidence_records,
             "evidence_issues": evidence_issues,
         }
-        
+
     except Exception as e:
         if is_context_overflow_error(e):
             raise

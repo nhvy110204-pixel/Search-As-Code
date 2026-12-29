@@ -28,7 +28,6 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
     ) -> tuple[list[ChatSession], int]:
-        """Paginate chat sessions. Returns (sessions, total)."""
         query = select(ChatSession).where(ChatSession.is_deleted == False)
 
         if filters:
@@ -47,12 +46,6 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
         return list(results), total
 
     def update_llm_key(self, session: ChatSession, llm_key_id: Optional[uuid.UUID]) -> ChatSession:
-        """Change only the session's BYOK preference, preserving updated_at.
-
-        Switching model/key is a preference, not conversation activity, so
-        it must not re-order the session by recency. Naming updated_at
-        explicitly in the UPDATE overrides the column's onupdate default.
-        """
         stmt = (
             update(ChatSession)
             .where(ChatSession.id == session.id)
@@ -64,5 +57,4 @@ class ChatSessionRepository(BaseRepository[ChatSession, ChatSessionCreate, ChatS
         return session
 
     def get_by_project(self, project_id: uuid.UUID, skip: int = 0, limit: int = 100) -> list[ChatSession]:
-        """Lấy danh sách chat sessions theo project."""
         return self.get_multi(filters={"project_id": project_id}, skip=skip, limit=limit)

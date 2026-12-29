@@ -19,12 +19,12 @@ class Trace(AIEntityMixin, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     session_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("chat_sessions.id"), nullable=True)
     task_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("sac_tasks.id"), nullable=True)
-    
-    name: Mapped[str] = mapped_column(String(100))          # "chat_completion", "sac_react_loop"
-    
+
+    name: Mapped[str] = mapped_column(String(100))
+
     input: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     output: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
-    
+
     trace_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict, nullable=False)
     tags: Mapped[list[str]] = mapped_column(ARRAY(String), default=list)
 

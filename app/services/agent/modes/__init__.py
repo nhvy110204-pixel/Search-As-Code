@@ -1,5 +1,3 @@
-"""Mode framework (plan §3.6): ModeDefinition / ModeRegistry / ModeRouter."""
-
 from app.services.agent.modes.contract import (
     AgentMode,
     LoopStrategy,

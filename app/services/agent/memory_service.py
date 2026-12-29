@@ -32,11 +32,6 @@ COSINE_DEDUP_THRESHOLD = 0.92
 
 
 def memory_content_hash(content: str) -> str:
-    """Blake3 hex digest of normalized content (strip/casefold/whitespace).
-
-    Mirrored by the M1 Alembic migration backfill. ``hashlib.blake2b`` is the
-    fallback only if the ``blake3`` package is unavailable.
-    """
     normalized = " ".join((content or "").strip().casefold().split())
     try:
         from blake3 import blake3
@@ -84,9 +79,7 @@ def _payload(user_id, project_id, layer: MemoryLayer, memory_type: MemoryType, c
 
 
 def _enqueue_resync(user_id, memory_id) -> None:
-    """Best-effort: ask the worker to reconcile one memory's vector later."""
     try:
-        # Lazy import: memory_tasks imports this service (circular otherwise).
         from app.tasks.memory_tasks import resync_memory_vector_task
 
         resync_memory_vector_task.delay(str(user_id), str(memory_id))
@@ -102,11 +95,6 @@ def _delete_vector_best_effort(embedding_id) -> None:
     except Exception:
         logger.warning("Failed to delete memory vector %s", embedding_id, exc_info=True)
 
-
-# ---------------------------------------------------------------------------
-# Sync DB helpers (run in worker threads via run_db_task, or on a caller
-# session). They only flush; commit policy belongs to the wrapper below.
-# ---------------------------------------------------------------------------
 
 def _find_by_hash(session: Session, user_id, project_id, content_hash: str) -> dict | None:
     repo = UserMemoryRepository(session)
@@ -169,8 +157,7 @@ def _hydrate(session: Session, user_id, project_id, embedding_ids, memory_ids) -
     for row in rows:
         if row.user_id != _uuid_or_none(user_id) or not row.is_active:
             continue
-        # Rows decide scope (transition tolerance for payloads missing fields):
-        # project row matches only its project; global row matches anywhere.
+
         if row.project_id is not None and _uuid_or_none(project_id) != row.project_id:
             continue
         data = _row_to_dict(row)
@@ -185,8 +172,6 @@ def _hydrate(session: Session, user_id, project_id, embedding_ids, memory_ids) -
 
 
 def _recent_from_db(session: Session, user_id, project_id, limit: int) -> list[dict]:
-    # Scope in SQL: this project's rows plus global rows (project_id NULL),
-    # newest first — never another project's rows.
     pid = _uuid_or_none(project_id)
     stmt = (
         select(UserMemory)
@@ -247,9 +232,6 @@ def _recent_stamps(session: Session, user_id, project_id, days: int, limit: int)
         if created is None:
             days_ago = 0
         else:
-            # DB returns timestamptz in session-local time; normalize to UTC
-            # before subtracting (date-only math was off by one after local
-            # midnight). Floor of the real elapsed time, like DeepTutor.
             created_utc = (
                 created.astimezone(timezone.utc)
                 if created.tzinfo is not None
@@ -271,28 +253,10 @@ def _recent_stamps(session: Session, user_id, project_id, days: int, limit: int)
 
 
 class MemoryService:
-    """
-    Tier 5 memory service (L2/L3 rows in Postgres + Qdrant vectors).
-
-    Consistency rules (PROJECT_ARCHITECTURE mục 4):
-    * ``save_memory`` embeds via LLMGateway and upserts Qdrant *before* the
-      Postgres insert; an upsert failure aborts the save (no orphan rows) —
-      the inverse of the pre-M1 behavior.
-    * ``update_memory``/``delete_memory`` commit Postgres first, then delete
-      the stale vector; a delete failure never rolls back and enqueues a
-      ``resync_memory_vector_task`` instead.
-    * Qdrant payloads always carry user_id, project_id ("" for global),
-      memory_layer, memory_type, content and memory_id. Recall hydrates
-      Postgres rows by embedding/memory id and takes scope/layer from the
-      row, so pre-backfill points missing payload fields still recall.
-    """
-
-    # -- embedding -----------------------------------------------------------
     @staticmethod
     async def _embed(texts: list[str], caller: str) -> list[list[float]]:
         return await get_llm_gateway().embed(texts, caller=caller)
 
-    # -- save ----------------------------------------------------------------
     @staticmethod
     @service_boundary("memory.save")
     async def save_memory(
@@ -304,18 +268,12 @@ class MemoryService:
         layer: MemoryLayer | None = None,
         source_task_id: uuid.UUID | str | None = None,
     ) -> uuid.UUID:
-        """Save one L2/L3 memory; returns its Qdrant embedding_id.
-
-        With ``db`` the row is flushed into the caller's transaction (caller
-        commits); without it the insert runs via ``run_db_task``.
-        """
         if not content or not content.strip():
             raise ValueError("Nội dung bộ nhớ không được để trống")
         content = content.strip()
         layer = _coerce_layer(layer, project_id)
         content_hash = memory_content_hash(content)
 
-        # 1. Cheap hash dedup (also makes Celery retries idempotent).
         if db is not None:
             existing = _find_by_hash(db, user_id, project_id, content_hash)
         else:
@@ -327,13 +285,11 @@ class MemoryService:
             MEMORY_DEDUP_HITS_TOTAL.labels(kind="hash").inc()
             return uuid.UUID(existing["embedding_id"])
 
-        # 2. Embed via the gateway (BYOK/platform route resolution inside).
         vectors = await MemoryService._embed([content], caller="memory.save")
         if not vectors:
             raise ValueError("Không thể tạo embedding cho nội dung bộ nhớ")
         vector = vectors[0]
 
-        # 3. Cosine dedup before a redundant upsert.
         duplicate = await MemoryService._cosine_duplicate(user_id, project_id, vector)
         if duplicate:
             MEMORY_DEDUP_HITS_TOTAL.labels(kind="cosine").inc()
@@ -375,7 +331,6 @@ class MemoryService:
                     _commit_insert, data, operation="memory.save"
                 )
         except Exception:
-            # Never leave an orphan vector without its Postgres row.
             await asyncio.to_thread(_delete_vector_best_effort, embedding_id)
             raise
         return embedding_id
@@ -411,7 +366,6 @@ class MemoryService:
                 return data
         return None
 
-    # -- recall ----------------------------------------------------------------
     @staticmethod
     @service_boundary("memory.recall_candidates")
     async def recall_candidates(
@@ -421,11 +375,6 @@ class MemoryService:
         k: int = 10,
         score_threshold: float = 0.4,
     ) -> list[dict]:
-        """Top-k active memories for (project ∪ global), ownership-scoped.
-
-        Vector hits are hydrated against Postgres; the row decides scope and
-        layer, so points predating the payload backfill still recall.
-        """
         if not settings.MEMORY_RECALL_ENABLED:
             return []
         if not query or not query.strip():
@@ -445,9 +394,7 @@ class MemoryService:
                 operation="memory.recall_fallback",
             )
         vector = vectors[0]
-        # Two scoped searches merged (project rows + global rows): the
-        # installed qdrant-client Filter has no minimum_should_match, and
-        # hydration against Postgres re-checks scope either way.
+
         project_values = [str(project_id)] if project_id else []
         project_values.append("")
         results = None
@@ -511,7 +458,6 @@ class MemoryService:
         score_threshold: float = 0.4,
         project_id: uuid.UUID | str | None = None,
     ) -> list[str]:
-        """Backward-compatible content-only recall (planner/tests)."""
         if not query or not query.strip():
             return []
         candidates = await MemoryService.recall_candidates(
@@ -527,8 +473,6 @@ class MemoryService:
         project_id: uuid.UUID | str | None = None,
         query: str = "",
     ) -> MemoryRecallContextDTO:
-        """3-layer bundle: L1 stamps (days_ago, 7d window) + L2 + L3 rows,
-        each capped by its settings token budget."""
         if not settings.MEMORY_RECALL_ENABLED:
             return MemoryRecallContextDTO()
         stamp_dicts = await run_db_task(
@@ -560,7 +504,6 @@ class MemoryService:
                 l3_used += cost
         return MemoryRecallContextDTO(l1_recent=l1, l2_project=l2, l3_global=l3)
 
-    # -- update / delete / list (Tier 6 backing) --------------------------------
     @staticmethod
     @service_boundary("memory.update")
     async def update_memory(
@@ -569,8 +512,6 @@ class MemoryService:
         content: str,
         db: Session | None = None,
     ) -> dict | None:
-        """Edit content: re-embed + upsert new vector, commit DB, then delete
-        the old vector. Returns the updated row dict or None (not owned)."""
         if not content or not content.strip():
             raise ValueError("Nội dung bộ nhớ không được để trống")
         content = content.strip()
@@ -628,7 +569,7 @@ class MemoryService:
         if updated is None:
             await asyncio.to_thread(_delete_vector_best_effort, new_embedding_id)
             return None
-        # DB committed: stale vector removal is best-effort + resync.
+
         try:
             await asyncio.to_thread(
                 qdrant_manager.delete_vector,
@@ -650,7 +591,6 @@ class MemoryService:
         memory_id: uuid.UUID,
         db: Session | None = None,
     ) -> bool:
-        """Hard-delete the row (commit first), then delete its vector."""
         if db is not None:
             existing = _get_owned(db, user_id, memory_id)
             if existing is None:

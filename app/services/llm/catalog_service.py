@@ -5,14 +5,6 @@ from app.schemas.dto.llm_catalog import LlmProviderCatalogResponse
 
 
 class LlmCatalogService:
-    """Read-only provider catalog for settings/composer surfaces.
-
-    The catalog is static deployment data (see ``core.llm.catalog``), so
-    this service needs no repository/UoW; it only resolves each entry's
-    effective default model against current settings and derives the
-    per-model reasoning levels from the shared family table.
-    """
-
     @service_boundary("List LLM Provider Catalog")
     def list_providers(self) -> list[LlmProviderCatalogResponse]:
         providers: list[LlmProviderCatalogResponse] = []

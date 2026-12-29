@@ -13,18 +13,17 @@ async def link_handler(
     project_id: UUID,
     pipeline_state
 ) -> Dict[str, Any]:
-
     document = uow.documents.get(document_id)
-    
+
     if not document:
         raise ValueError(f"Document {document_id} not found")
-    
+
     all_chunk_ids = pipeline_state.new_chunk_ids + pipeline_state.existing_chunk_ids
-    
+
     if not all_chunk_ids:
         logger.warning(f"No chunks to link for document {document_id}")
         return {}
-    
+
     linked_count = 0
     try:
         chunk_uuids = [UUID(cid) for cid in all_chunk_ids]
@@ -39,13 +38,13 @@ async def link_handler(
                 linked_count += 1
             except Exception as inner_e:
                 logger.error(f"Failed to create individual link for chunk {chunk_id}: {inner_e}")
-    
+
     pipeline_state.actual_link_count = linked_count
     logger.info(
         f"Created {linked_count} chunk-document links for document {document_id} "
         f"(actual_link_count={pipeline_state.actual_link_count})"
     )
-    
+
     return {
         "linked_count": linked_count,
         "actual_link_count": linked_count,

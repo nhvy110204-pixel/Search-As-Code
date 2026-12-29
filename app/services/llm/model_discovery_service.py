@@ -1,25 +1,3 @@
-"""Live model discovery against a provider's own ``/models`` endpoint.
-
-The settings UI lets a user paste a BYOK key before saving it; this
-service resolves the credential against the provider that will serve it
-and returns the model ids that key can actually see. It follows the
-provider's native shape:
-
-* OpenAI-compatible (``openai``/``deepseek`` here; the remaining compat
-  providers route the same way): ``GET {base}/models`` with a Bearer
-  token, ids under ``data[].id``.
-* Anthropic: ``GET {base}/v1/models`` with ``x-api-key`` +
-  ``anthropic-version``, ids under ``data[].id``.
-* Google: ``GET {base}/v1beta/models?key=...``, ids under
-  ``models[].name`` (``models/`` prefix stripped), keeping only entries
-  that can generate content when the provider says so.
-
-Security: the supplied key is used only in the outbound headers/query
-and is never logged, returned, or included in error messages (provider
-error text is passed through ``redact_secrets`` and the raw key is
-scrubbed explicitly, which matters for Google where the key rides in
-the URL and therefore in httpx exception text).
-"""
 from __future__ import annotations
 
 import logging
@@ -37,7 +15,7 @@ from app.schemas.dto.llm_discovery import (
 
 logger = logging.getLogger(__name__)
 
-#: The providers the settings UI may offer (see core.llm.catalog).
+
 DISCOVERY_PROVIDERS = frozenset({"openai", "anthropic", "google", "deepseek", "nvidia"})
 
 _DEFAULT_BASE_URLS: dict[str, str] = {
@@ -52,7 +30,6 @@ _ANTHROPIC_VERSION = "2023-06-01"
 
 
 def _scrub(text: str, api_key: str) -> str:
-    """Remove the probe key (and anything key-shaped) from *text*."""
     scrubbed = redact_secrets(text or "")
     if api_key:
         scrubbed = scrubbed.replace(api_key, "[REDACTED]")
@@ -100,8 +77,7 @@ def _parse_google_models(payload: object) -> list[str]:
         if not isinstance(entry, dict):
             continue
         methods = entry.get("supportedGenerationMethods")
-        # Only filter when the provider actually tells us the methods;
-        # an absent field means "unknown", not "cannot generate".
+
         if isinstance(methods, list) and "generateContent" not in methods:
             continue
         name = str(entry.get("name") or "").strip()
@@ -122,8 +98,6 @@ def _dedupe(values) -> list[str]:
 
 
 class ModelDiscoveryService:
-    """Resolve a pasted BYOK key to the live model ids it can access."""
-
     def __init__(
         self,
         *,
@@ -144,7 +118,7 @@ class ModelDiscoveryService:
             }, None
         if provider == "google":
             return f"{base}/v1beta/models", {}, {"key": api_key}
-        # openai / deepseek (OpenAI-compatible wire shape).
+
         return f"{base}/models", {"Authorization": f"Bearer {api_key}"}, None
 
     @service_boundary("Discover LLM Models")
@@ -174,8 +148,6 @@ class ModelDiscoveryService:
                 detail="Hết thời gian chờ khi truy vấn nhà cung cấp.",
             ) from None
         except httpx.HTTPError as exc:
-            # httpx errors embed the request URL; for Google that URL
-            # carries the key in the query string, so scrub before relay.
             raise HTTPException(
                 status_code=502,
                 detail=_scrub(
@@ -205,14 +177,12 @@ class ModelDiscoveryService:
 
 
 def _provider_error_detail(response: httpx.Response, api_key: str) -> str:
-    """Provider-facing error text with the probe key scrubbed out."""
     provider_message = ""
     try:
         payload = response.json()
     except ValueError:
         payload = None
     if isinstance(payload, dict):
-        # OpenAI/Anthropic: {"error": {"message": ...}}; Google: {"error": {"message": ...}} too.
         error = payload.get("error")
         if isinstance(error, dict):
             provider_message = str(error.get("message") or "").strip()

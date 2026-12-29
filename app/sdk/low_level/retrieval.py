@@ -1,7 +1,6 @@
-"""Facade for low-level retrieval SDK (search, outline, fanout, telemetry)."""
 from __future__ import annotations
 
-import os  # re-exported for test patch targets
+import os
 from app.core.database import SessionLocal
 from app.core.qdrant import qdrant_manager
 from app.core.unit_of_work import UnitOfWork

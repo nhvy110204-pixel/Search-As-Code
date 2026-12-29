@@ -1,35 +1,3 @@
-"""Native Google Gemini adapter.
-
-Mirrors ``OpenAICompatAdapter``'s contract exactly (``complete`` /
-``stream`` returning ``LLMResult`` / ``LLMStreamChunk``) via the official
-``google.genai`` SDK async surface (``Client.aio.models``). SDK exceptions
-propagate untouched — ``gateway.py`` maps them via ``retry``.
-
-Reasoning-effort mapping (validated defensively against
-``catalog.supported_reasoning_efforts``; unsupported levels send no
-thinking config at all):
-
-===================  =====================================================
-level                wire form (``thinking_config``)
-===================  =====================================================
-``none``             ``{"thinking_budget": 0}`` (thinking off; Gemini 2.5)
-``minimal..high``    ``{"thinking_level": <level>}`` on the Gemini 3
-                     family; ``{"thinking_budget": N}`` on 2.5 with
-                     N = minimal 1024 / low 2048 / medium 4096 / high 8192
-===================  =====================================================
-
-Enabled thinking also sets ``include_thoughts=True`` so thought parts
-surface as ``delta_reasoning`` / ``LLMResult.reasoning`` instead of being
-discarded by the SDK.
-
-``response_format``: a JSON-mode request (``{"type": "json_object"}`` or
-OpenAI-style ``json_schema``) maps to ``response_mime_type=
-"application/json"``; anything else is ignored.
-
-Config/contents are passed as plain dicts (the SDK accepts
-``GenerateContentConfigDict`` / ``ContentDict``), which keeps the wire
-shape explicit and trivially recordable by test fakes.
-"""
 from __future__ import annotations
 
 import inspect
@@ -72,7 +40,6 @@ def _contains_awaitable(value: Any) -> bool:
 
 
 def _thinking_config(route: LLMRouteConfig, effort: str | None) -> dict[str, Any] | None:
-    """Map a validated reasoning level to a Gemini ``thinking_config`` dict."""
     if not effort:
         return None
     if effort not in supported_reasoning_efforts(route.provider, route.model):
@@ -99,13 +66,6 @@ def _function_call_args(raw_arguments: Any) -> dict[str, Any]:
 
 
 def _assistant_parts(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
-    """Gemini parts for an assistant message carrying tool calls.
-
-    Each normalized call becomes ``{"function_call": {"name": ..., "args": {...}}}``
-    (the id->name pairing is recorded by the caller for any following
-    ``function_response``). Returns ``None`` for plain assistant turns so
-    they keep the legacy ``[{"text": ...}]`` shape.
-    """
     parts: list[dict[str, Any]] = []
     text = _content_to_text(message.get("content"))
     calls: list[dict[str, Any]] = []
@@ -127,7 +87,7 @@ def _assistant_parts(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
                 "name": name,
             }
         )
-    # Pre-shaped Gemini parts in a content list (function_call parts) pass through.
+
     shaped: list[dict[str, Any]] = []
     content = message.get("content")
     if isinstance(content, (list, tuple)):
@@ -153,16 +113,6 @@ def _assistant_parts(message: Mapping[str, Any]) -> list[dict[str, Any]] | None:
 
 
 def _split_contents(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
-    """Split system messages into ``system_instruction``; map roles to Gemini.
-
-    Tool shaping: ``tool`` messages become ``function_response`` parts
-    (``{"name": <tool>, "response": {"result": <text>}}``) in a user
-    content; consecutive tool messages group into ONE user content.
-    The name comes from the tool message itself when present, else from
-    the preceding assistant ``tool_calls`` entry with the matching id.
-    Assistant ``tool_calls`` become ``function_call`` parts in a model
-    content. Messages with no tool channel convert exactly as before.
-    """
     system_parts: list[str] = []
     contents: list[dict[str, Any]] = []
     pending_responses: list[dict[str, Any]] = []
@@ -195,8 +145,6 @@ def _split_contents(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
             continue
         _flush_responses()
         if role == "assistant":
-            # Record id -> name before emitting so a following tool
-            # message can resolve its function_response name.
             for call in message.get("tool_calls") or []:
                 if isinstance(call, Mapping):
                     fn = call.get("function")
@@ -226,7 +174,6 @@ def _split_contents(messages: Any) -> tuple[str | None, list[dict[str, Any]]]:
 
 
 def _usage(raw: Any) -> dict[str, int] | None:
-    """Map ``GenerateContentResponseUsageMetadata`` onto ``normalize_usage``."""
     if raw is None:
         return None
     mapped = {
@@ -251,7 +198,6 @@ def _is_json_response_format(response_format: dict[str, Any] | None) -> bool:
 
 
 def _tool_call(index: int, function_call: Any) -> dict[str, Any]:
-    """Same dict shape as ``openai_compat._normalize_tool_calls``."""
     return {
         "index": index,
         "id": _get(function_call, "id"),
@@ -261,13 +207,6 @@ def _tool_call(index: int, function_call: Any) -> dict[str, Any]:
 
 
 def _google_tools(tools: Any) -> list[dict[str, Any]]:
-    """Translate neutral schemas to a Gemini ``tools`` config value.
-
-    Produces ``[{"function_declarations": [{name, description,
-    parameters}]}]``. ``parameters`` is kept nearly verbatim; only the
-    top-level ``$schema`` keyword (which Gemini rejects) is dropped.
-    Accepts both the OpenAI function form and the bare neutral form.
-    """
     declarations: list[dict[str, Any]] = []
     for tool in tools or []:
         if not isinstance(tool, Mapping):
@@ -306,15 +245,13 @@ def _finish_reason(response: Any) -> str | None:
     reason = _get(candidates[0], "finish_reason")
     if reason is None:
         return None
-    # SDK enum (FinishReason.STOP) or plain string from a fake.
+
     return str(getattr(reason, "value", reason)).lower() or None
 
 
 class GoogleAdapter:
-    """Native Google Gemini adapter; same contract as the OpenAI adapter."""
-
     def __init__(self, client_factory: Any = None, *, client_pool: Any = None) -> None:
-        _ = client_pool  # accepted for uniform gateway wiring; see anthropic.py
+        _ = client_pool
         self._client_factory = client_factory
         self._clients: dict[tuple[str, str | None], Any] = {}
 
@@ -349,7 +286,6 @@ class GoogleAdapter:
 
     @staticmethod
     def _models(client: Any) -> Any:
-        """Async models surface: ``client.aio.models`` (fallback ``.models``)."""
         aio = _get(client, "aio")
         if aio is not None:
             models = _get(aio, "models")
@@ -431,8 +367,6 @@ class GoogleAdapter:
             else:
                 text_parts.append(str(text))
         if not text_parts and not tool_calls:
-            # ``response.text`` is a convenience accessor over the same parts
-            # (it warns on non-text parts, so only consult it as a fallback).
             fallback_text = _get(response, "text")
             if isinstance(fallback_text, str) and fallback_text:
                 text_parts.append(fallback_text)
@@ -481,9 +415,6 @@ class GoogleAdapter:
         if _contains_awaitable(stream):
             stream = await stream
 
-        # Each functionCall part is already complete, but all calls are
-        # buffered and emitted together on the finishing chunk so every
-        # adapter surfaces tool_calls in exactly one place (see openai).
         pending_tool_calls: list[dict[str, Any]] = []
         tool_calls_emitted = False
         last_model = route.model

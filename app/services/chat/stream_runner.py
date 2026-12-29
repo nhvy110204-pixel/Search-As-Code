@@ -1,4 +1,3 @@
-"""Runtime helpers for ChatStreamService (budget, runner factory, rate limits, deltas)."""
 from __future__ import annotations
 
 import asyncio
@@ -40,7 +39,6 @@ _PENDING_BUDGET_FLUSH_TASKS: set[asyncio.Task] = set()
 
 
 def _schedule_budget_flush(coro) -> asyncio.Task:
-    """Run a budget flush as a background task and keep a strong reference."""
     task = asyncio.ensure_future(coro)
     _PENDING_BUDGET_FLUSH_TASKS.add(task)
     task.add_done_callback(_PENDING_BUDGET_FLUSH_TASKS.discard)
@@ -48,7 +46,6 @@ def _schedule_budget_flush(coro) -> asyncio.Task:
 
 
 def _create_native_runner(bus: StreamBus, cancellation: CancellationController) -> AgentLoopRunner:
-    """Build the native runner (Phase 3). Patchable seam for tests."""
     from app.services.admin.runtime_config_service import get_runtime_bool
 
     host = (
@@ -60,8 +57,6 @@ def _create_native_runner(bus: StreamBus, cancellation: CancellationController) 
 
 
 class _StepUsageAccumulator:
-    """Collects the token usage of the LLM steps of a single stream."""
-
     def __init__(self) -> None:
         self._usage_by_run: dict[str, tuple[int, int]] = {}
         self._pending_steps: set[str] = set()
@@ -72,13 +67,11 @@ class _StepUsageAccumulator:
 
     @property
     def has_pending_step(self) -> bool:
-        """True when the pending usage belongs to at least one LLM step."""
         return bool(self._pending_steps)
 
     def record(
         self, run_key: str, input_tokens: int, output_tokens: int
     ) -> tuple[int, int]:
-        """Register the usage of an LLM run and return the newly seen tokens."""
         if run_key:
             key = run_key
         else:
@@ -98,14 +91,12 @@ class _StepUsageAccumulator:
         return delta_input, delta_output
 
     def take(self) -> tuple[int, int]:
-        """Return the pending usage and reset the accumulator."""
         pending = (self.input_tokens, self.output_tokens)
         self.input_tokens = 0
         self.output_tokens = 0
         return pending
 
     def clear_pending_steps(self) -> None:
-        """Forget the steps that have just been written to the budget."""
         self._pending_steps.clear()
 
 
@@ -115,7 +106,6 @@ def _register_run_in_rate_limits(
     *,
     include_active: bool,
 ) -> None:
-    """Register a chat run in the Redis rate limiter windows (blocking)."""
     r = redis_cache_service.redis
     if r is None:
         return
@@ -137,7 +127,6 @@ def _register_run_in_rate_limits(
 
 
 def _delta_text_from_event(event: Any) -> str:
-    """Extract streamed text from an SSE event dict (for memory extraction)."""
     if not isinstance(event, Mapping):
         return ""
     if event.get("event") not in (None, "message.delta"):

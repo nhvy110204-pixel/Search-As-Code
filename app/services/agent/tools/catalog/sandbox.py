@@ -1,5 +1,3 @@
-"""sandbox.exec tool: wraps SandboxExecutor (AST validation + runner kept)."""
-
 from __future__ import annotations
 
 import logging

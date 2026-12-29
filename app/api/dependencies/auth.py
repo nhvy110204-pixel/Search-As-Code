@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 def _profile_checksum(user_data: dict[str, Any]) -> str:
-    """Checksum của toàn bộ profile được cache (không bao gồm secret)."""
     parts = [
         str(user_data.get("id")),
         str(user_data.get("username")),
@@ -60,7 +59,6 @@ def get_current_user(
 
     user_id = decode_access_token(credentials.credentials)
 
-    # 1. Try to fetch user from Redis Cache
     cache_key = f"user:session:{user_id}"
     try:
         r = redis_cache_service.redis
@@ -69,9 +67,7 @@ def get_current_user(
             if cached_data:
                 user_data = json.loads(cached_data)
 
-                # Verify checksum to ensure data integrity
                 if user_data.get("checksum") == _profile_checksum(user_data):
-                    # Construct transient User model (never caches actual custom API keys)
                     user = User(
                         id=uuid.UUID(user_data["id"]),
                         username=user_data["username"],
@@ -100,7 +96,6 @@ def get_current_user(
     except Exception as e:
         logger.warning("Redis user session cache error: %s. Falling back to DB.", e)
 
-    # 2. Cache Miss: Query PostgreSQL
     user = UserRepository(db).get_user(user_id)
     if not user or user.is_deleted or not user.is_active:
         raise HTTPException(
@@ -109,7 +104,6 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # 3. Populate Redis Cache (Flag + Checksum)
     try:
         r = redis_cache_service.redis
         if r is not None:
@@ -140,7 +134,6 @@ def get_current_user(
 
 
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    """Bắt buộc quyền Admin cho các endpoint quản trị hệ thống."""
     allowlist = {
         str(email).strip().lower()
         for email in (getattr(settings, "ADMIN_EMAILS", None) or [])

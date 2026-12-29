@@ -1,4 +1,3 @@
-"""Durable journal, attachment consumer, heartbeat, and stale-run reclaim helpers."""
 from __future__ import annotations
 
 import asyncio
@@ -102,7 +101,6 @@ async def pump_events(
 
 
 async def watch_attachment_grace(attachment: StreamAttachment) -> None:
-    """Cancel a detached producer nobody resumed within the grace window."""
     grace = float(settings.CHAT_STREAM_DISCONNECT_GRACE_SECONDS)
     if grace <= 0:
         grace = 120.0
@@ -126,7 +124,6 @@ async def watch_attachment_grace(attachment: StreamAttachment) -> None:
 async def consume_attachment(
     attachment: StreamAttachment, after_event_id: int
 ) -> AsyncIterator[dict[str, str]]:
-    """Yield buffered events with id > cursor, then live events by cursor."""
     attachment.consumers += 1
     attachment.last_active_at = time.monotonic()
     cursor = after_event_id or 0
@@ -170,7 +167,6 @@ async def consume_attachment(
 def persist_stream_events(
     session_factory: Any, run_id: str, events: list[dict[str, str]]
 ) -> None:
-    """Journal pumped events durably (best-effort)."""
     if not events:
         return
     uow_cls = _stream_uow_cls()
@@ -191,7 +187,6 @@ def persist_stream_events(
 def load_journal_events(
     session_factory: Any, run_id: uuid.UUID, after_seq: int = 0
 ) -> tuple[list[dict[str, str]], str | None, Any]:
-    """Return (journaled events after ``after_seq``, run status, run updated_at)."""
     uow_cls = _stream_uow_cls()
     session = session_factory()
     try:
@@ -224,7 +219,6 @@ def load_journal_events(
 async def consume_db_events(
     service: Any, run_id: str, after_seq: int
 ) -> AsyncIterator[dict[str, str]]:
-    """Poll the durable journal until the run reaches a terminal status."""
     cursor = after_seq or 0
     total_timeout = float(settings.CHAT_STREAM_TOTAL_TIMEOUT_SECONDS or 600)
     started = time.monotonic()
@@ -274,7 +268,6 @@ def is_stale_run(run: Any) -> bool:
 
 
 def touch_run(session_factory: Any, run_id: str) -> None:
-    """Advance the run heartbeat (producer lease) timestamp."""
     uow_cls = _stream_uow_cls()
     session = session_factory()
     try:
@@ -321,7 +314,6 @@ def reclaim_stale_run_by_id(service: Any, run_id: str) -> None:
 
 
 def reclaim_stale_run(service: Any, run: Any) -> None:
-    """Settle a STARTED/STREAMING run whose owner is gone as FAILED."""
     if get_stream_registry().get(str(run.id)) is not None:
         return
     uow_cls = _stream_uow_cls()
@@ -390,7 +382,6 @@ def reclaim_stale_run(service: Any, run: Any) -> None:
 
 
 def reap_stale_streaming_runs(service: Any) -> int:
-    """Startup/lazy sweep: settle STARTED/STREAMING runs whose owner is gone."""
     uow_cls = _stream_uow_cls()
     stale_after = int(settings.CHAT_STREAM_STALE_RUN_SECONDS or 30)
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after)

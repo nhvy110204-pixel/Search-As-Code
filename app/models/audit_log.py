@@ -32,11 +32,11 @@ class AuditLog(AuditLogMixin, Base):
         String(100),
         nullable=False,
         index=True
-    )  # e.g., "document.delete", "api_key.create"
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False
-    )  # "success" | "failed"
+    )
 
     context: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
@@ -54,7 +54,6 @@ class AuditLog(AuditLogMixin, Base):
         nullable=True
     )
 
-    # Relationships
     user: Mapped[Optional["User"]] = relationship("User", back_populates="audit_logs")
     project: Mapped[Optional["Project"]] = relationship("Project", back_populates="audit_logs")
 

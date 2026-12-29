@@ -25,8 +25,6 @@ class ModelService:
 
     @staticmethod
     def get_openai_models(api_key: str | list[str] | tuple[str, ...] | None = None) -> ModelsResponse:
-        # DeepTutor boundary rule: reduce credential lists to one key here,
-        # never let a list reach an SDK/header (renders as "['sk-a']" -> 401).
         key = (
             primary_api_key(api_key)
             or primary_api_key(getattr(settings, "PLATFORM_API_KEYS", []))
@@ -43,7 +41,7 @@ class ModelService:
         except Exception as exc:
             err_msg = str(exc).lower()
             is_auth_error = any(x in err_msg for x in ["invalid_api_key", "incorrect api key", "unauthorized", "401", "authentication"])
-            
+
             if not is_auth_error:
                 import logging
                 logger = logging.getLogger(__name__)

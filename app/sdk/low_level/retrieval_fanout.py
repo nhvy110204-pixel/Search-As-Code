@@ -1,4 +1,3 @@
-"""Multi-query fanout and SDK operation telemetry for the retrieval SDK."""
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +40,6 @@ def _facade():
 
 
 def _resolve_sdk_operation_context() -> tuple[uuid.UUID, int] | None:
-    """Resolve the task/turn a telemetry row belongs to."""
     if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
         return None
 
@@ -92,7 +90,6 @@ def log_sdk_operation(
     duration_ms: Optional[int],
     cost_usd: Optional[float] = None,
 ):
-    """Persist one SDK operation telemetry row (blocking, sync callers)."""
     resolved = _resolve_sdk_operation_context()
     if resolved is None:
         return
@@ -129,7 +126,6 @@ async def log_sdk_operation_async(
     duration_ms: Optional[int],
     cost_usd: Optional[float] = None,
 ):
-    """Persist one SDK operation telemetry row off the event loop."""
     resolved = _resolve_sdk_operation_context()
     if resolved is None:
         return
@@ -184,12 +180,10 @@ def _fanout_artifact_target() -> tuple[Path, str, int] | None:
 
 
 def _resolve_variant_query(variant: str, base_query: str) -> str:
-    """Turn a variant template into the final query string."""
     return variant.format(q=base_query) if "{q}" in variant else f"{variant} {base_query}"
 
 
 def _resolve_fanout_concurrency(concurrency: int | None) -> int:
-    """Resolve the effective fanout concurrency."""
     requested = (
         settings.SDK_FANOUT_MAX_CONCURRENCY if concurrency is None else int(concurrency)
     )
@@ -204,7 +198,6 @@ async def fanout_detailed(
     limit_per_variant: int | None = None,
     top_k: int | None = None,
 ) -> FanoutOutcome:
-    """Fan-out with partial-aware status."""
     if not variants:
         raise ValueError("variants must not be empty")
 
@@ -306,7 +299,6 @@ async def fanout(
     variants: List[str],
     concurrency: int | None = None,
 ) -> List[SearchHit]:
-    """Backward-compatible fanout returning only the deduplicated hits."""
     outcome = await fanout_detailed(
         base_query,
         variants,

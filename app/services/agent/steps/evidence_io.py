@@ -31,7 +31,6 @@ def load_turn_evidence(
     run_id: str,
     turn_id: int,
 ) -> EvidenceArtifactLoad:
-    """Load and deterministically aggregate only artifacts for this run and turn."""
     candidates = sorted(
         (
             path

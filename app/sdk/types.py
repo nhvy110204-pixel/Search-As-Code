@@ -63,8 +63,6 @@ class SearchQuery(BaseModel):
 
 @dataclass(frozen=True)
 class FanoutOutcome:
-    """Detailed fanout result that keeps partial evidence explicitly marked."""
-
     hits: List[SearchHit] = field(default_factory=list)
     variant_status: Dict[str, str] = field(default_factory=dict)
     degraded: bool = False

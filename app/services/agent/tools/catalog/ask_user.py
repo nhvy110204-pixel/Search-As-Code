@@ -1,17 +1,3 @@
-"""ask.user tool: the model asks the user a question mid-run (Lát J3).
-
-The handler *pauses the turn in place*: it opens a pending interaction,
-emits the public ``agent.question`` event (the client renders the takeover
-composer), waits for the answer on the interaction answer endpoint, and
-hands the answer back to the model as the tool result. Nothing is re-run,
-no state is discarded — the same turn continues from where it stopped,
-exactly the DeepTutor ``ToolResult.pause_for_user`` shape.
-
-The emit hook travels in ``ToolContext.extras["emit_event"]`` (host-side
-only, like the bus itself): a turn without a host bus (unit test, planner
-batch) answers with a clear business failure instead of silently blocking.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -36,14 +22,11 @@ from app.services.agent.tools.contract import (
 
 logger = logging.getLogger(__name__)
 
-#: Max options the model may propose (kept small so the takeover composer
-#: stays one short column).
+
 _MAX_OPTIONS = 6
 
 
 class AskUserOption(BaseModel):
-    """One suggested answer (harness ``AskUserQuestionOption`` shape)."""
-
     label: str = Field(..., description="The answer text shown to the user.")
     description: str = Field(
         default="",
@@ -55,8 +38,6 @@ class AskUserOption(BaseModel):
 
 
 class AskUserQuestionInput(BaseModel):
-    """One question of a batch ask (DeepTutor/harness multi-question card)."""
-
     question: str = Field(
         ...,
         description="The question text, in the language of the conversation.",
@@ -80,13 +61,10 @@ class AskUserQuestionInput(BaseModel):
         ]
 
 
-#: Max questions in one batch ask (kept pageable in the takeover card).
 _MAX_QUESTIONS = 4
 
 
 class AskUserArgs(BaseModel):
-    """Arguments of ``ask.user`` (model-facing)."""
-
     question: str = Field(
         default="",
         description=(
@@ -116,7 +94,6 @@ class AskUserArgs(BaseModel):
     @field_validator("options", mode="before")
     @classmethod
     def _coerce_string_options(cls, value: Any) -> Any:
-        """Plain-string options (what most models emit) become label-only."""
         if not isinstance(value, list):
             return value
         return [
@@ -139,7 +116,6 @@ def _emit(ctx: ToolContext, payload: dict[str, Any]) -> None:
 
 
 def _resolve_questions(args: AskUserArgs) -> list[dict[str, Any]]:
-    """Batch (``questions``) wins; otherwise the legacy single fields."""
     resolved: list[dict[str, Any]] = []
     for item in args.questions or []:
         text = (item.question or "").strip()
@@ -189,10 +165,6 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
     if ctx.run_id is not None:
         last = broker.last_answered_question(str(ctx.run_id))
         if last is not None:
-            # One question per run. The model re-asks after getting an answer
-            # (seen live, turn after turn, sometimes reworded), so hand the
-            # earlier answer back instead of reopening the panel and trapping
-            # the user in a loop.
             _prev_question, previous = last
             exact = broker.find_answered_question(str(ctx.run_id), question) is not None
             logger.info(
@@ -226,9 +198,6 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
 
     emit_hook = (ctx.extras or {}).get("emit_event")
     if not callable(emit_hook) or ctx.run_id is None:
-        # No host bus / no run identity: pausing would hang the turn with
-        # nobody able to answer it. Fail closed and let the model continue
-        # with the best answer it can give.
         return ToolResult(
             content=(
                 "The user could not be asked (no interactive session is attached "
@@ -265,7 +234,7 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             "run_id": str(ctx.run_id),
         },
     )
-    # Human time, not run time (see CancellationController.pause_deadline).
+
     pause_turn_deadline(ctx.cancellation)
     try:
         answer = await broker.wait(
@@ -276,16 +245,12 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
     except BaseException:
         raise
     finally:
-        # Always drop the pending state (a late answer must not linger for
-        # the TTL) and hand the run deadline back.
         resume_turn_deadline(ctx.cancellation)
         broker.release(request.id)
     if answer is None:
         if ctx.is_cancelled():
-            # The turn is being cancelled; the model never sees this result.
             raise ToolError("ask.user aborted: the run was cancelled")
-        # A timed-out question still counts as this run's one question: a
-        # second ask returns this same notice instead of reopening the panel.
+
         broker.record_answered_question(str(ctx.run_id), question, "")
         _emit(
             ctx,
@@ -305,8 +270,7 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
             success=True,
             metadata={"error_type": "AnswerTimeout", "tool": "ask.user"},
         )
-    # Record even when the answer arrived via Redis from another worker
-    # (``answer()`` only sees the pending request in its own process).
+
     broker.record_answered_question(str(ctx.run_id), question, answer.answer)
     _emit(
         ctx,
@@ -331,7 +295,6 @@ async def _ask_user_handler(ctx: ToolContext, args: AskUserArgs) -> ToolResult:
 
 
 def register_ask_user_tools(register) -> None:
-    """Register ``ask.user`` (model-callable; mounted only in interactive runs)."""
     register(
         ToolDefinition(
             name="ask.user",

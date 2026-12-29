@@ -1,16 +1,3 @@
-"""Error mapping + step-boundary retry policy for LLMGateway (Phase 1).
-
-Mapping (single source of truth):
-``429 -> RATE_LIMITED`` (honours ``Retry-After``), ``401/403 ->
-AUTH_FAILED``, ``400/422 -> INVALID_REQUEST``, ``5xx -> SERVER_ERROR``,
-timeouts -> ``TIMEOUT``, transport failures -> ``CONNECTION_ERROR``, empty
-payloads -> ``EMPTY_RESPONSE``.
-
-Retry happens at *step boundaries* only: the whole operation (one complete
-call, one embed batch, or a stream before its first chunk) is retried with
-exponential backoff + jitter. Route fallback to
-``PLATFORM_FALLBACK_ROUTES`` is offered for platform calls only.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -41,11 +28,6 @@ def is_retryable(error: LLMError) -> bool:
     return error.code in _RETRYABLE_CODES
 
 
-#: Provider phrases for "input exceeds the model context window". Matched
-#: case-insensitively against the (redacted) error message / provider body.
-#: OpenAI/compat: "maximum context length" / code ``context_length_exceeded``;
-#: Anthropic: "prompt is too long"; Google: "input token count exceeds the
-#: maximum number of tokens"; plus common cross-provider variants.
 _CONTEXT_OVERFLOW_PHRASES = (
     "maximum context length",
     "context_length_exceeded",
@@ -79,11 +61,7 @@ def _error_text_of(exc: BaseException) -> str:
 
 
 def _overflow_candidate(exc: BaseException) -> bool:
-    """One exception in a chain: INVALID_REQUEST-family + overflow phrase."""
     if isinstance(exc, LLMError):
-        # Structured errors must be the 400/422 family (or an explicit 413);
-        # a phrase in some other code (e.g. a 500 quoting the words) is not
-        # treated as a context overflow.
         if exc.code != LLMFailureCode.INVALID_REQUEST and exc.status_code != 413:
             return False
     else:
@@ -97,13 +75,6 @@ def _overflow_candidate(exc: BaseException) -> bool:
 
 
 def is_context_overflow_error(exc: BaseException | None) -> bool:
-    """True when ``exc`` (or anything it wraps) is a context-length overflow.
-
-    Pure classifier: walks the ``__cause__``/``__context__`` chain (agent
-    loop errors wrap the provider ``LLMError`` as their cause) and requires
-    both the invalid-request family and a known provider overflow phrase.
-    Ordinary 400s (bad tools, bad params, ...) return False.
-    """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
@@ -157,7 +128,6 @@ def map_provider_error(
     provider: str = "",
     model: str = "",
 ) -> LLMError:
-    """Map any provider/transport exception onto the structured taxonomy."""
     if isinstance(exc, LLMError):
         return exc
     if isinstance(exc, asyncio.CancelledError):
@@ -231,11 +201,6 @@ def compute_backoff_delay(
     jitter: bool = True,
     random_fn: Callable[[float, float], float] = random.uniform,
 ) -> float:
-    """Delay before retrying ``attempt`` (0-based failure index).
-
-    ``Retry-After`` wins verbatim (no jitter, no cap below the header value)
-    so a 429 is always honoured; otherwise exponential backoff with jitter.
-    """
     if retry_after_seconds is not None and retry_after_seconds > 0:
         return float(retry_after_seconds)
     base = (
@@ -255,8 +220,6 @@ def compute_backoff_delay(
 
 
 class CancellationToken:
-    """Cooperative cancellation checked at retry/step boundaries."""
-
     def __init__(self) -> None:
         self._cancelled = False
 
@@ -320,7 +283,6 @@ async def run_with_retry(
     provider: str = "",
     model: str = "",
 ) -> T:
-    """Run ``operation`` retrying retryable LLM failures at the step boundary."""
     effective = policy or RetryPolicy.from_settings()
     attempts = max(1, effective.max_attempts)
     last_error: LLMError | None = None
@@ -333,7 +295,7 @@ async def run_with_retry(
             mapped = err
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # provider/transport failure
+        except Exception as exc:
             mapped = map_provider_error(exc, provider=provider, model=model)
         last_error = mapped
         if not is_retryable(mapped) or attempt == attempts - 1:
@@ -369,11 +331,6 @@ async def call_with_fallback_routes(
     provider: str = "",
     model: str = "",
 ) -> T:
-    """Try the primary route (with retries), then platform fallback routes.
-
-    Fallback routes are *only* consulted for platform calls; a BYOK route
-    failure always surfaces to the caller.
-    """
     routes = [primary_route]
     if is_platform:
         routes.extend(fallback_routes)

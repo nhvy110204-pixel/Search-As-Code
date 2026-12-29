@@ -1,4 +1,3 @@
-"""Preflight helpers for ChatStreamService (commands, citation mode, meta answers)."""
 from __future__ import annotations
 
 import logging
@@ -19,14 +18,12 @@ logger = logging.getLogger(__name__)
 
 
 def _user_turn_preferences(user: Any) -> dict[str, Any]:
-    """Slice-H preferences of an already-loaded user object (no DB read)."""
     from app.services.user.preferences_service import preferences_from_user
 
     return preferences_from_user(user)
 
 
 def _resolve_turn_commands(command_ids, disabled_commands=(), mode_id=None) -> list:
-    """Resolve command ids, dropping any the user disabled in settings."""
     disabled = {
         str(cid).strip().lower()
         for cid in (disabled_commands or ())
@@ -40,7 +37,6 @@ def _resolve_turn_commands(command_ids, disabled_commands=(), mode_id=None) -> l
 
 
 def _resolve_citation_mode(requested: str | None, command=None, user_default=None) -> str:
-    """Resolve one turn's citation mode."""
     if isinstance(requested, str):
         normalized = requested.strip().lower()
         if normalized in {"off", "verified"}:
@@ -119,7 +115,6 @@ def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
 def _meta_prior_evidence(
     history: list[dict[str, Any]], answer: str
 ) -> list[dict[str, Any]]:
-    """Prior citation records whose markers survive verbatim in a meta answer."""
     markers = {int(m) for m in re.findall(r"\[(\d+)\]", answer or "")}
     if not markers:
         return []
@@ -146,7 +141,6 @@ def _meta_prior_evidence(
 
 
 def _meta_public_citations(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Expose only validated prior evidence, retaining its original marker index."""
     from app.services.agent.runtime.sse_payloads import public_evidence_citations
 
     return public_evidence_citations(records)
@@ -159,7 +153,6 @@ async def run_meta_answer(
     personal_llm_config: dict[str, Any] | None,
     cancellation: CancellationController,
 ) -> tuple[str, int, int] | None:
-    """Answer a meta turn from conversation history via a direct gateway stream."""
     try:
         from app.core.utils import count_tokens
         from app.services.agent.prompts import load_prompt

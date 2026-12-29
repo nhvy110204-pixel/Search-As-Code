@@ -4,8 +4,6 @@ from pydantic import BaseModel, Field
 
 
 class UsageResponse(BaseModel):
-    """Mức sử dụng hiện tại của người dùng so với hạn mức gói tài khoản."""
-
     plan_id: str
     plan_label: str
     used_percent: int = Field(..., ge=0)

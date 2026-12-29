@@ -1,4 +1,3 @@
-"""Shared loop context, host protocol, error types, and state helpers."""
 from __future__ import annotations
 
 from typing import Any, Protocol
@@ -28,16 +27,14 @@ _RECOVERABLE_PROVIDER_ERRORS = {
 
 
 class RecoverableAgentError(RuntimeError):
-    """LLM failed retryably before any evidence exists (turn 1)."""
+    pass
 
 
 class TerminalAgentError(RuntimeError):
-    """LLM/step failed with no evidence to fall back on."""
+    pass
 
 
 class AgentHost(Protocol):
-    """Step implementations the native loop drives (nodes or test doubles)."""
-
     async def planner(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
     async def reasoner(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
     async def executor(self, state: dict[str, Any], config: Any = None) -> dict[str, Any]: ...
@@ -55,8 +52,6 @@ class AgentHost(Protocol):
 
 
 class NodeHost:
-    """Default host: the step services, unchanged."""
-
     async def planner(self, state, config=None):
         return await planner_node(state)
 
@@ -106,7 +101,6 @@ def _status_value(raw: Any) -> str:
 
 
 def _draft_score(results: Any, overall_status: Any) -> tuple[int, int]:
-    """Rank a validated draft: SUPPORTED results first, overall status second."""
     supported_count = 0
     for item in results or []:
         status = item.get("status") if isinstance(item, dict) else getattr(item, "status", None)
@@ -116,7 +110,6 @@ def _draft_score(results: Any, overall_status: Any) -> tuple[int, int]:
 
 
 def _draft_snapshot(values: dict[str, Any]) -> dict[str, Any]:
-    """Copy everything needed to re-emit a validator-passed draft."""
     snapshot: dict[str, Any] = {}
     for key in (
         "final_answer",
@@ -135,7 +128,6 @@ def _draft_snapshot(values: dict[str, Any]) -> dict[str, Any]:
 
 
 def _state_has_seeded_facets(values: dict[str, Any]) -> bool:
-    """True when the tracker/facets seeded by the planner are non-empty."""
     tracker = values.get("facet_tracker")
     tracker_facets = getattr(tracker, "facets", None)
     if isinstance(tracker_facets, list) and tracker_facets:

@@ -65,7 +65,6 @@ def _load_model(model_name: str) -> Any:
 
 
 def warmup_reranker(model_name: str | None = None) -> bool:
-    """Load the configured reranker once so the first search avoids model startup latency."""
     configured_model = model_name if model_name is not None else settings.RERANKER_MODEL_NAME
     if not configured_model:
         logger.info("Reranker preload skipped because no model is configured")

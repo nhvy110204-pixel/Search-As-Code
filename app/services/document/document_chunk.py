@@ -18,7 +18,6 @@ class DocumentChunkService(BaseService[DocumentChunk, DocumentChunkCreate, Docum
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
     ) -> DocumentChunkListResponse:
-        """Domain method: paginated chunk list."""
         chunks, total = self.chunk_repo.list_document_chunks(page=page, page_size=page_size, filters=filters)
         chunk_responses = [DocumentChunkResponse.model_validate(c) for c in chunks]
         return DocumentChunkListResponse(
@@ -30,7 +29,6 @@ class DocumentChunkService(BaseService[DocumentChunk, DocumentChunkCreate, Docum
 
     @service_boundary("Get Chunk by Embedding ID")
     def get_by_embedding_id(self, embedding_id: uuid.UUID) -> Optional[DocumentChunk]:
-        """Domain method: get chunk by embedding ID."""
         return self.chunk_repo.get_by_embedding_id(embedding_id)
 
     @service_boundary("Get Owned Document Chunk")
@@ -51,10 +49,8 @@ class DocumentChunkService(BaseService[DocumentChunk, DocumentChunkCreate, Docum
 
     @service_boundary("Get Chunks by Document")
     def get_by_document(self, document_id: uuid.UUID, skip: int = 0, limit: int = 100) -> List[DocumentChunk]:
-        """Domain method: get chunks by document."""
         return self.chunk_repo.get_by_document(document_id, skip=skip, limit=limit)
 
     @service_boundary("Delete Chunks by Document")
     def delete_by_document(self, document_id: uuid.UUID, hard: bool = False) -> int:
-        """Domain method: delete all chunks of a document."""
         return self.chunk_repo.delete_by_document(document_id, hard=hard)

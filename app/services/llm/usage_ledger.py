@@ -1,12 +1,3 @@
-"""Durable per-call LLM usage ledger (DeepTutor usage-ledger parity).
-
-Persists a run's collected ``TokenUsageRecord`` rows into
-``llm_usage_calls`` at run end. Only identifiers and numeric measurements
-are stored — never prompts, responses, credentials, or endpoint URLs.
-Fail-safe by design: any failure is logged and swallowed so accounting
-can never break a chat stream.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -20,7 +11,6 @@ logger = logging.getLogger(__name__)
 
 
 def _insert_records(session, rows: list[dict[str, Any]]) -> None:
-    # run_db_task injects the session as the first argument and closes it.
     if not rows:
         return
     session.add_all([LlmUsageCall(**row) for row in rows])
@@ -46,7 +36,6 @@ async def persist_usage_records(
     user_id: Any = None,
     project_id: Any = None,
 ) -> bool:
-    """Insert one ledger row per collected record; False on any failure."""
     if not records:
         return False
     rows: list[dict[str, Any]] = []

@@ -1,12 +1,3 @@
-"""Model context-window resolution for history budgeting.
-
-Adapted from DeepTutor `deeptutor/services/llm/context_window.py`
-(models.dev snapshot 2026-09-17, merged in catalog.py): known per-model
-capacities, family-marker fallback, and a hard ceiling. Used only to derive
-the history-compaction trigger from the routed model's real window instead
-of one fixed token constant for every model.
-"""
-
 from __future__ import annotations
 
 import re
@@ -31,8 +22,7 @@ KNOWN_LARGE_CONTEXT_MARKERS = (
     "grok",
 )
 
-# Context capacities only; never output/input token limits. Snapshot of
-# https://models.dev/api.json (2026-09-17), original provider entries.
+
 KNOWN_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-fable-5": 1000000,
     "claude-fable-5-1": 1000000,
@@ -130,9 +120,9 @@ KNOWN_CONTEXT_WINDOWS: dict[str, int] = {
     "minimax-m2.7": 204800,
     "minimax-m2.7-highspeed": 204800,
     "minimax-m3": 1000000,
-    # https://platform.minimax.io/docs/api-reference/text-openai-api (2026-10-20)
+
     "minimax-m3.1-flash": 1000000,
-    # OpenRouter /api/v1/models (2026-10-20), not direct API capacities.
+
     "minimax/minimax-m3.1-flash:free": 1000000,
     "minimax/minimax-m3": 1048576,
     "o1": 200000,
@@ -160,7 +150,6 @@ def known_context_window(model: str) -> int | None:
 
 
 def coerce_positive_int(value: Any) -> int | None:
-    """Parse a positive integer from arbitrary input."""
     try:
         parsed = int(str(value).strip())
     except (TypeError, ValueError):
@@ -169,7 +158,6 @@ def coerce_positive_int(value: Any) -> int | None:
 
 
 def looks_like_large_context_model(model: str) -> bool:
-    """Return True when a model family is typically backed by a large window."""
     normalized = (model or "").strip().lower()
     return any(marker in normalized for marker in KNOWN_LARGE_CONTEXT_MARKERS)
 
@@ -179,11 +167,10 @@ def default_context_window_for_model(
     model: str,
     max_tokens: Any = None,
 ) -> int:
-    """Return the fallback window used when no explicit model metadata exists."""
     known = known_context_window(model)
     if known is not None:
         return known
-    # Output limits cannot tell us the input + output context capacity.
+
     return (
         LARGE_CONTEXT_MODEL_DEFAULT
         if looks_like_large_context_model(model)
@@ -197,7 +184,6 @@ def resolve_effective_context_window(
     model: str,
     max_tokens: Any = None,
 ) -> int:
-    """Resolve the bounded history-planning window for the current model."""
     configured = coerce_positive_int(context_window)
     if configured is not None:
         return min(configured, MAX_EFFECTIVE_CONTEXT_WINDOW)

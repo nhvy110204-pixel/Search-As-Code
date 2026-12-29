@@ -13,14 +13,12 @@ if TYPE_CHECKING:
 
 
 class ChatMessage(AIEntityMixin, Base):
-    """Quản lý nhật ký hội thoại chi tiết. Hỗ trợ cơ chế Streaming an toàn và rẽ nhánh (Branching)."""
     __tablename__ = "chat_messages"
 
     session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
-    
-    # Cơ chế rẽ nhánh (Branching): Khi user ấn 'Regenerate' hoặc sửa tin nhắn cũ, tin nhắn mới sẽ có parent_id trỏ về tin nhắn cũ
+
     parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
-    
+
     role: Mapped[MessageRole] = mapped_column(Enum(MessageRole), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[MessageStatus] = mapped_column(String(20), default=MessageStatus.PENDING, server_default=text("'pending'"), nullable=False)

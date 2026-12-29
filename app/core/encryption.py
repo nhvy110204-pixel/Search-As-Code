@@ -20,15 +20,12 @@ def _get_encryption_key() -> bytes:
 
     if settings.APP_ENV == "prod":
         raise RuntimeError("ENCRYPTION_KEY is required in production")
-            
+
     secret_bytes = settings.JWT_SECRET_KEY.encode("utf-8")
     hash_bytes = hashlib.sha256(secret_bytes).digest()
     return base64.urlsafe_b64encode(hash_bytes)
 
 def encrypt_api_keys(keys_dict: dict) -> str:
-    """
-    Encrypt a dictionary of API keys to an encrypted string.
-    """
     try:
         json_str = json.dumps(keys_dict)
         key = _get_encryption_key()
@@ -40,9 +37,6 @@ def encrypt_api_keys(keys_dict: dict) -> str:
         raise RuntimeError("API key encryption failed.") from e
 
 def decrypt_api_keys(encrypted_str: str | None) -> dict:
-    """
-    Decrypt an encrypted string back to a dictionary of API keys.
-    """
     if not encrypted_str:
         return {}
     try:

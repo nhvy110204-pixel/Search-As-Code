@@ -12,7 +12,6 @@ from app.repositories.base import BaseRepository
 class DocumentChunkLinkRepository(
     BaseRepository[DocumentChunkLink, dict, dict]
 ):
-
     BATCH_SIZE = 1000
 
     def __init__(self, db: Session):
@@ -50,7 +49,6 @@ class DocumentChunkLinkRepository(
         document_id: UUID,
         chunk_ids: List[UUID],
     ) -> int:
-
         if not chunk_ids:
             return 0
 
@@ -98,7 +96,6 @@ class DocumentChunkLinkRepository(
         self,
         document_id: UUID,
     ) -> List[DocumentChunkLink]:
-
         query = select(DocumentChunkLink).where(
             DocumentChunkLink.document_id == document_id,
             DocumentChunkLink.is_deleted.is_(False),
@@ -110,7 +107,6 @@ class DocumentChunkLinkRepository(
         self,
         document_id: UUID,
     ) -> int:
-
         stmt = delete(DocumentChunkLink).where(
             DocumentChunkLink.document_id == document_id
         )

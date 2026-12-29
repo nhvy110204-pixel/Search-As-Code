@@ -29,7 +29,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         return bool(project and project.owner_user_id == user_id)
 
     def _can_manage_document(self, doc: Document, user_id: Optional[uuid.UUID]) -> bool:
-        """Chỉ chủ sở hữu tài liệu hoặc chủ project mới được xóa tài liệu."""
         if not user_id or not doc:
             return False
         if doc.user_id == user_id:
@@ -37,12 +36,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         return self.project_is_owned_by(doc.project_id, user_id)
 
     def _invalidate_semantic_cache(self, project_id: uuid.UUID) -> None:
-        """Fail-safe semantic-cache invalidation for a project.
-
-        This service is synchronous (runs in a threadpool/worker context),
-        so the blocking Qdrant/Redis cleanup runs inline here; it never
-        raises into the document operation.
-        """
         try:
             semantic_cache.invalidate_project(str(project_id))
         except Exception as exc:
@@ -124,7 +117,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         user_agent: Optional[str] = None,
         hard: bool = False
     ) -> bool:
-
         doc = self.repo.get(id, include_deleted=True)
 
         if not doc:
@@ -138,7 +130,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
             )
             return False
 
-        # Chỉ dọn vector sau khi đã xác thực quyền sở hữu.
         try:
             filter_cond = Filter(
                 must=[
@@ -178,7 +169,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
             )
         return success
 
-
     @service_boundary("Batch Delete Documents")
     def batch_delete(
         self,
@@ -188,7 +178,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         user_agent: Optional[str] = None,
         hard: bool = False
     ) -> Dict[str, Any]:
-
         deleted_ids = []
         skipped_ids = []
         project_ids_to_invalidate = set()
@@ -216,7 +205,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
             if deleted_ids:
                 self._invalidate_semantic_cache(pid)
 
-        # Cleanup Qdrant vectors for all deleted documents
         if deleted_ids:
             try:
                 filter_cond = Filter(
@@ -261,7 +249,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
             "message": message,
         }
 
-
     @service_boundary("Get Documents Paginated")
     def get_documents_paginated(
         self,
@@ -298,7 +285,6 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> Dict[str, Any]:
-
         documents = self.doc_repo.get_by_filename(filename, user_id=user_id)
         deleted_chunks = 0
 
@@ -321,7 +307,7 @@ class DocumentService(BaseService[Document, DocumentCreate, DocumentUpdate]):
         content = doc.markdown_content
         if not content and doc.chunks:
             content = "\n\n".join(chunk.content for chunk in doc.chunks if chunk.content)
-        
+
         summary = None
         if doc.processing_metadata and isinstance(doc.processing_metadata, dict):
             summary = doc.processing_metadata.get("global_summary")

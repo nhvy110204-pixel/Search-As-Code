@@ -1,9 +1,3 @@
-"""Backward-compatible re-export shim.
-
-The implementation lives in ``app.observability.stage_timing`` (Phase 4
-review: timing collection is observability infrastructure, not chat
-presentation). Existing imports keep working.
-"""
 from __future__ import annotations
 
 from app.observability.metrics import record_chat_pipeline_stage  # noqa: F401

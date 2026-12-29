@@ -102,7 +102,6 @@ class UserListResponse(BaseModel):
     )
 
 
-# ------------------------------------------------------- slice H: preferences
 class ToolPreference(BaseModel):
     id: str
     name: str
@@ -135,14 +134,6 @@ class UserPreferencesResponse(BaseModel):
 
 
 class UserPreferencesUpdate(BaseModel):
-    """Partial preferences update; only fields the client sends change.
-
-    ``citation_mode_default=None`` sent explicitly clears the user
-    default (falls back to the server setting); omit the field to keep
-    the stored value. An explicit empty ``disabled_*`` list re-enables
-    everything in that group.
-    """
-
     disabled_tools: list[str] | None = None
     disabled_commands: list[str] | None = None
     citation_mode_default: Literal["off", "verified"] | None = None

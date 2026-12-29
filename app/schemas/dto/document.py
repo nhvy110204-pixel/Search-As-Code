@@ -78,4 +78,3 @@ class BatchDeleteDocumentsResponse(BaseModel):
     deleted_count: int
     deleted_document_ids: List[uuid.UUID]
     message: str
-

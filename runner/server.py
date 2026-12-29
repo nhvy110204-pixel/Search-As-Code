@@ -19,7 +19,7 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 RUNNER_TOKEN = os.environ.get("SANDBOX_RUNNER_TOKEN", "")
 WORKSPACE_ROOT = Path(os.environ.get("SANDBOX_WORKSPACE_ROOT", "/workspace")).resolve()
 MAX_CODE_BYTES = 256_000
-#: Grace between SIGTERM and SIGKILL when a process ignores termination.
+
 TERMINATE_GRACE_SECONDS = 0.5
 
 
@@ -48,12 +48,9 @@ _ACTIVE: dict[str, _ActiveExecution] = {}
 
 
 async def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> None:
-    """Signal the whole process group (POSIX) or process tree (Windows)."""
     if proc.returncode is not None:
         return
     if os.name == "nt":
-        # Windows has no POSIX process groups; taskkill /T /F terminates the
-        # whole tree rooted at the child (dev-machine parity with killpg).
         try:
             await asyncio.to_thread(
                 subprocess.run,
@@ -63,7 +60,7 @@ async def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> N
             )
             return
         except Exception:
-            pass  # fall through to proc-level signalling
+            pass
     if os.name == "posix" and hasattr(os, "killpg") and hasattr(os, "getpgid"):
         try:
             pgid = os.getpgid(proc.pid)
@@ -76,7 +73,7 @@ async def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> N
             except ProcessLookupError:
                 return
             except PermissionError:
-                pass  # fall through to proc-level signalling
+                pass
     if sig == signal.SIGKILL:
         try:
             proc.kill()
@@ -90,10 +87,6 @@ async def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> N
 
 
 async def _kill_process_group(proc: asyncio.subprocess.Process) -> bool:
-    """SIGTERM the group, escalate to SIGKILL after the grace window.
-
-    Returns True when escalation to SIGKILL was required.
-    """
     if proc.returncode is not None:
         return False
     await _signal_process_group(proc, signal.SIGTERM)
@@ -108,14 +101,11 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> bool:
 
 
 async def _wait_for_disconnect(request: Request) -> bool:
-    """Poll the ASGI disconnect signal until the client goes away."""
     while True:
         try:
             if await request.is_disconnected():
                 return True
         except Exception:
-            # A broken disconnect probe must not kill the watcher task (the
-            # /cancel endpoint remains as the explicit fallback path).
             await asyncio.sleep(0.05)
             continue
         await asyncio.sleep(0.05)
@@ -131,7 +121,6 @@ async def cancel_execution(
     task_id: uuid.UUID,
     x_runner_token: str | None = Header(default=None),
 ):
-    """Explicit cancellation fallback when TCP disconnect is delayed."""
     _require_runner_token(x_runner_token)
     active = _ACTIVE.get(str(task_id))
     if active is None:
@@ -156,8 +145,7 @@ async def execute(
     script_path = task_dir / f"runner_{payload.turn_number}_{secrets.token_hex(8)}.py"
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        # Minimal system vars so CPython can initialise on Windows dev hosts
-        # (missing SYSTEMROOT breaks Winsock/asyncio import with WinError 10106).
+
         **{
             key: os.environ[key]
             for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
@@ -196,7 +184,6 @@ async def execute(
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
-                # Execution timeout: kill the whole process group.
                 settlement = "timed_out"
                 escalated = await _kill_process_group(proc)
                 if escalated:
@@ -208,15 +195,12 @@ async def execute(
                 settlement = "completed"
                 stdout, stderr = communicate_task.result()
             else:
-                # Client disconnect or explicit /cancel won the race.
                 settlement = "cancelled"
                 escalated = await _kill_process_group(proc)
                 if escalated:
                     settlement = "killed"
                 stdout, stderr = await communicate_task
         except asyncio.CancelledError:
-            # The runner task itself is being torn down (shutdown): never
-            # leave the child running.
             settlement = "cancelled"
             await _kill_process_group(proc)
             raise

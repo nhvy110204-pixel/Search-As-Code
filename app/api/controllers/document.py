@@ -25,7 +25,6 @@ from app.shared.enums import DocumentStatus
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 
-
 def get_document_service(db=Depends(get_db)):
     with UnitOfWork(db) as uow:
         yield DocumentService(repository=uow.documents, uow=uow)
@@ -58,14 +57,13 @@ def check_filename(
     current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service)
 ):
-    """Check if a file with the given name exists in the active project"""
     filters = {"file_name": filename}
     if project_id:
         if not service.project_is_owned_by(project_id, current_user.id):
             raise HTTPException(status_code=404, detail="Project not found")
         filters["project_id"] = project_id
     filters["user_id"] = current_user.id
-    
+
     res = service.get_documents_paginated(page=1, page_size=1, filters=filters)
     exists = res.total > 0
     return {"exists": exists}
@@ -77,7 +75,6 @@ def get_document_preview(
     current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
-    """Get parsed Markdown content and summary preview for a document."""
     document = service.get(id=document_id)
     if not document or document.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -175,9 +172,6 @@ def delete_document_by_filename(
     current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service)
 ):
-    """
-    Xóa tài liệu và các vector chunks theo tên file.
-    """
     client_ip = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
     result = service.delete_by_filename(
@@ -196,9 +190,6 @@ def batch_delete_documents(
     current_user: User = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service)
 ):
-    """
-    Xóa hàng loạt nhiều tài liệu và dọn dẹp các vector liên quan trong Qdrant.
-    """
     client_ip = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
     result = service.batch_delete(
@@ -209,7 +200,3 @@ def batch_delete_documents(
         hard=payload.hard
     )
     return BatchDeleteDocumentsResponse(**result)
-
-
-
-

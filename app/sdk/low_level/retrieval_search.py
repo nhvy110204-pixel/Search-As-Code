@@ -1,4 +1,3 @@
-"""Vector/hybrid search and document summary retrieval for the retrieval SDK."""
 from __future__ import annotations
 
 import asyncio
@@ -64,7 +63,7 @@ def sdk_task_context(*, task_id: str, user_id: str, project_id: str, turn_number
 
 
 class RetrievalProviderError(RuntimeError):
-    """Raised when embedding or vector retrieval fails."""
+    pass
 
 
 def _build_query_filter(
@@ -112,7 +111,6 @@ def _build_query_filter(
 
 
 async def _embed_queries(queries: list[str]) -> list[list[float]]:
-    """Embed every query with a single batch provider call."""
     if not queries:
         return []
 
@@ -161,7 +159,6 @@ def _search_index_sync(
     filters: RetrievalFilters | None,
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Run the blocking vector search (worker thread)."""
     facade = _facade()
     qdrant = getattr(facade, "qdrant_manager", qdrant_manager) if facade else qdrant_manager
     search_fn = getattr(facade, "hybrid_search_vectors", hybrid_search_vectors) if facade else hybrid_search_vectors
@@ -181,7 +178,6 @@ def _search_index_sync(
 
 
 def _fetch_document_names(session, project_id: str | None) -> dict[str, str]:
-    """Resolve the document file names of a project (worker thread)."""
     doc_id_to_name: dict[str, str] = {}
     if not project_id:
         return doc_id_to_name
@@ -210,7 +206,6 @@ def _build_search_hits(
     doc_id_to_name: dict[str, str],
     limit: int,
 ) -> list[SearchHit]:
-    """Turn the raw vector results into the public ``SearchHit`` objects."""
     hits: list[SearchHit] = []
     for result in results:
         payload = result.get("payload", {})
@@ -264,7 +259,6 @@ async def _retrieve_index_async(
     limit: int,
     query_vector: list[float] | None = None,
 ) -> list[SearchHit]:
-    """Embed, search and resolve the metadata without blocking the event loop."""
     facade = _facade()
     embed_fn = getattr(facade, "_embed_queries", _embed_queries) if facade else _embed_queries
     search_sync_fn = getattr(facade, "_search_index_sync", _search_index_sync) if facade else _search_index_sync
@@ -298,7 +292,6 @@ async def _retrieve_index_async(
 
 
 def list_document_summaries() -> list[dict[str, Any]]:
-    """Return summary status and fresh, generated summaries for the active project only."""
     from app.sdk.low_level.retrieval_fanout import log_sdk_operation
 
     facade = _facade()
@@ -386,7 +379,6 @@ async def retrieve(
     limit: int = 10,
     filters: RetrievalFilters | dict[str, Any] | None = None,
 ) -> List[SearchHit]:
-    """Atomic single-source retrieval. Queries Qdrant or simulated web search."""
     from app.sdk.low_level.retrieval_fanout import log_sdk_operation_async
 
     if not isinstance(query, str) or not query.strip():

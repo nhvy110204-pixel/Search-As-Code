@@ -1,5 +1,3 @@
-"""Mode contract: frozen mode definitions and per-run snapshots (§3.6)."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -33,8 +31,6 @@ class BudgetProfile:
 
 @dataclass(frozen=True)
 class ModeDefinition:
-    """Declarative mode manifest; adding a mode = adding one definition."""
-
     id: AgentMode
     display_name: str
     description: str
@@ -49,8 +45,6 @@ class ModeDefinition:
 
 @dataclass(frozen=True)
 class ModeSnapshot:
-    """Frozen per-run mode snapshot; never mutated after creation."""
-
     mode_id: str
     loop_strategy: str
     stages: tuple[str, ...] = ()

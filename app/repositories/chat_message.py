@@ -52,7 +52,6 @@ class ChatMessageRepository(BaseRepository[ChatMessage, ChatMessageCreate, ChatM
         filters: Optional[Dict[str, Any]] = None,
         user_id: uuid.UUID | None = None,
     ) -> tuple[list[ChatMessage], int]:
-        """Paginate chat messages. Returns (messages, total)."""
         query = select(ChatMessage)
         if user_id is not None:
             query = query.join(ChatSession, ChatSession.id == ChatMessage.session_id).where(
@@ -76,5 +75,4 @@ class ChatMessageRepository(BaseRepository[ChatMessage, ChatMessageCreate, ChatM
         return list(results), total
 
     def get_by_session(self, session_id: uuid.UUID, skip: int = 0, limit: int = 100) -> list[ChatMessage]:
-        """Lấy danh sách messages theo session."""
         return self.get_multi(filters={"session_id": session_id}, skip=skip, limit=limit, order_by=[("created_at", "asc")])

@@ -1,10 +1,3 @@
-"""Celery tasks for memory maintenance (M1).
-
-``consolidate_user_memory_task`` executes one consolidator batch in the
-worker (idempotent via content_hash/source_task_id). ``resync_memory_vector_task``
-reconciles one memory's Postgres row with Qdrant after a post-commit vector
-failure. ``purge_memory_events_task`` (beat) drops L1 stamps past retention.
-"""
 import asyncio
 import logging
 import uuid
@@ -32,7 +25,6 @@ def consolidate_user_memory_task(
     turn_summaries: list[dict] | None = None,
     source_task_id: str | None = None,
 ) -> dict:
-    """Apply one ADD/UPDATE/DELETE consolidation batch for a user."""
     try:
         from app.services.agent.memory_consolidator import MemoryConsolidatorService
 
@@ -69,8 +61,6 @@ def _load_memory_row_sync(user_id: str, memory_id: str) -> dict | None:
     max_retries=3,
 )
 def resync_memory_vector_task(self, user_id: str, memory_id: str) -> dict:
-    """Reconcile one memory: row gone/inactive -> delete vector; row active
-    -> re-embed + upsert under the row's current embedding_id."""
     try:
         row = _load_memory_row_sync(user_id, memory_id)
         if row is None or not row.get("is_active", True):
@@ -119,7 +109,6 @@ def resync_memory_vector_task(self, user_id: str, memory_id: str) -> dict:
 
 @celery_app.task(name="app.tasks.memory_tasks.purge_memory_events_task")
 def purge_memory_events_task() -> dict:
-    """Delete L1 stamps older than MEMORY_EVENT_RETENTION_DAYS (beat)."""
     from app.config.settings import settings
     from app.core.database import SessionLocal
     from app.repositories.memory_event import MemoryEventRepository

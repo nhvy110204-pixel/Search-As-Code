@@ -10,7 +10,7 @@ class UserLLMKeyCreate(BaseModel):
     api_key: str = Field(min_length=8, max_length=4096, repr=False)
     base_url: str | None = Field(None, max_length=500)
     default_model: str | None = Field(None, max_length=100)
-    # Model ids live-fetched for this credential in the settings UI.
+
     discovered_models: list[str] | None = Field(None, max_length=1000)
 
 

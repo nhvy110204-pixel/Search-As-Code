@@ -10,7 +10,6 @@ logger = logging.getLogger(__name__)
 
 
 def configure_utf8_stdio() -> None:
-    """Ensure stdout/stderr use UTF-8 so Vietnamese logs never raise UnicodeEncodeError on Windows."""
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is not None and hasattr(stream, "reconfigure"):
@@ -32,13 +31,6 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
-                    # Phase 1: LLMError already carries a structured failure
-                    # code; wrapping it would destroy that contract for callers
-                    # of LLMGateway. Re-raise it untouched (matched by name to
-                    # avoid a circular import with app.services.llm.types).
-                    # Exact-type ValueError only: subclasses (e.g.
-                    # SourcePreviewError) keep the historical RuntimeError
-                    # wrapping that existing callers rely on.
                     if type(e).__name__ in {
                         "LLMError",
                         "RecoverableAgentError",
@@ -61,9 +53,6 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
-                    # Exact-type ValueError only: subclasses (e.g.
-                    # SourcePreviewError) keep the historical RuntimeError
-                    # wrapping that existing callers rely on.
                     if type(e).__name__ in {
                         "LLMError",
                         "RecoverableAgentError",
@@ -86,9 +75,6 @@ def service_boundary(operation_name: str):
                 except HTTPException:
                     raise
                 except Exception as e:
-                    # Exact-type ValueError only: subclasses (e.g.
-                    # SourcePreviewError) keep the historical RuntimeError
-                    # wrapping that existing callers rely on.
                     if type(e).__name__ in {
                         "LLMError",
                         "RecoverableAgentError",

@@ -1,4 +1,3 @@
-"""Facade re-exporting session event loading, projection, and shadow comparison."""
 from __future__ import annotations
 
 from app.services.chat.event_loader import (

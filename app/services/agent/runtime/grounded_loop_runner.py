@@ -1,4 +1,3 @@
-"""Grounded search and synthesis loops extracted from AgentLoopRunner."""
 from __future__ import annotations
 
 import asyncio

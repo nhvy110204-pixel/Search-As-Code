@@ -1,5 +1,3 @@
-"""Project-scoped lexical retrieval and reciprocal-rank fusion helpers."""
-
 from __future__ import annotations
 
 import logging
@@ -22,7 +20,6 @@ def lexical_search(
     page_numbers: int | list[int] | None = None,
     asset_type: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Search indexed PostgreSQL chunk text without crossing project scope."""
     scoped_project_ids = [str(value) for value in project_ids if value]
     if not query.strip() or not scoped_project_ids:
         return []
@@ -78,7 +75,7 @@ def lexical_search(
             }
             hits.append({
                 "embedding_id": row["embedding_id"],
-                # Lexical scores are used for ordering, not presented as cosine similarity.
+
                 "score": 0.0,
                 "payload": payload,
             })
@@ -92,7 +89,6 @@ def reciprocal_rank_fusion(
     limit: int,
     rrf_k: int = RRF_K,
 ) -> list[dict[str, Any]]:
-    """Merge ranked result lists by stable Qdrant point identity."""
     merged: dict[str, dict[str, Any]] = {}
     fused_scores: dict[str, float] = {}
     dense_scores: dict[str, float] = {}
@@ -118,7 +114,6 @@ def reciprocal_rank_fusion(
             if identity not in merged:
                 merged[identity] = {**hit, "embedding_id": hit.get("embedding_id") or identity}
             else:
-                # Prefer vector similarity as the display score and fill metadata from SQL.
                 old = merged[identity]
                 old_payload = dict(old.get("payload") or {})
                 old_payload.update({key: value for key, value in payload.items() if value is not None})
@@ -132,8 +127,7 @@ def reciprocal_rank_fusion(
     results = []
     for identity in ordered[:max(1, limit)]:
         item = dict(merged[identity])
-        # Keep score semantics useful to downstream confidence gates: native dense
-        # similarity when available, and an explicit lexical floor otherwise.
+
         item["score"] = dense_scores.get(identity, 0.5 if identity in lexical_ranks else 0.0)
         item["retrieval_metadata"] = {
             "fusion": "rrf",
@@ -158,7 +152,6 @@ def hybrid_search_vectors(
     qdrant: Any,
     collection_name: str,
 ) -> list[dict[str, Any]]:
-    """Run dense + scoped lexical retrieval and fuse the ranked candidates."""
     candidate_limit = min(max(limit * 3, 20), 100)
     dense_hits = qdrant.search_vectors(
         collection_name=collection_name,
@@ -168,7 +161,6 @@ def hybrid_search_vectors(
         query_filter=query_filter,
     )
     if not project_id:
-        # An absent project scope must never broaden lexical retrieval globally.
         return dense_hits[:limit]
     try:
         lexical_hits = lexical_search(

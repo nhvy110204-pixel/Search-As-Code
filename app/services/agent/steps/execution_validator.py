@@ -17,7 +17,6 @@ _RETRIEVAL_METHODS = {"retrieve", "fanout", "web_many", "deep_search"}
 
 
 async def execution_validator_node(state: AgentState) -> dict:
-    """Validate current-turn artifacts and update graph evidence state."""
     current_turn = state.get("current_turn", 0)
     turns = state.get("turns", [])
     latest_turn = turns[-1] if turns else {}
@@ -148,9 +147,6 @@ async def execution_validator_node(state: AgentState) -> dict:
         )
 
     if artifact_result.status == "partial" and not settings.ALLOW_PARTIAL_EVIDENCE:
-        # evidence_io reports "partial" as data; accepting it is a graph policy
-        # decision. With partial evidence disabled, route the turn through the
-        # same recovery path as a provider failure instead of using the hits.
         logger.warning(
             "Partial retrieval evidence rejected by policy",
             extra={"error_type": "partial_evidence_disabled"},
@@ -253,12 +249,6 @@ async def execution_validator_node(state: AgentState) -> dict:
                             is_complete = bool(signal["is_complete"])
                             signal_declared_complete = is_complete
 
-    # Self-graded completion signals are not trusted over measured retrieval
-    # quality: generated code routinely claims coverage/confidence 1.0 even
-    # when the best hit is weak or off-topic, which used to end the loop
-    # after a single irrelevant retrieval. Cap the scores by the best hit
-    # score and, on the first low-quality turn, force one recovery turn
-    # (bounded fanout via the reasoner) instead of completing.
     recovery_required = False
     recovery_would_repeat = False
     if artifact_result.status in {"completed", "partial"} and selected_evidence:
@@ -275,10 +265,6 @@ async def execution_validator_node(state: AgentState) -> dict:
                 if _recovery_script_would_repeat(
                     str(state.get("directive") or ""), code
                 ):
-                    # The reasoner's normalized recovery script is identical
-                    # to this turn's code, so a recovery turn would burn an
-                    # LLM call only to be rejected as a repeat and return the
-                    # same hits. Accept the current evidence instead.
                     recovery_would_repeat = True
                     is_complete = True
                     stop_reason = StopReason.COMPLETED
@@ -304,19 +290,6 @@ async def execution_validator_node(state: AgentState) -> dict:
         else:
             stagnation_counter = 0
 
-    # Compute completion (Phase 4 review): a turn that answered by running
-    # code over input data grounded in the directive/history — with no
-    # retrieval call — produces proof in its stdout, not in evidence hits.
-    # Without this path the loop stagnates and refuses even when the
-    # computed result is sitting in the sandbox output. Eligibility is
-    # deliberately narrow: stdout must be non-empty and every numeric
-    # literal in the code must be grounded in the directive, the
-    # conversation history, or retrieved evidence. The model's own
-    # completion_signal is deliberately NOT required: it is self-reported
-    # either way, while stdout is executed fact (benchmark q05: correct
-    # stdout, no signal file, still refused). A computation over invented
-    # inputs remains ineligible and goes through evidence validation
-    # (and refusal) as before.
     _ = signal_declared_complete
     compute_completed = False
     compute_stdout = ""
@@ -352,12 +325,9 @@ async def execution_validator_node(state: AgentState) -> dict:
         and selected_evidence
         and not state.get("evidence_reuse_approved")
     ):
-        # A previous turn's evidence needs an explicit reasoning decision before finalization.
         is_complete = False
 
     if artifact_result.degraded and not selected_evidence and not is_complete:
-        # Degraded fanout without compensating evidence is a retrieval failure,
-        # not a successful completion signal.
         is_complete = True
         stop_reason = StopReason.RETRIEVAL_FAILURE
 
@@ -369,9 +339,6 @@ async def execution_validator_node(state: AgentState) -> dict:
         retrieval_score,
     )
 
-    # T3: sandbox-ingested hits pass through the single EvidenceRegistry
-    # registration point (tracking/dedupe; public citation indexes remain
-    # CitationEvidenceService-assigned and are not renumbered here).
     from app.services.admin.runtime_config_service import get_runtime_bool
     evidence_registry_state = state.get("evidence_registry_state")
     if get_runtime_bool("AGENT_TOOLS_ENABLED", True) and artifact_result.status in {
@@ -434,11 +401,6 @@ def _numeric_literals(code: str) -> list[float]:
 
 
 def _compute_string_data_grounded(code: str, corpus_text: str) -> bool:
-    """String literals used as data (elements of list/tuple/set literals or
-    dict values) must appear in the grounded corpus. Print labels and other
-    cosmetic strings are excluded — they are output formatting, not input
-    data (Phase 4 review P2: numeric-only grounding let invented text data
-    slip through)."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -462,12 +424,6 @@ def _compute_string_data_grounded(code: str, corpus_text: str) -> bool:
 
 
 def _compute_inputs_grounded(code: str, state: AgentState) -> bool:
-    """Every non-trivial numeric literal — and every data string literal —
-    in the compute code must appear in the directive, the conversation
-    history, or retrieved evidence. Computation over input data the model
-    invented is not eligible for compute completion. Code with no numeric
-    literals (no grounded data at all) is likewise ineligible: retrieval
-    remains the path."""
     literals = [v for v in _numeric_literals(code) if v not in (0.0, 1.0)]
     if not literals:
         return False
@@ -486,14 +442,6 @@ def _compute_inputs_grounded(code: str, state: AgentState) -> bool:
 
 
 def _recovery_script_would_repeat(directive: str, code: str) -> bool:
-    """True when the reasoner's normalized recovery script equals ``code``.
-
-    Mirrors the normalization branch in ``reasoner_node``: when the current
-    turn's code was already normalized to the deterministic recovery
-    template, the recovery turn can only regenerate the identical script
-    (which the reasoner then rejects as a repeat). Retrieval is
-    deterministic, so the recovery turn cannot change the hits.
-    """
     try:
         from app.services.agent.steps.reasoning import (
             _build_safe_retrieval_recovery_code,

@@ -24,7 +24,6 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> Project:
-        """Create project and write audit log."""
         plan = get_plan(self._resolve_plan(obj_in.owner_user_id))
         if not plan.unlimited_projects:
             owned_projects = self.project_repo.count_owned_projects(obj_in.owner_user_id)
@@ -51,7 +50,6 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
         return project
 
     def _resolve_plan(self, user_id: uuid.UUID):
-        """Lấy gói tài khoản của chủ sở hữu dự án; thiếu user thì dùng gói mặc định."""
         if not self.uow:
             return get_plan(None)
         user = self.uow.users.get(user_id)
@@ -73,14 +71,11 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate]):
         user_agent: Optional[str] = None,
         hard: bool = False
     ) -> bool:
-        """Delete project and write audit log."""
         project = self.get(id)
         if not project:
             return False
         owner_user_id = project.owner_user_id
-        # Audit log phải ghi TRƯỚC khi xoá: hard delete xoá hẳn row projects
-        # còn audit_logs.project_id có FK tới projects, nên ghi sau sẽ vi phạm
-        # FK và làm rollback cả việc xoá project.
+
         if self.uow:
             log_audit_event(
                 uow=self.uow,

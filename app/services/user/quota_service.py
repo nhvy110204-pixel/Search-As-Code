@@ -1,5 +1,3 @@
-"""Kiểm tra hạn mức theo gói tài khoản trước khi nạp tài liệu."""
-
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -11,7 +9,6 @@ from app.core.unit_of_work import UnitOfWork
 
 @service_boundary("Get User Plan")
 def get_user_plan(uow: UnitOfWork, user_id: UUID):
-    """Gói tài khoản của người dùng; thiếu user thì dùng gói mặc định."""
     user = uow.users.get(user_id)
     return get_plan(user.plan if user else None)
 
@@ -23,10 +20,6 @@ def check_upload_quota(
     project_id: UUID,
     file_size: int,
 ) -> None:
-    """Chặn vượt dung lượng lưu trữ hoặc số tài liệu tối đa của gói.
-
-    Hai kiểm tra dùng chung một transaction để số liệu đọc được nhất quán.
-    """
     with uow_factory() as uow:
         plan = get_user_plan(uow, user_id)
 

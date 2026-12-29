@@ -3,8 +3,6 @@ from typing import List
 
 
 class EmbeddingProvider(ABC):
-    """Base abstraction for synchronous embedding providers."""
-
     @abstractmethod
     def embed_text(self, text: str) -> List[float]:
         pass
@@ -25,8 +23,6 @@ class EmbeddingProvider(ABC):
 
 
 class AsyncEmbeddingProvider(ABC):
-    """Base abstraction for asynchronous embedding providers. (Sửa lỗi Type Hint)"""
-
     @abstractmethod
     async def embed_text(self, text: str) -> List[float]:
         pass

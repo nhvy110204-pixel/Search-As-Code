@@ -1,4 +1,3 @@
-"""Isolated DB store for compaction checkpoints (table + legacy metadata_)."""
 from __future__ import annotations
 
 import logging
@@ -60,7 +59,6 @@ def table_checkpoint_payload(row: Any, version: str) -> dict[str, Any] | None:
 def apply_checkpoint_row(
     db: Any, session_id: uuid.UUID, version: str, payload: dict[str, Any]
 ) -> None:
-    """Add-or-update the table row on ``db`` (no commit; caller owns it)."""
     raw_covered = payload.get("covered_through_id")
     if isinstance(raw_covered, uuid.UUID):
         covered_through_id = raw_covered
@@ -82,11 +80,6 @@ def apply_checkpoint_row(
 def write_checkpoint_to_table(
     db: Any, session_id: uuid.UUID, version: str, payload: dict[str, Any]
 ) -> None:
-    """Upsert via get-then-add/update + commit on the given (own) session.
-
-    On failure (e.g. concurrent add hitting the PK), roll back that
-    session and retry once as get-then-update.
-    """
     try:
         apply_checkpoint_row(db, session_id, version, payload)
         db.commit()
@@ -102,7 +95,6 @@ def write_checkpoint_to_table(
 def read_compaction_checkpoint(
     session_factory: Any, session_id: uuid.UUID, version: str
 ) -> dict[str, Any] | None:
-    """Read persisted checkpoint using a dedicated short-lived session."""
     factory = session_factory or SessionLocal
     try:
         with factory() as db:
@@ -169,7 +161,6 @@ def write_compaction_checkpoint(
     version: str,
     payload: dict[str, Any],
 ) -> None:
-    """Persist the checkpoint using a dedicated short-lived session."""
     factory = session_factory or SessionLocal
     try:
         with factory() as db:

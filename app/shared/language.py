@@ -14,7 +14,6 @@ _VIETNAMESE_WORDS = {
 
 
 def detect_response_language(text: str) -> str:
-    """Return a stable language scope for prompts and cache isolation."""
     lowered = (text or "").lower()
     if re.search(r"(?:tiếng\s+việt|vietnamese|trả\s+lời\s+bằng\s+việt)", lowered):
         return "vi"

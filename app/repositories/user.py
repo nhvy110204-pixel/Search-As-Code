@@ -9,7 +9,6 @@ from app.repositories.base import BaseRepository
 
 
 def _normalize_id_list(value: Any) -> list[str]:
-    """Coerce a stored preference id list to unique stripped strings."""
     if not isinstance(value, (list, tuple)):
         return []
     seen: set[str] = set()
@@ -25,11 +24,6 @@ def _normalize_id_list(value: Any) -> list[str]:
 
 
 def normalize_user_preferences(raw: Any) -> dict[str, Any]:
-    """Normalize the ``users.metadata_["preferences"]`` blob (slice H).
-
-    Unknown shapes fail closed to empty preferences so a malformed blob
-    can never disable tools/commands or force a citation mode.
-    """
     data = raw if isinstance(raw, dict) else {}
     citation = data.get("citation_mode_default")
     if isinstance(citation, str):
@@ -46,12 +40,6 @@ def normalize_user_preferences(raw: Any) -> dict[str, Any]:
 
 
 def merge_user_preferences(current: Any, partial: dict[str, Any]) -> dict[str, Any]:
-    """Merge a partial preferences update over the normalized current blob.
-
-    Only keys present in ``partial`` change; an explicit ``None`` for
-    ``citation_mode_default`` clears the user default, and an explicit
-    empty list re-enables every tool/command.
-    """
     merged = normalize_user_preferences(current)
     if "disabled_tools" in partial:
         merged["disabled_tools"] = _normalize_id_list(partial.get("disabled_tools"))
@@ -74,17 +62,15 @@ class UserRepository(BaseRepository[User, object, object]):
         return self.get_by(username=username)
 
     def get_plan(self, user_id: UUID) -> Optional[str]:
-        """Gói tài khoản hiện tại; None nếu không tìm thấy user."""
         return self.db.scalar(select(User.plan).where(User.id == user_id))
 
     def create_user(self, internal_model) -> User:
         return super().create(internal_model)
-    
+
     def get_user(self, id, include_deleted: bool = False, options: list | None = None) -> Optional[User]:
         return self.get(id=id, include_deleted=include_deleted, options=options)
 
     def get_user_preferences(self, user_id: UUID) -> dict[str, Any]:
-        """Stored slice-H preferences for a user (normalized; empty if absent)."""
         user = self.get(id=user_id)
         if user is None:
             return normalize_user_preferences(None)
@@ -94,14 +80,6 @@ class UserRepository(BaseRepository[User, object, object]):
     def update_user_preferences(
         self, user_id: UUID, partial: dict[str, Any]
     ) -> Optional[dict[str, Any]]:
-        """Merge ``partial`` into ``users.metadata_["preferences"]``.
-
-        Other ``metadata_`` keys are preserved. Assigning a fresh dict
-        (instead of mutating the loaded JSONB value in place) makes
-        SQLAlchemy notice the change. Flush only — the UnitOfWork owns
-        the commit. Returns the merged normalized preferences, or None
-        when the user does not exist.
-        """
         user = self.get(id=user_id)
         if user is None:
             return None
@@ -128,4 +106,3 @@ class UserRepository(BaseRepository[User, object, object]):
         items = self.get_multi(skip=skip, limit=page_size, filters=filters, order_by=order_by, options=options, include_deleted=include_deleted)
         total = self.count(filters=filters, include_deleted=include_deleted)
         return items, total
-    

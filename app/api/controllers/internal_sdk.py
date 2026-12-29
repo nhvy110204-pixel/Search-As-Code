@@ -106,7 +106,6 @@ def _resolve_user_keys(db: Session, context: SDKTaskContext) -> dict[str, Any]:
 
 
 async def _record_embedding_usage(context: SDKTaskContext, token_estimate: int) -> float:
-    """Charge the embedding usage without blocking the event loop."""
     cost = max(0, token_estimate) * settings.ESTIMATED_EMBEDDING_COST_PER_1K_TOKENS_USD / 1000
     exceeded = await record_task_usage_async(context.task_id, token_estimate, cost)
     if await record_platform_daily_usage_async(context.user_id, token_estimate, cost):
@@ -130,10 +129,6 @@ async def retrieve(
     estimated_tokens = max(1, len(payload.query) // 4)
     await _record_embedding_usage(context, estimated_tokens)
 
-    # Multilingual embedding search can miss English passages for Vietnamese
-    # queries. Keep the original results and add an English query only when
-    # the first pass has no strong match. The translation contains no document
-    # content and uses the same configured provider/BYOK path as other SDK LLM calls.
     best_score = max((hit.score for hit in hits), default=0.0)
     if (
         payload.source in {"index", "embedding_store"}
@@ -201,9 +196,6 @@ async def fanout(
     payload: FanoutRequest,
     context: SDKTaskContext = Depends(get_sdk_task_context),
 ):
-    """Run fanout in the backend process so local and runner share semantics."""
-    # Retrieval runs in this API process, so the request's concurrency is
-    # clamped to the endpoint limit; the sandbox SDK keeps its own default.
     effective_concurrency = max(
         1, min(payload.concurrency, settings.SDK_FANOUT_ENDPOINT_MAX_CONCURRENCY)
     )
@@ -248,15 +240,6 @@ def document_outline(
 
 
 def _resolve_run_spill_dir(db: Session, context: SDKTaskContext, locator: str) -> Path:
-    """Resolve the current run's spill dir for ``locator``.
-
-    The executor writes spill files under ``SANDBOX_WORKSPACE_ROOT/<run_id>``
-    while the SDK token carries the SACTask id, so resolve run_id through
-    ``chat_stream_runs.sac_task_id`` (ownership re-checked against the token
-    user). Falls back to a workspace dir named by the task id (runs without a
-    linked SACTask row use ``task_id == run_id``). No directory scan: a spill
-    locator from another run must never resolve here.
-    """
     workspace_root = Path(settings.SANDBOX_WORKSPACE_ROOT)
     candidates: list[Path] = []
     run = (
@@ -284,7 +267,6 @@ def read_spill(
     context: SDKTaskContext = Depends(get_sdk_task_context),
     db: Session = Depends(get_db),
 ):
-    """Serve a bounded slice of a spilled sandbox output for this run only."""
     try:
         spill_dir = _resolve_run_spill_dir(db, context, payload.locator)
     except ValueError as exc:
@@ -306,8 +288,7 @@ async def embed(
     context: SDKTaskContext = Depends(get_sdk_task_context),
 ):
     started = time.perf_counter()
-    # Phase 1: embeddings go through LLMGateway (shared route resolution,
-    # platform-key rotation, client pool and step-boundary retry).
+
     vectors = await get_llm_gateway().embed(
         payload.texts,
         model=settings.EMBEDDING_MODEL_NAME,
@@ -324,10 +305,6 @@ async def embed(
 
 
 async def _llm_response(resolved_keys: dict[str, Any], prompt: str) -> tuple[str, int, int]:
-    # Every internal-SDK LLM call (query, extract-many and the
-    # cross-language retrieval translation) goes through LLMGateway with the
-    # shared resolver precedence; every provider is served by its native
-    # gateway adapter.
     gateway = get_llm_gateway()
     prepared = gateway.prepare_call(
         user_llm_config=resolved_keys.get("user_llm_config"),
@@ -349,7 +326,6 @@ async def _record_llm_usage(
     *,
     platform_key: bool,
 ) -> float:
-    """Charge the LLM usage without blocking the event loop."""
     token_count = max(0, input_tokens) + max(0, output_tokens)
     cost = estimate_cost_usd(
         settings.CHAT_MODEL_NAME,

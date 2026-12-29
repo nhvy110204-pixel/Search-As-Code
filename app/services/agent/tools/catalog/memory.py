@@ -1,5 +1,3 @@
-"""memory.recall_context tool (planner recall moved behind the registry)."""
-
 from __future__ import annotations
 
 import logging

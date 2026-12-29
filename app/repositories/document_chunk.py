@@ -25,7 +25,6 @@ class DocumentChunkRepository(
         DocumentChunkUpdate,
     ]
 ):
-
     def __init__(self, db: Session):
         super().__init__(DocumentChunk, db)
 
@@ -41,7 +40,6 @@ class DocumentChunkRepository(
         self,
         embedding_id: UUID,
     ) -> Optional[DocumentChunk]:
-    
         return self.get_by(
             embedding_id=embedding_id
         )
@@ -52,7 +50,6 @@ class DocumentChunkRepository(
         skip: int = 0,
         limit: int = 100,
     ) -> List[DocumentChunk]:
-
         query = (
             self._get_query()
             .where(
@@ -74,7 +71,6 @@ class DocumentChunkRepository(
         page_index: int | None = None,
         page_number: int | None = None,
     ) -> List[DocumentChunk]:
-        """Return chunks for one page, using zero-based ``page_index`` canonically."""
         if page_index is None and page_number is None:
             raise ValueError("Either page_index or page_number is required")
         if page_index is not None and page_number is not None:
@@ -101,7 +97,6 @@ class DocumentChunkRepository(
         document_id: UUID,
         asset_type: AssetType,
     ) -> List[DocumentChunk]:
-        """Return visual/table chunks scoped to one document."""
         query = (
             self._get_query()
             .where(
@@ -119,7 +114,6 @@ class DocumentChunkRepository(
         chunk_ids: Sequence[UUID] | None = None,
         source_references: Sequence[SourceRefResponse] | None = None,
     ) -> List[DocumentChunk]:
-        """Resolve citation references without crossing the document boundary."""
         requested_ids = set(chunk_ids or ())
         source_conditions: list[ColumnElement[bool]] = []
         for reference in source_references or ():
@@ -156,7 +150,6 @@ class DocumentChunkRepository(
         self,
         chunk_ids: Sequence[UUID],
     ) -> List[DocumentChunk]:
-        """Return chunks by id in one batch query (caller checks identity)."""
         unique_ids = list(dict.fromkeys(chunk_ids))
         if not unique_ids:
             return []
@@ -167,7 +160,6 @@ class DocumentChunkRepository(
         self,
         document_id: UUID,
     ) -> int:
-        
         return self.count(
             filters={
                 "document_id": document_id
@@ -179,7 +171,6 @@ class DocumentChunkRepository(
         document_id: UUID,
         hard: bool = False,
     ) -> int:
-
         if hard:
             stmt = delete(DocumentChunk).where(
                 DocumentChunk.document_id == document_id
@@ -244,7 +235,6 @@ class DocumentChunkRepository(
         filters: Optional[Dict[str, Any]] = None,
         user_id: UUID | None = None,
     ) -> tuple[list[DocumentChunk], int]:
-        """Paginate document chunks. Returns (chunks, total)."""
         query = select(DocumentChunk)
         if user_id is not None:
             query = query.join(Document, Document.id == DocumentChunk.document_id).where(
@@ -270,7 +260,6 @@ class DocumentChunkRepository(
         chunk_hash: str,
         document_id: Optional[UUID] = None,
     ) -> Optional[DocumentChunk]:
-        """Tìm chunk theo hash; giới hạn theo document khi biết document_id."""
         query = select(DocumentChunk).where(
             DocumentChunk.chunk_hash == chunk_hash,
             DocumentChunk.is_deleted.is_(False)

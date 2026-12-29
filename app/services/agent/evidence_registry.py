@@ -1,19 +1,3 @@
-"""EvidenceRegistry: single registration point for evidence in one run (T1/T3).
-
-Every hit produced by a retrieval tool, and every sandbox artifact hit
-ingested by the executor/execution-validator path, registers here. Keys are
-``(chunk_id, source_digest)``; re-registering the same key returns the
-original record (dedupe). Numbers already assigned are never reused or
-renumbered within a run.
-
-Numbering contract: when a caller already owns public citation indexes
-(the CitationEvidenceService assigns indexes by position in the selected
-evidence list, and that invariant must not change on the default path),
-callers pass ``evidence_index`` explicitly and the registry records that
-public number. Tool-only hits without a public index receive the next
-monotonic registry number, skipping numbers already taken.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -25,7 +9,6 @@ logger = logging.getLogger(__name__)
 
 
 def hit_key(hit: Any) -> tuple[str, str]:
-    """Dedupe key ``(chunk_id, source_digest)`` for a dict/object hit."""
     if isinstance(hit, dict):
         metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
         chunk_id = str(metadata.get("chunk_id") or hit.get("chunk_id") or hit.get("id") or "")
@@ -52,19 +35,15 @@ def _hit_to_dict(hit: Any) -> dict[str, Any]:
 
 
 class EvidenceRegistry:
-    """Thread-safe monotonic evidence numbering for one agent run."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._by_key: dict[tuple[str, str], dict[str, Any]] = {}
         self._by_index: dict[int, dict[str, Any]] = {}
         self._next_index = 1
 
-    # -- registration ------------------------------------------------------
     def register_hit(
         self, hit: Any, *, evidence_index: int | None = None
     ) -> dict[str, Any]:
-        """Register one hit; duplicate keys return the original record."""
         data = _hit_to_dict(hit)
         chunk_id, digest = hit_key(data)
         key = (chunk_id, digest)
@@ -102,7 +81,6 @@ class EvidenceRegistry:
             for hit, index in zip(hits or [], indexes)
         ]
 
-    # -- lookup ------------------------------------------------------------
     def get_by_index(self, evidence_index: int) -> dict[str, Any] | None:
         with self._lock:
             record = self._by_index.get(int(evidence_index))
@@ -125,7 +103,6 @@ class EvidenceRegistry:
         with self._lock:
             return [dict(self._by_index[i]) for i in sorted(self._by_index)]
 
-    # -- state serialization -------------------------------------------------
     def to_state(self) -> dict[str, Any]:
         return {
             "next_index": self._next_index,
@@ -142,7 +119,7 @@ class EvidenceRegistry:
                 continue
             chunk_id, digest = hit_key(record)
             index = record.get("evidence_index") or record.get("registry_index")
-            # Re-register preserving the previously assigned number.
+
             registry.register_hit(record, evidence_index=int(index) if index else None)
         nxt = state.get("next_index")
         if isinstance(nxt, int) and nxt > registry._next_index:
@@ -153,7 +130,6 @@ class EvidenceRegistry:
 def register_sandbox_hits(
     registry: EvidenceRegistry, hits: list[Any]
 ) -> list[dict[str, Any]]:
-    """Ingest sandbox artifact hits through the single registration point."""
     return registry.register_hits(list(hits or []))
 
 

@@ -1,8 +1,3 @@
-"""Pure SSE evidence-payload helpers.
-
-Transport-agnostic pure functions shared by the native loop, the SSE
-adapter and the direct-RAG fallback.
-"""
 from __future__ import annotations
 
 import math
@@ -66,7 +61,6 @@ def retrieval_event_payload(
 
 
 def public_evidence_citations(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert stored evidence into the same citation shape used by SSE."""
     citations = []
     for raw in records:
         try:
@@ -83,7 +77,6 @@ def public_evidence_citations(records: list[dict[str, Any]]) -> list[dict[str, A
 def complete_public_citations(
     citations: list[dict[str, Any]], evidence: list[Any],
 ) -> list[dict[str, Any]]:
-    """Keep public titles and restore validated locators missing from retrieval hits."""
     result = list(citations)
     indexes = {item.get("evidence_index") for item in result if isinstance(item, dict)}
     records = [
@@ -98,14 +91,6 @@ def complete_public_citations(
 
 
 def retrieval_preview_payload(hit: dict[str, Any]) -> dict[str, Any] | None:
-    """Progress preview for a freshly selected (not yet validated) hit.
-
-    Emitted right after the execution validator selects evidence, long
-    before the finalizer validates citations. Carries the same locator
-    fields as ``retrieval_event_payload`` plus ``preview: True`` so the
-    client renders a progress chip without registering it as a citation.
-    Returns ``None`` for hits without a usable document/chunk identity.
-    """
     metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
     chunk_id = str(metadata.get("chunk_id") or "")
     document_id = str(metadata.get("document_id") or "")
@@ -156,9 +141,6 @@ def retrieval_preview_payload(hit: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _crops_match(left: Any, right: Any) -> bool:
-    """Tolerant crop comparison (see ``citation_evidence._crops_match``):
-    Postgres JSONB decimal round-trips drift the last ulp vs Qdrant floats,
-    so exact equality would never match a real cropped hit."""
     if left is None or right is None:
         return left is None and right is None
     if len(left) != len(right):
@@ -182,9 +164,7 @@ def hit_matches_evidence(hit: dict[str, Any], evidence: EvidenceRecord) -> bool:
         and metadata.get("source_digest") == evidence.source_digest
         and type(page_index) is int
         and page_index == evidence.page_index
-        # Legacy Qdrant points may lack crop; CitationEvidenceService fills it
-        # from Postgres, so a missing hit crop must not break the match. All
-        # identity fields above/below still have to match exactly.
+
         and (crop is None or _crops_match(crop, expected_crop))
         and metadata.get("parser_signature") == evidence.parser_signature
     )

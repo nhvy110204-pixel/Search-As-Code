@@ -44,12 +44,9 @@ logger = logging.getLogger(__name__)
 
 
 class ChatStreamPreparer:
-
     def __init__(self, db: Session, checkpoint_session_factory=SessionLocal):
         self.db = db
-        # Short-lived dedicated sessions for checkpoint IO only (phase 1):
-        # never the request session, whose commit/rollback/thread are owned
-        # by the caller/UnitOfWork. Injectable so tests can pass a fake.
+
         self.checkpoint_session_factory = checkpoint_session_factory
 
     def prepare_messages(
@@ -101,15 +98,9 @@ class ChatStreamPreparer:
             )
             uow.chat_messages.update(assistant_message, {"status": MessageStatus.STREAMING})
 
-            # Phase 0.5: the Redis history invalidation is a blocking round
-            # trip. It is executed by the caller (``prepare_stream``) in a
-            # worker thread so the event loop is not stalled.
-
             return user_message, assistant_message
 
     def _record_chat_stamp(self, uow, chat_session, user_id, content: str) -> None:
-        """L1 ``chat`` stamp in the same transaction (savepoint-isolated so a
-        stamp failure can never poison the message writes)."""
         try:
             with self.db.begin_nested():
                 uow.memory_events.create_stamp(
@@ -130,10 +121,6 @@ class ChatStreamPreparer:
         cached_content: str,
         citation_evidence: list[dict[str, Any]] | None = None,
     ) -> tuple[ChatMessage, ChatMessage]:
-        """
-        Chuẩn bị và lưu trực tiếp tin nhắn User và Assistant vào database ở trạng thái COMPLETED
-        khi trúng Semantic Cache (Bypass qua OpenAI).
-        """
         with UnitOfWork(self.db) as uow:
             chat_session = uow.chat_sessions.get(session_id)
             if not chat_session:
@@ -155,7 +142,6 @@ class ChatStreamPreparer:
                         detail="Tin nhắn cha không hợp lệ"
                     )
 
-            # Tạo tin nhắn của User dạng COMPLETED
             user_message = uow.chat_messages.create(
                 ChatMessageCreate(
                     session_id=session_id,
@@ -167,7 +153,6 @@ class ChatStreamPreparer:
             uow.chat_messages.update(user_message, {"status": MessageStatus.COMPLETED})
             self._record_chat_stamp(uow, chat_session, user_id, content)
 
-            # Tạo tin nhắn phản hồi của Assistant dạng COMPLETED chứa dữ liệu cache
             assistant_message = uow.chat_messages.create(
                 ChatMessageCreate(
                     session_id=session_id,
@@ -188,10 +173,6 @@ class ChatStreamPreparer:
                     metadata = dict(assistant_message.metadata_) if isinstance(assistant_message.metadata_, dict) else {}
                     metadata["citation_evidence"] = valid_evidence
                     uow.chat_messages.update(assistant_message, {"metadata_": metadata})
-
-            # Xóa cache lịch sử cũ để cập nhật lịch sử chat mới
-            # Phase 0.5: the Redis invalidation is executed by the caller
-            # (``prepare_stream``) in a worker thread.
 
             return user_message, assistant_message
 
@@ -239,8 +220,6 @@ class ChatStreamPreparer:
                     force_compact=force_compact, reason=compaction_reason,
                 )
             except Exception:
-                # Fail-safe: compaction must never break the request; fall
-                # back to the legacy drop-oldest selection below.
                 logger.warning(
                     "History compaction failed; falling back to truncation",
                     exc_info=True,
@@ -260,24 +239,6 @@ class ChatStreamPreparer:
         force_compact: bool = False,
         compaction_reason: str = "trigger",
     ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-        """Async twin of ``build_conversation_context``.
-
-        When the token trigger fires (or ``force_compact`` is set — manual
-        ``/compact`` / overflow recovery) and an
-        ``llm_summarize(system, human)`` awaitable is supplied, older
-        history is compacted into an LLM structured checkpoint
-        (DB-persisted, fold-in on later calls); any failure falls back to
-        the deterministic extractive block. Without a summarizer (or under
-        the trigger) behaviour is identical to the synchronous method.
-
-        A compaction records ``self.last_history_checkpoint`` — the payload
-        the outcome settle emits once as ``history.checkpoint`` — for every
-        mode (grounded and Thường alike); ``compaction_reason`` tags it
-        ``trigger`` (default) / ``manual_compact`` / ``overflow_recovery``.
-        The attribute is reset on every build. ``record_history_checkpoint``
-        is retained for call-site compatibility; checkpoint capture is on
-        by default for all callers now.
-        """
         self.last_history_checkpoint = None
         history = self._load_branch_history(session_id, parent_id)
         anchor = self._maybe_load_anchor(
@@ -368,9 +329,7 @@ class ChatStreamPreparer:
                 "message_id": str(message.id),
                 "citations": self._validated_citation_metadata(message),
             }
-            # FREE_LOOP projector input (docs/normal-free-loop-pattern.md):
-            # only present when the stored turn ran tools/order, so
-            # entries for ordinary turns stay byte-identical to before.
+
             self._with_tool_metadata(entry, message)
             history_context.append(entry)
         self._insert_anchor_entry(
@@ -445,9 +404,6 @@ class ChatStreamPreparer:
         messages = [{"role": MessageRole.SYSTEM.value, "content": SYSTEM_PROMPT}]
         history_context: list[dict[str, Any]] = []
         if older and compacted_block:
-            # Checkpoint capture for the settle-time ``history.checkpoint``
-            # event (every mode reads it via ``last_history_checkpoint``);
-            # covered span is exactly the older window the block replaced.
             covered_id = getattr(older[-1], "id", None)
             self.last_history_checkpoint = {
                 "content": compacted_block,
@@ -490,8 +446,6 @@ class ChatStreamPreparer:
         messages.append({"role": MessageRole.USER.value, "content": current_message})
         return messages, history_context
 
-    # --- LLM structured compaction (async, DB-persisted, fail-safe) ---
-
     def _resolve_session_model_name(self, session_id: uuid.UUID) -> str:
         return resolve_session_model_name(getattr(self, "db", None), session_id)
 
@@ -503,7 +457,6 @@ class ChatStreamPreparer:
         )
 
     def _checkpoint_session_factory(self):
-        # ``__new__``-built instances (tests) may lack the attribute.
         return getattr(self, "checkpoint_session_factory", None) or SessionLocal
 
     @staticmethod
@@ -568,13 +521,6 @@ class ChatStreamPreparer:
         older: list[ChatMessage],
         llm_summarize: Any,
     ) -> str | None:
-        """Structured checkpoint for ``older`` via ``llm_summarize``.
-
-        Persisted on the session row (covered-through id + prompt version);
-        later calls fold in only the uncovered newer older-messages on
-        top of the stored checkpoint. Returns ``None`` on any failure so
-        the caller falls back to the extractive block.
-        """
         try:
             if not getattr(settings, "HISTORY_COMPACTION_LLM_ENABLED", True):
                 return None
@@ -653,18 +599,6 @@ class ChatStreamPreparer:
         messages.reverse()
         return messages
 
-    # --- Interrupted-assistant anchor (mode Thường / chat only) ---
-    #
-    # Narrow seam (deliberately *beside* ``_load_branch_history``, which
-    # stays COMPLETED-only for every existing caller): when the chat
-    # stream opts in, a second newest-first walk finds the nearest
-    # non-COMPLETED assistant (FAILED in DB terms — cancelled,
-    # disconnected, timeout and budget settlements all land there) and
-    # the builders splice ONE entry for it into ``history_context``
-    # only. Provider ``messages``, token counting and compaction window
-    # selection keep using the COMPLETED list untouched, so grounded
-    # modes never see the anchor.
-
     def _maybe_load_anchor(
         self,
         session_id: uuid.UUID,
@@ -687,7 +621,6 @@ class ChatStreamPreparer:
         session_id: uuid.UUID,
         parent_id: uuid.UUID | None,
     ) -> ChatMessage | None:
-        """Nearest non-COMPLETED assistant in the branch, newest-first."""
         if parent_id is None:
             return None
         visited: set[uuid.UUID] = set()
@@ -730,13 +663,6 @@ class ChatStreamPreparer:
         message_ids: list[Any],
         anchor: Any | None,
     ) -> None:
-        """Splice the anchor entry at its chronological position.
-
-        The anchor's parent is its user message, so it belongs right
-        after that message in the completed ordering; when the parent
-        is not in the (possibly truncated) window, append at the end
-        (the anchor is by construction the nearest interrupted turn).
-        """
         if anchor is None:
             return
         anchor_id = getattr(anchor, "id", None)

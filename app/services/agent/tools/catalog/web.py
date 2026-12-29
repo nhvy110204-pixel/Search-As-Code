@@ -1,26 +1,3 @@
-"""Web tools: external search and single-page fetch with SSRF guard.
-
-Provider seam (following DeepTutor's per-provider credentials and the
-harness ``ctx.web`` seam): search providers are small objects with their
-own credential lookup — a Tavily key is never sent to Brave and vice versa.
-``available()`` is a cheap local check (key configured, no network); the
-mount layer only mounts web tools when a provider is available. Sources
-are normalized at this seam (url/title/snippet/summary/published_at are
-optional and never invented) and the seam reports ``truncated`` when it
-cut results. Fetch follows the harness http policy: bounded URL length,
-same-origin redirects only, content-type classification (html/text incl.
-json/xml), explicit charset handling, and a readable non-2xx response is
-a completed result carrying its status code, not a transport failure.
-
-Without any configured key the search tool still registers but returns a
-clear not-configured failure (readiness gate; mounting is wired by the
-caller via ``web_search_configured``).
-
-Test/host seams (via ``ToolContext.extras``, never model args):
-``web_transport``/``http_transport`` (an ``httpx`` transport, e.g.
-``MockTransport``) and ``host_resolver`` (async ``(host, port) -> [ips]``).
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -43,7 +20,7 @@ logger = logging.getLogger(__name__)
 TAVILY_URL = "https://api.tavily.com/search"
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 _HTTP_TIMEOUT_S = 20.0
-_MAX_BODY_BYTES = 1024 * 1024  # ~1 MB cap on fetched bodies
+_MAX_BODY_BYTES = 1024 * 1024
 _MAX_REDIRECTS = 3
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SNIPPET_CHARS = 500
@@ -67,10 +44,6 @@ class WebFetchArgs(BaseModel):
     url: str = Field(min_length=1, max_length=2048, description="Absolute http/https URL of the page to read (max 2048 chars). Redirects must stay on the same origin.")
     max_chars: int = Field(default=8000, ge=1, le=20000, description="Maximum characters of extracted text to return (1-20000).")
 
-
-# --------------------------------------------------------------------------
-# Shared helpers
-# --------------------------------------------------------------------------
 
 def _transport_from(ctx: ToolContext) -> Any:
     extras = getattr(ctx, "extras", None) or {}
@@ -103,7 +76,6 @@ async def _default_resolve_host(hostname: str, port: int) -> list[str]:
 
 
 def _is_blocked_ip(ip: str) -> bool:
-    """Fail closed: anything unparseable or non-public-global is blocked."""
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
@@ -117,7 +89,7 @@ def _is_blocked_ip(ip: str) -> bool:
         candidates.append(sixtofour)
     for cand in candidates:
         if (
-            cand.is_unspecified  # 0.0.0.0 / ::
+            cand.is_unspecified
             or cand.is_private
             or cand.is_loopback
             or cand.is_link_local
@@ -130,7 +102,6 @@ def _is_blocked_ip(ip: str) -> bool:
 
 
 def _validate_url(url: str) -> tuple[Any | None, str | None]:
-    """Static URL checks (length, scheme, credentials, host shape). Returns (parsed, error)."""
     if len(url) > _MAX_URL_LENGTH:
         return None, f"blocked URL: exceeds the maximum length of {_MAX_URL_LENGTH}"
     parsed = urlparse(url)
@@ -151,7 +122,6 @@ def _validate_url(url: str) -> tuple[Any | None, str | None]:
 
 
 def _is_same_origin(a: Any, b: Any) -> bool:
-    """Scheme, hostname, and effective port must all match (harness policy)."""
     def _port(p: Any) -> int | None:
         try:
             port = p.port
@@ -169,7 +139,6 @@ def _is_same_origin(a: Any, b: Any) -> bool:
 
 
 def _classify_content_type(content_type: str) -> str | None:
-    """Classify a response Content-Type: 'html' | 'text' | None (unsupported)."""
     mime = (content_type or "").split(";")[0].strip().lower()
     if mime in ("text/html", "application/xhtml+xml"):
         return "html"
@@ -181,7 +150,6 @@ def _classify_content_type(content_type: str) -> str | None:
 
 
 async def _check_host_allowed(parsed: Any, resolver: HostResolver) -> str | None:
-    """Resolve (unless IP-literal) and reject private/loopback/etc. addresses."""
     host = (parsed.hostname or "").lower()
     try:
         ipaddress.ip_address(host)
@@ -193,7 +161,7 @@ async def _check_host_allowed(parsed: Any, resolver: HostResolver) -> str | None
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     try:
         ips = await resolver(host, port)
-    except Exception as exc:  # DNS failure -> fail closed, never fetch blind
+    except Exception as exc:
         return f"failed to resolve host {host!r}: {type(exc).__name__}"
     if not ips:
         return f"failed to resolve host {host!r}: no addresses"
@@ -207,17 +175,7 @@ def _failed(content: str, **metadata: Any) -> ToolResult:
     return ToolResult(content=content, success=False, metadata=metadata)
 
 
-# --------------------------------------------------------------------------
-# web.search (Tavily)
-# --------------------------------------------------------------------------
-
 def _normalize_source(item: dict[str, Any], query: str, provider: str) -> dict[str, Any] | None:
-    """Normalize one provider result into the seam's citation shape.
-
-    Optional fields (title/snippet/summary/published_at) are only present
-    when the provider actually returned them — never invented (harness seam
-    rule).
-    """
     url = str(item.get("url") or "").strip()
     if not url:
         return None
@@ -283,8 +241,6 @@ async def _tavily_search_one(
 
 
 def _tavily_api_key() -> str:
-    """Process env wins (tests/deployment override), then the
-    ``TAVILY_API_KEY`` setting (env-file driven)."""
     env_value = os.environ.get("TAVILY_API_KEY", "").strip()
     if env_value:
         return env_value
@@ -321,12 +277,6 @@ def _provider_preference() -> str:
 
 
 def _configured_providers() -> list[tuple[str, str, Callable[..., Any]]]:
-    """Configured (name, api_key, search_fn) in preference order.
-
-    Each provider uses only its own credential (DeepTutor rule: never borrow
-    another vendor's key). ``auto`` tries Tavily then Brave; a named
-    preference restricts selection to that provider alone.
-    """
     preference = _provider_preference()
     catalog: list[tuple[str, str, Callable[..., Any]]] = []
     tavily_key = _tavily_api_key()
@@ -341,7 +291,6 @@ def _configured_providers() -> list[tuple[str, str, Callable[..., Any]]]:
 
 
 def web_search_configured() -> bool:
-    """Cheap local readiness check (no network) for the mount gate."""
     return bool(_configured_providers())
 
 
@@ -357,7 +306,6 @@ async def web_search_handler(ctx: ToolContext, args: WebSearchArgs) -> ToolResul
         )
 
     async def _one(query: str) -> tuple[str, list[dict[str, Any]]]:
-        """Search one query, falling over to the next configured provider."""
         last_error: Exception | None = None
         for provider_name, api_key, search_fn in providers:
             try:
@@ -377,7 +325,7 @@ async def web_search_handler(ctx: ToolContext, args: WebSearchArgs) -> ToolResul
                     return provider_name, await search_fn(
                         client, api_key=api_key, query=query, max_results=args.max_results
                     )
-            except Exception as exc:  # provider failure: try the next configured one
+            except Exception as exc:
                 last_error = exc
         assert last_error is not None
         raise last_error
@@ -389,7 +337,7 @@ async def web_search_handler(ctx: ToolContext, args: WebSearchArgs) -> ToolResul
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code if exc.response is not None else "?"
             return query, None, f"HTTP {status}", ""
-        except Exception as exc:  # per-query failure: keep other queries usable
+        except Exception as exc:
             return query, None, f"{type(exc).__name__}: {str(exc)[:200]}", ""
 
     outcomes = await asyncio.gather(*(_guarded(q) for q in args.queries))
@@ -412,8 +360,6 @@ async def web_search_handler(ctx: ToolContext, args: WebSearchArgs) -> ToolResul
         for src in hits:
             url_key = src["url"]
             if url_key in seen_urls:
-                # Same URL from another query: record provenance, do not
-                # repeat the source (consolidation across queries).
                 seen_urls[url_key].setdefault("also_queried_as", []).append(query)
                 continue
             seen_urls[url_key] = src
@@ -448,10 +394,6 @@ async def web_search_handler(ctx: ToolContext, args: WebSearchArgs) -> ToolResul
         )
     return ToolResult(content=content, sources=sources, metadata=metadata)
 
-
-# --------------------------------------------------------------------------
-# web.fetch
-# --------------------------------------------------------------------------
 
 _BLOCK_TAGS = frozenset(
     {
@@ -503,12 +445,6 @@ class _TextExtractor(HTMLParser):
 
 
 def _decode_body(body: bytes, content_type: str) -> str:
-    """Decode with the declared charset (default utf-8).
-
-    Unknown declared charsets are an explicit error (harness policy) rather
-    than a silent UTF-8 guess; decode byte errors fall back to replacement
-    so a slightly broken page still yields readable text.
-    """
     match = re.search(r"charset=([\"']?)([\w.\-]+)\1", content_type, re.IGNORECASE)
     encoding = (match.group(2) if match else "utf-8").strip().lower()
     try:
@@ -520,7 +456,6 @@ def _decode_body(body: bytes, content_type: str) -> str:
 
 
 async def _read_capped(stream: httpx.AsyncByteStream, cap: int) -> tuple[bytes, bool]:
-    """Read at most ``cap`` bytes; second value reports overflow past the cap."""
     chunks: list[bytes] = []
     total = 0
     exceeded = False
@@ -619,8 +554,7 @@ async def web_fetch_handler(ctx: ToolContext, args: WebFetchArgs) -> ToolResult:
             content = text[: args.max_chars] if truncated else text
             if not content.strip():
                 content = "(no readable text extracted from page)"
-            # A readable non-2xx response is a completed fetch (the status is
-            # part of the resource state), not a transport failure.
+
             if status >= 400:
                 content = f"HTTP {status}\n{content}"
             return ToolResult(

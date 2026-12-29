@@ -110,7 +110,6 @@ class SearchService:
 
     @staticmethod
     def _document_meta(uow, hits: list[SearchHit]) -> dict[str, dict[str, Any]]:
-        """Resolve tên file / mime / chủ sở hữu thật của document từ database."""
         document_ids = []
         for hit in hits:
             try:

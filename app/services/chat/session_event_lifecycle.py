@@ -1,30 +1,3 @@
-"""Session event log lifecycle: backfill, cold archive, payload retention.
-
-Single source of truth shared by the Celery beat tasks
-(``app/tasks/session_event_tasks.py``) and the thin CLI scripts
-(``scripts/backfill_session_events.py`` / ``scripts/retention_session_events.py``).
-
-Tier 1 — cold archive (DeepSeek-Harness style): a session idle past
-``SESSION_EVENT_COLD_AFTER_DAYS`` is exported (all events, ``seq`` ascending)
-to one gzip JSONL archive, verified by sha256 read-back, indexed in
-``session_event_archives``, and only then are its hot payloads replaced by
-``{"archived": true, "archive_key": ..., "seq": ...}`` stubs (rows kept).
-
-Tier 2 — payload purge: heavy ``loop.*``/``tool.*`` payloads older than
-``SESSION_EVENT_PAYLOAD_RETENTION_DAYS`` are replaced by a ``{"purged":
-true}`` stub; event rows are deleted outright only for soft-deleted
-sessions whose ``deleted_at`` is past that threshold — never by age alone.
-
-Storage: the project has no S3/MinIO abstraction in application code (MinIO
-exists only in the observability compose for Langfuse), so archives go
-through the small ``LocalArchiveStorage`` file backend rooted at
-``SESSION_EVENT_ARCHIVE_ROOT``. The store is injectable
-(``write_bytes``/``read_bytes``/``backend_name``) so tests and a future S3
-backend need no changes here. Limitation: local-file archives are only as
-durable as that volume — point ``SESSION_EVENT_ARCHIVE_ROOT`` at a mounted
-volume in production (see docker-compose.production.yml).
-"""
-
 from __future__ import annotations
 
 import gzip
@@ -50,9 +23,7 @@ from app.services.chat.session_events import append_session_events
 
 logger = logging.getLogger(__name__)
 
-#: Event types whose rows stay in the hot table as a minimal frame after
-#: cold archiving (payload still stubbed); the projector/trace views keep
-#: the turn skeleton without the heavy content.
+
 FRAME_EVENT_TYPES = frozenset(
     {"turn.started", "message.user", "message.assistant", "turn.finished"}
 )
@@ -74,11 +45,7 @@ def _is_stub(payload: Any) -> bool:
     return isinstance(payload, dict) and bool(payload.get("archived") or payload.get("purged"))
 
 
-# ------------------------------------------------------------------- storage
-
 class LocalArchiveStorage:
-    """File-backed archive store rooted at ``SESSION_EVENT_ARCHIVE_ROOT``."""
-
     backend_name = "local_file"
 
     def __init__(self, root: str | Path | None = None):
@@ -112,8 +79,6 @@ def _storage(storage: Any | None, root: str | Path | None) -> Any:
     return LocalArchiveStorage(root)
 
 
-# -------------------------------------------------------------- (de)serialise
-
 def event_to_record(row: Any) -> dict[str, Any]:
     created = getattr(row, "created_at", None)
     return {
@@ -129,7 +94,6 @@ def event_to_record(row: Any) -> dict[str, Any]:
 
 
 def serialize_events(rows: list[Any]) -> bytes:
-    """Gzip JSONL bytes (one event per line), deterministic (mtime=0)."""
     buffer = io.BytesIO()
     with gzip.GzipFile(fileobj=buffer, mode="wb", mtime=0) as archive:
         for row in rows:
@@ -152,7 +116,6 @@ def load_archived_session_events(
     storage: Any | None = None,
     archive_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Read one archive back, verify its sha256, return events by ``seq``."""
     key = str(archive_row.archive_key)
     data = _storage(storage, archive_root).read_bytes(key)
     digest = hashlib.sha256(data).hexdigest()
@@ -164,11 +127,7 @@ def load_archived_session_events(
     return _parse_archive_bytes(data)
 
 
-# ------------------------------------------------------------------ backfill
-
 def _archived_message_ids(db: Any, session_id: Any, storage: Any | None) -> set[str]:
-    """Message ids already covered by a verified archive (cold sessions whose
-    hot payloads are stubs must not be backfilled a second time)."""
     ids: set[str] = set()
     rows = db.scalars(
         select(SessionEventArchive).where(
@@ -186,7 +145,6 @@ def _archived_message_ids(db: Any, session_id: Any, storage: Any | None) -> set[
 
 
 def _backfill_candidate_ids(db: Any, limit_sessions: int) -> list[Any]:
-    """Sessions with no message events yet first, then partially logged ones."""
     has_message_event = exists(
         select(SessionEvent.id).where(
             SessionEvent.session_id == ChatMessage.session_id,
@@ -217,10 +175,6 @@ def backfill_missing_session_events(
     dry_run: bool = False,
     storage: Any | None = None,
 ) -> dict[str, int]:
-    """Backfill missing events via the canonical script logic
-    (``backfill_one_session`` + parent ordering). Commits per session;
-    one failing session is logged/counted and never stops the batch.
-    Idempotent: existing message ids (hot or archived) are skipped."""
     from scripts.backfill_session_events import (
         _existing_message_ids,
         _load_messages,
@@ -278,8 +232,6 @@ def _session_has_archive(db: Any, session_id: Any) -> bool:
     )
 
 
-# --------------------------------------------------------------- cold archive
-
 def _covered_seq_to(db: Any, session_id: Any) -> int:
     value = db.execute(
         select(func.max(SessionEventArchive.seq_to)).where(
@@ -303,10 +255,6 @@ def archive_one_session(
     storage: Any | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Archive one session's uncovered events; stub hot payloads only after
-    the archive is written and sha256-verified by read-back. Commits once
-    (archive row + stubs) unless dry-run. Raises on verification failure —
-    callers own per-session error handling/rollback."""
     cutoff = _as_aware(cutoff)
     result: dict[str, Any] = {
         "session_id": str(session_id),
@@ -409,8 +357,6 @@ def archive_cold_sessions(
     storage: Any | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Archive every session idle past ``cold_after_days`` (bounded batch).
-    Per-session failures are counted, rolled back, and never stop the batch."""
     cutoff = _now(now) - timedelta(days=int(cold_after_days))
     covered_to = (
         select(func.max(SessionEventArchive.seq_to))
@@ -472,8 +418,6 @@ def archive_cold_sessions(
     return totals
 
 
-# --------------------------------------------------------------------- purge
-
 @service_boundary("Purge Heavy Session Event Payloads")
 def purge_heavy_payloads(
     db: Any,
@@ -484,7 +428,6 @@ def purge_heavy_payloads(
     batch_size: int = _BATCH,
     max_batches: int = 200,
 ) -> dict[str, int]:
-    """Stub payloads of ``loop.*``/``tool.*`` events older than retention."""
     cutoff = _now(now) - timedelta(days=int(retention_days))
     repository = SessionEventRepository(db)
     purged = 0
@@ -529,7 +472,6 @@ def delete_soft_deleted_session_events(
     batch_size: int = _BATCH,
     limit_sessions: int = 1000,
 ) -> dict[str, int]:
-    """Delete event rows only for soft-deleted sessions past retention."""
     cutoff = _now(now) - timedelta(days=int(retention_days))
     session_ids = list(
         db.scalars(
@@ -571,8 +513,6 @@ def purge_session_events(
     delete_rows: bool = True,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """Tier-2 retention in one call: heavy-payload purge, then (opt-in via
-    ``delete_rows``) outright row deletion for stale soft-deleted sessions."""
     stats = purge_heavy_payloads(db, retention_days=retention_days, dry_run=dry_run, now=now)
     if delete_rows:
         stats.update(

@@ -1,10 +1,3 @@
-"""ModeRouter: pure resolution of the per-turn mode selection (§3.6).
-
-Precedence: per-turn choice carried in run state -> session default ->
-settings ``AGENT_DEFAULT_MODE``. The result is a frozen ``ModeSnapshot``;
-an unknown mode fails closed to NORMAL with a warning log.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -53,13 +46,6 @@ class ModeRouter:
         return ModeSnapshot.from_definition(definition, source=source)
 
     def resolve_requested(self, mode_id: str | None) -> str | None:
-        """Canonical id of an explicitly requested mode, or ``None``.
-
-        ``None`` means "no per-turn choice" (the caller keeps the session /
-        settings default). An unknown or disabled id is *ignored* with a
-        warning instead of silently switching the turn to another mode:
-        the registry fails closed to NORMAL only when it must resolve one.
-        """
         if mode_id is None:
             return None
         key = str(mode_id).strip().lower()

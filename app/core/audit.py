@@ -41,22 +41,6 @@ def log_audit_event(
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None
 ) -> None:
-    """
-    Log audit event with automatic sanitization of sensitive data.
-    
-    This function is designed to be safe - errors in audit logging should not
-    crash the main business logic flow.
-    
-    Args:
-        uow: UnitOfWork instance with audit_logs repository
-        user_id: Optional UUID of the user performing the action
-        project_id: Optional UUID of the related project
-        action: Action description (e.g., "document.delete", "api_key.create")
-        status: Status of the action ("success" or "failed")
-        context: Optional additional context data (will be sanitized)
-        ip_address: Optional IP address of the request
-        user_agent: Optional user agent string
-    """
     try:
         clean_context = sanitize_audit_context(context or {})
         uow.audit_logs.create(
@@ -68,9 +52,9 @@ def log_audit_event(
             ip_address=ip_address,
             user_agent=user_agent
         )
-        # Record in Prometheus
+
         record_audit_log_event(action=action, status=status)
     except Exception as e:
         logger.error(f"Failed to write audit log for action {action}: {e}", exc_info=True)
-        # Record failure in Prometheus
+
         record_audit_log_failed(action=action)

@@ -1,13 +1,3 @@
-"""API-key pools: round-robin rotation with a 2-strike cooldown (Phase 1).
-
-``RedisKeyPool`` stores strikes/cooldowns in Redis so rotation and cooldowns
-are shared between the API process and Celery workers. When Redis is
-unavailable (or inside the test suite) it transparently falls back to
-``InMemoryKeyPool`` with identical semantics.
-
-Security: keys are only ever referenced by their fingerprint
-(``sha256(api_key)[:8]``); a raw key is never written to Redis or logged.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -35,16 +25,6 @@ def _max_strikes() -> int:
 
 
 def primary_api_key(value: str | list[str] | tuple[str, ...] | None) -> str | None:
-    """Reduce a credential to the single key a non-rotating consumer needs.
-
-    Adopted from DeepTutor's ``primary_api_key``: a configured credential can
-    be ``str | list[str]`` once rotation lands, but boundaries that cannot
-    rotate (an SDK client built once, an auth header, provider adapters)
-    must pick one key in one agreed place — passing the list through would
-    render as ``"['sk-a', 'sk-b']"`` and surface as an invisible 401. An
-    empty key is not a key in either shape: ``""``, ``[]`` and ``[""]`` all
-    answer ``None``.
-    """
     first: Any = value[0] if isinstance(value, (list, tuple)) and value else value
     if not isinstance(first, str):
         return None
@@ -69,8 +49,6 @@ class _KeyState:
 
 
 class InMemoryKeyPool:
-    """Process-local round-robin pool (fallback backend, same semantics)."""
-
     def __init__(
         self,
         *,
@@ -83,7 +61,6 @@ class InMemoryKeyPool:
         self._cursors: dict[str, int] = {}
         self._states: dict[tuple[str, str], _KeyState] = {}
 
-    # -- sync core ---------------------------------------------------------
     def acquire(
         self, pool_id: str, keys: tuple[str, ...] | list[str]
     ) -> str | None:
@@ -101,16 +78,13 @@ class InMemoryKeyPool:
                 state = self._states.get((pool_id, key_fingerprint(key)))
                 cooldown_until = state.cooldown_until if state else 0.0
                 if cooldown_until <= now:
-                    # DeepTutor parity: an expired cooldown clears its
-                    # strikes lazily the first time the key is handed out.
                     if state is not None and state.cooldown_until:
                         state.cooldown_until = 0.0
                         state.strikes = 0
                     return key
                 if earliest is None or cooldown_until < earliest[0]:
                     earliest = (cooldown_until, key)
-            # Every key is cooling down: hand back the one that recovers soonest
-            # so callers make progress instead of failing locally.
+
             return earliest[1] if earliest else None
 
     async def acquire_async(
@@ -125,7 +99,6 @@ class InMemoryKeyPool:
         *,
         retry_after_seconds: float | None = None,
     ) -> None:
-        """Register one 429-style failure; 2 strikes trigger the cooldown."""
         if not api_key:
             return
         with self._lock:
@@ -164,7 +137,6 @@ class InMemoryKeyPool:
         *,
         retry_after_seconds: float | None = None,
     ) -> None:
-        """DeepTutor-named alias: record one HTTP 429 against a key."""
         self.record_failure(
             pool_id, api_key, retry_after_seconds=retry_after_seconds
         )
@@ -201,8 +173,6 @@ class InMemoryKeyPool:
 
 
 class RedisKeyPool:
-    """Redis-backed pool (shared api/worker state) with in-memory fallback."""
-
     def __init__(
         self,
         redis_client: Any | None = None,
@@ -221,7 +191,6 @@ class RedisKeyPool:
         self._redis = redis_client
         self._resolved = self._explicit_client
 
-    # -- backend plumbing --------------------------------------------------
     def _client(self):
         if self._resolved:
             return self._redis
@@ -230,8 +199,6 @@ class RedisKeyPool:
             self._redis = None
             return None
         try:
-            # Core tier builds its own client from settings (no service-tier
-            # dependency); construction is lazy and performs no I/O.
             self._redis = redis_lib.Redis(
                 host=settings.REDIS_HOST,
                 port=settings.REDIS_PORT,
@@ -259,7 +226,6 @@ class RedisKeyPool:
         )
         self._redis = None
 
-    # -- sync core ---------------------------------------------------------
     def acquire(
         self, pool_id: str, keys: tuple[str, ...] | list[str]
     ) -> str | None:
@@ -279,7 +245,7 @@ class RedisKeyPool:
                 raw = client.hgetall(self._state_key(pool_id, key)) or {}
                 if isinstance(raw, dict):
                     cooldown_until = float(raw.get("cooldown_until") or 0)
-                else:  # defensive: unexpected client shape
+                else:
                     cooldown_until = 0.0
                 if cooldown_until <= now:
                     return key
@@ -293,7 +259,6 @@ class RedisKeyPool:
     async def acquire_async(
         self, pool_id: str, keys: tuple[str, ...] | list[str]
     ) -> str | None:
-        # The Redis client is synchronous: never block the event loop on it.
         return await asyncio.to_thread(self.acquire, pool_id, keys)
 
     def record_failure(
@@ -315,8 +280,6 @@ class RedisKeyPool:
             state_key = self._state_key(pool_id, api_key)
             strikes = int(client.hincrby(state_key, "strikes", 1) or 0)
             if strikes == 1:
-                # A lone strike must not live forever: expire it so a 429 in
-                # January plus another in June cannot combine into a cooldown.
                 client.expire(state_key, 86400)
             if strikes >= self._max_strikes:
                 cooldown = (
@@ -366,7 +329,6 @@ class RedisKeyPool:
         *,
         retry_after_seconds: float | None = None,
     ) -> None:
-        """DeepTutor-named alias: record one HTTP 429 against a key."""
         self.record_failure(
             pool_id, api_key, retry_after_seconds=retry_after_seconds
         )
@@ -407,7 +369,6 @@ _default_pool_lock = threading.Lock()
 
 
 def get_default_key_pool() -> RedisKeyPool:
-    """Process-wide pool shared by the gateway and ``llm_factory``."""
     global _default_pool
     if _default_pool is None:
         with _default_pool_lock:

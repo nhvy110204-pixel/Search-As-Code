@@ -1,5 +1,3 @@
-"""Default agent tool catalog (plan §4) and registry factory."""
-
 from __future__ import annotations
 
 from typing import Any, Callable
@@ -25,7 +23,6 @@ def build_default_registry(
     preferences_fn: Callable[..., Any] | None = None,
     register_llm_tools: bool = True,
 ) -> AgentToolRegistry:
-    """Registry with the full first-wave catalog registered."""
     registry = AgentToolRegistry()
     register_memory_tools(registry.register, recall_fn=recall_fn, preferences_fn=preferences_fn)
     register_ask_user_tools(registry.register)
@@ -44,7 +41,7 @@ def build_default_registry(
         register_plan_tools(registry.register)
         register_compose_tools(registry.register)
         register_verify_tools(registry.register)
-    _ = ToolDefinition  # re-export convenience for callers building custom registries
+    _ = ToolDefinition
     return registry
 
 

@@ -8,16 +8,15 @@ from app.config.settings import settings
 
 
 class QdrantManager:
-
     _instance: Optional['QdrantManager'] = None
     _client: Optional[QdrantClient] = None
     _client_lock = Lock()
-    
+
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
-    
+
     def __init__(self):
         pass
 
@@ -32,7 +31,7 @@ class QdrantManager:
                     )
                     self._init_collections()
         return self._client
-    
+
     def _init_collections(self):
         try:
             self._client.get_collection(settings.QDRANT_COLLECTION_CHUNKS)
@@ -41,7 +40,7 @@ class QdrantManager:
                 collection_name=settings.QDRANT_COLLECTION_CHUNKS,
                 vectors_config=VectorParams(size=1536, distance=Distance.COSINE),
             )
-        
+
         try:
             self._client.get_collection(settings.QDRANT_COLLECTION_MEMORIES)
         except Exception:
@@ -49,8 +48,7 @@ class QdrantManager:
                 collection_name=settings.QDRANT_COLLECTION_MEMORIES,
                 vectors_config=VectorParams(size=1536, distance=Distance.COSINE),
             )
-        
-        # Khởi tạo collection cho Semantic Cache nếu chưa tồn tại
+
         try:
             self._client.get_collection(settings.QDRANT_COLLECTION_SEMANTIC_CACHE)
         except Exception:
@@ -58,7 +56,7 @@ class QdrantManager:
                 collection_name=settings.QDRANT_COLLECTION_SEMANTIC_CACHE,
                 vectors_config=VectorParams(size=1536, distance=Distance.COSINE),
             )
-    
+
     def upsert_vector(
         self,
         collection_name: str,
@@ -75,7 +73,7 @@ class QdrantManager:
             collection_name=collection_name,
             points=[point],
         )
-    
+
     def search_vectors(
         self,
         collection_name: str,
@@ -109,11 +107,11 @@ class QdrantManager:
             }
             for hit in results
         ]
-    
+
     def delete_vector(self, collection_name: str, embedding_id: uuid.UUID) -> None:
         self.client.delete(
             collection_name=collection_name,
-            points_selector=PointIdsList(points=[str(embedding_id)]), # Sửa ở đây
+            points_selector=PointIdsList(points=[str(embedding_id)]),
         )
 
     def delete_vectors(
@@ -129,13 +127,13 @@ class QdrantManager:
                 points=[str(embedding_id) for embedding_id in embedding_ids]
             ),
         )
- 
+
     def delete_vectors_by_filter(self, collection_name: str, filter_condition: Filter) -> None:
         self.client.delete(
             collection_name=collection_name,
             points_selector=filter_condition,
         )
-    
+
     def get_client(self) -> QdrantClient:
         return self.client
 

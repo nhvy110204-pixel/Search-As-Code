@@ -21,11 +21,6 @@ logger = logging.getLogger(__name__)
 class DatabaseTask(Task):
     @contextmanager
     def session_scope(self):
-        """Mỗi lần thực thi task dùng session riêng, luôn đóng lại khi kết thúc.
-
-        Session dùng chung cho mọi task khiến một transaction hỏng của task trước
-        làm mọi task sau đều fail với InFailedSqlTransaction.
-        """
         db = SessionLocal()
         try:
             yield db
@@ -61,8 +56,6 @@ class DatabaseTask(Task):
             except Exception as e:
                 logger.error(f"Failed to update task status on failure: {e}")
 
-            # Không re-publish chính task này: worker cũng consume queue DLQ nên
-            # sẽ tự lặp vô hạn và giữ task ở trạng thái retry mãi mãi.
             try:
                 record_dead_letter.apply_async(
                     args=[str(args[0]) if args else str(task_id), document_id, str(exc)],
@@ -171,7 +164,6 @@ def ingest_document(
 
 @celery_app.task(name="app.tasks.ingestion_tasks.record_dead_letter")
 def record_dead_letter(ingestion_task_id: str, document_id: str, error: str):
-    """Ghi nhận task chết: task này không re-queue nên không tạo vòng lặp vô hạn."""
     logger.error(f"Dead-letter recorded for ingestion task {ingestion_task_id} (document={document_id}): {error}")
     return {"status": "recorded", "ingestion_task_id": ingestion_task_id}
 
@@ -202,16 +194,15 @@ def reembed_failed_chunks(
                 UUID("00000000-0000-0000-0000-000000000000"),  
                 pipeline_state
             ))
-            
+
             uow.commit()
-        
+
         logger.info(f"Completed re-embedding for document {document_id}: {result}")
         return {"status": "completed", "reembedded_count": len(result.get("embedded_chunk_ids", []))}
-        
+
     except Exception as e:
         logger.error(f"Re-embedding failed for document {document_id}: {e}")
         raise self.retry(exc=e, countdown=60 * (2 ** self.request.retries))
-
 
 
 @celery_app.task(
@@ -222,9 +213,9 @@ def process_dead_letter_queue(self):
     try:
         logger.info("Processing dead-letter queue")
         logger.warning("Dead-letter queue processing not fully implemented")
-        
+
         return {"status": "not_implemented"}
-        
+
     except Exception as e:
         logger.error(f"Failed to process dead-letter queue: {e}")
         raise

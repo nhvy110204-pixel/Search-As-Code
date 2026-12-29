@@ -1,21 +1,3 @@
-"""Native agent loop (Phase 4: the only chat runtime engine).
-
-``AgentLoopRunner`` orchestrates the step services in
-``app/services/agent/steps/`` (planner → reasoner → executor →
-execution_validator → observer, then the finalizer ⇄ citation_validator
-synthesis loop) through an ``AgentHost`` protocol, publishing progress to
-a ``StreamBus`` that ``SACEventAdapter`` translates into the public SSE
-contract.
-
-Invariants carried over from the graph/stream path (do not weaken):
-* ``evidence_index`` values assigned by ``CitationEvidenceService`` are
-  never renumbered — gaps like ``[1]``, ``[5]`` survive end to end;
-* the grounded answer repair (``sac_answer_repair``) and the orphan-citation
-  suppression run before any ``message.delta`` is published;
-* an LLM failure at turn 1 (no evidence yet) is a recoverable/terminal
-  error, while the same failure after valid evidence was collected degrades
-  gracefully into synthesis instead of discarding the run.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -111,8 +93,6 @@ logger = logging.getLogger(__name__)
 
 
 class AgentLoopRunner:
-    """SearchLoop + SynthesisLoop over an ``AgentHost`` (Phase 3)."""
-
     def __init__(
         self,
         host: AgentHost,
@@ -126,7 +106,6 @@ class AgentLoopRunner:
         self._cancellation = cancellation
         self._memory_timeout_s = memory_timeout_s
 
-    # -- helpers ------------------------------------------------------------
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         self._bus.publish(event_type, payload)
 
@@ -147,25 +126,15 @@ class AgentLoopRunner:
             (time.perf_counter() - started) * 1000,
         )
 
-    # -- main entry -----------------------------------------------------------
     @service_boundary("Native Agent Loop")
     async def run(
         self, run_state: AgentRunState, config: Any = None
     ) -> AgentRunState:
-        # Per-run token aggregation (all gateway LLM calls incl. embeddings
-        # and tool-internal calls record here via usage_tracking). An outer
-        # collector bound by the chat stream wins when present.
         _collector = get_token_usage_collector() or TokenUsageCollector()
         with token_usage_scope(_collector):
             return await self._run_scoped(run_state, config, _collector)
 
     def _snapshot_run_values(self, run_state: AgentRunState) -> dict[str, Any]:
-        """Turn-start values copy for overflow-recovery restore.
-
-        Every value is deep-copied except the realtime session-event sink
-        (it holds a session factory / live writer, not turn data) and the
-        already-frozen mode snapshot object, both referenced as-is.
-        """
         snapshot: dict[str, Any] = {}
         for key, value in (run_state.values or {}).items():
             if key in {"_session_event_sink", "mode_snapshot"}:
@@ -233,9 +202,7 @@ class AgentLoopRunner:
                         "payload": dict(_checkpoint),
                     })
                     _values["history_events"] = _history_events
-                    # The realtime head was already committed with the
-                    # failed attempt; drop it from the sink replay so the
-                    # retry does not duplicate turn.started/message.user.
+
                     _sink = _values.get("_session_event_sink")
                     if isinstance(_sink, (list, tuple)) and len(_sink) == 2:
                         _values["_session_event_sink"] = (_sink[0], [])
@@ -288,8 +255,6 @@ class AgentLoopRunner:
         self, run_state: AgentRunState, config: Any
     ) -> AgentRunState:
         if get_runtime_bool("AGENT_TOOLS_ENABLED", True):
-            # §3.6: freeze the mode snapshot for this run; later turns
-            # resolve their own snapshot, this one never mutates.
             try:
                 snapshot = ModeRouter().resolve_for_state(run_state.values)
             except Exception:
@@ -299,9 +264,6 @@ class AgentLoopRunner:
                 run_state.values["mode_snapshot"] = snapshot.to_dict()
                 run_state.values["agent_mode"] = snapshot.mode_id
         if self._is_free_loop(run_state):
-            # Mode Thường (FREE_LOOP): one append-only conversation, no
-            # planner/facet/citation stages at all. See
-            # docs/normal-free-loop-pattern.md §3.
             await self._run_free_loop(run_state, config)
             run_state.sync_from_values()
             self._emit(
@@ -316,10 +278,6 @@ class AgentLoopRunner:
             return run_state
         await self._search_loop(run_state, config)
         if run_state.values.get("plan_review_decision") not in (None, "", "approved"):
-            # The plan was rejected or the review wait timed out: the
-            # turn stops before any retrieval happens and answers with
-            # the notice the gate already wrote into ``final_answer``.
-            # No synthesis, no memory extraction - nothing was learned.
             notice = str(run_state.values.get("final_answer") or "")
             run_state.synthesis.final_answer = notice
             run_state.synthesis.validated_final_answer = notice
@@ -344,9 +302,7 @@ class AgentLoopRunner:
         )
         return run_state
 
-    # -- FREE_LOOP (mode Thường) --------------------------------------------
     def _is_free_loop(self, run_state: AgentRunState) -> bool:
-        """True when this run's frozen snapshot selects the free loop."""
         snapshot = run_state.mode_snapshot
         if snapshot is None:
             return False
@@ -386,7 +342,6 @@ class AgentLoopRunner:
         await run_free_loop(self, run_state, config)
 
     def _is_plan_gated(self, run_state: AgentRunState) -> bool:
-        """True when this run's frozen mode snapshot is plan-gated."""
         snapshot = run_state.mode_snapshot
         if snapshot is None:
             return False
@@ -396,16 +351,6 @@ class AgentLoopRunner:
     async def _plan_review_gate(
         self, run_state: AgentRunState, config: Any
     ) -> bool:
-        """Hold the turn until the user reviews the plan.
-
-        Returns True when the plan was approved (the turn continues) and
-        False when it was rejected or the wait timed out (the turn stops
-        before any retrieval happens).
-
-        The turn pauses *in place*: the SSE connection stays open, the run
-        keeps its state, and the answer arrives on the interaction answer
-        endpoint. The same pattern as the DeepTutor ``ask_user`` flow.
-        """
         identity = run_state.identity
         language = identity.response_language or "en"
         plan_content = build_plan_document(run_state.values, language=language)
@@ -440,14 +385,12 @@ class AgentLoopRunner:
         timeout_s = float(
             getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900
         )
-        # The user's review time is human time, not run time: freeze the
-        # total stream deadline while the plan waits for an answer.
+
         if self._cancellation is not None:
             pauser = getattr(self._cancellation, "pause_deadline", None)
             if callable(pauser):
                 pauser()
-        # The user's review time is human time, not run time: freeze the
-        # total stream deadline while the plan waits for an answer.
+
         pause_turn_deadline(self._cancellation)
         try:
             answer = await broker.wait(
@@ -510,7 +453,6 @@ class AgentLoopRunner:
         return False
 
     def _sandbox_gate_enabled(self, run_state: AgentRunState) -> bool:
-        """True when this run's mode requires approval before sandbox runs."""
         snapshot = run_state.mode_snapshot
         if snapshot is None:
             return False
@@ -521,12 +463,6 @@ class AgentLoopRunner:
     async def _sandbox_approval_gate(
         self, run_state: AgentRunState, config: Any
     ) -> bool:
-        """Hold before sandbox execution until the user approves the code.
-
-        Mirrors _plan_review_gate (broker interaction, deadline frozen
-        while waiting) but gates a single code execution. Fail-closed:
-        timeout, rejection, or a missing answer never runs the code.
-        """
         identity = run_state.identity
         language = identity.response_language or "en"
         code_preview = str(run_state.values.get("_pending_code") or "")[:4000]
@@ -598,15 +534,6 @@ class AgentLoopRunner:
     def _emit_retrieval_previews(
         self, run_state: AgentRunState, emitted: set[str]
     ) -> None:
-        """Emit progress previews for evidence selected this turn.
-
-        Runs right after the execution validator selects evidence and long
-        before the finalizer validates citations, so the client can show
-        which passages were found while synthesis is still pending. Preview
-        payloads carry ``preview: True`` and never register as citations;
-        the validated citation event later in synthesis reuses the same
-        chunk-keyed step id on the client.
-        """
         values = run_state.values
         if values.get("selected_evidence_turn") != values.get("current_turn"):
             return
@@ -644,11 +571,8 @@ class AgentLoopRunner:
         best_score: tuple[int, int] | None,
         best_snapshot: dict[str, Any] | None,
     ) -> None:
-        """Shared synthesis tail: best-draft restore, repairs, delta."""
         values = run_state.values
-        # Restore the best validated draft when a repair round made things
-        # worse. Ties keep the last draft (the validator's own filtered
-        # output on the final retry), so the happy path is unchanged.
+
         final_score = _draft_score(
             values.get("citation_validation_results"),
             values.get("citation_overall_status"),
@@ -677,12 +601,6 @@ class AgentLoopRunner:
             )
 
     async def _apply_final_repairs(self, run_state: AgentRunState) -> None:
-        """Recreate stream.py's post-graph steps (Phase 3 invariant).
-
-        (a) ``sac_answer_repair`` via ``_append_grounded_scope_repairs`` when
-        facets are missing, then (b) suppress answers whose citation markers
-        have no validated source records (orphan citations).
-        """
         values = run_state.values
         final_answer = run_state.synthesis.final_answer or ""
         validated_evidence = list(run_state.synthesis.validated_evidence or [])
@@ -736,7 +654,6 @@ class AgentLoopRunner:
                         extra={"run_id": str(run_state.identity.run_id)},
                     )
 
-        # Build public citations from validated evidence (original indexes).
         citations: list[dict[str, Any]] = []
         selected_run_id = values.get("selected_evidence_run_id")
         selected_turn = values.get("selected_evidence_turn")
@@ -786,8 +703,6 @@ class AgentLoopRunner:
         for citation in citations:
             self._emit("agent.retrieval", citation)
 
-        # Orphan-citation suppression: markers without validated records
-        # must never reach the client as a fabricated answer.
         if re.search(r"\[(?:\d+|cit-[0-9a-f]{24})\]", final_answer) and not citations:
             final_answer = (
                 "Mình chưa thể xác minh câu trả lời từ tài liệu của dự án."
@@ -806,7 +721,6 @@ class AgentLoopRunner:
     async def _memory_extraction_step(
         self, run_state: AgentRunState, config: Any
     ) -> None:
-        """Best-effort LTM extraction: timeout + swallow, never fails the run."""
         try:
             with token_node("memory.extraction"):
                 partial = await asyncio.wait_for(

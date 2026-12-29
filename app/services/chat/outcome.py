@@ -1,5 +1,3 @@
-"""Xử lý kết quả cho luồng chat - cập nhật trạng thái run/message."""
-
 import logging
 import time
 from datetime import datetime, timezone
@@ -33,7 +31,6 @@ _ABSTENTION_MARKERS = (
 
 
 def _outcome_class(run_values: dict, message_values: dict, task_context: dict) -> str:
-    """Internal answer-quality label stored on the run (never sent via SSE)."""
     status = run_values.get("status")
     status_value = status.value if hasattr(status, "value") else str(status)
     if status_value != "completed":
@@ -47,7 +44,6 @@ def _outcome_class(run_values: dict, message_values: dict, task_context: dict) -
 
 
 class ChatStreamOutcomeHandler:
-
     def __init__(
         self,
         session_factory: sessionmaker[Session],
@@ -75,9 +71,6 @@ class ChatStreamOutcomeHandler:
             "completion_tokens": completion_tokens,
         }
         if extra_metadata:
-            # FREE_LOOP tool history (docs/normal-free-loop-pattern.md §3):
-            # sanitized records the next turn's projector rebuilds pairs
-            # from. Merged into message metadata_ in _update_outcome.
             message_values["extra_metadata"] = dict(extra_metadata)
         if citation_evidence is not None:
             serialized_evidence = []
@@ -123,10 +116,6 @@ class ChatStreamOutcomeHandler:
         extra_metadata: dict[str, Any] | None = None,
         session_events: list[dict[str, Any]] | None = None,
     ) -> None:
-        # extra_metadata mirrors mark_completed: a FAILED assistant can
-        # still carry the chat turn's tool_records/tool_order so the next
-        # turn's interrupted anchor can project them (default None keeps
-        # every existing caller byte-identical).
         message_values: dict[str, Any] = {
             "content": content,
             "status": MessageStatus.FAILED,
@@ -221,9 +210,6 @@ class ChatStreamOutcomeHandler:
         db = self.session_factory()
         try:
             with UnitOfWork(db) as uow:
-                # All outcome writes must share the UnitOfWork session. The
-                # handler's legacy repo is bound to the request session, which
-                # may already be closed by the time a background task settles.
                 run_repository = uow.chat_stream_runs
                 run = run_repository.get(prepared.run_id)
                 if run is not None and self._status_value(run.status) in self._TERMINAL_RUN_STATUSES:
@@ -277,8 +263,7 @@ class ChatStreamOutcomeHandler:
                     run_repository.update(run, run_values)
 
                 task_repository = getattr(uow, "sac_tasks", None)
-                # Reuse the task already read for the run-outcome context
-                # above; only fetch here when that path did not run.
+
                 task = _task_meta
                 if task is None and task_repository:
                     task = task_repository.get(prepared.sac_task_id or prepared.run_id)
@@ -302,12 +287,6 @@ class ChatStreamOutcomeHandler:
                             },
                         )
 
-                # Session event log v1 (shadow): append-only, fail-safe.
-                # ``session_events=None`` is the legacy path (no log write,
-                # byte-identical behaviour); an explicit list — even empty —
-                # opts this settle into the log. The append runs in a
-                # savepoint inside this same transaction, so a log failure
-                # can never roll back the message/run/task outcome above.
                 if session_events is not None:
                     self._append_session_events_fail_safe(
                         db,
@@ -337,10 +316,6 @@ class ChatStreamOutcomeHandler:
             self._record_metrics(run_values, task_status)
             redis_cache_service.invalidate_history(prepared.session_id)
         finally:
-            # Every terminal outcome must free the concurrent-stream slot.
-            # Some exit paths (e.g. client disconnect) never reach the stream
-            # generator's own cleanup, leaving a zombie Redis entry that
-            # blocks the user until its deadline expires.
             try:
                 r = redis_cache_service.redis
                 if r is not None:
@@ -349,7 +324,6 @@ class ChatStreamOutcomeHandler:
                 logger.warning("Failed to release active stream slot from Redis: %s", exc)
             db.close()
 
-    # -- session event log v1 (shadow) -------------------------------------
     def _append_session_events_fail_safe(
         self,
         db: Any,
@@ -361,15 +335,6 @@ class ChatStreamOutcomeHandler:
         uow: Any,
         execution_mode: Any = None,
     ) -> None:
-        """Append this turn's events; never fail the settled chat turn.
-
-        The append runs inside a SAVEPOINT of the outcome transaction
-        (``db.begin_nested()``): if building or writing the log fails, only
-        the savepoint rolls back and the message/run/task outcome committed
-        by the surrounding UnitOfWork is untouched. (Sessions without
-        ``begin_nested`` — test doubles only — fall back to a direct append
-        whose failure is likewise logged and swallowed here.)
-        """
         try:
             from sqlalchemy import select
             from sqlalchemy.orm import Session
@@ -465,15 +430,6 @@ class ChatStreamOutcomeHandler:
         uow: Any,
         execution_mode: Any = None,
     ) -> list[dict[str, Any]]:
-        """Head (turn.started/message.user/scope) + runner middle + tail.
-
-        User content comes from the already-persisted user message row on
-        this same UnitOfWork session when available, else from the last
-        prepared provider message. When neither cleanly yields content,
-        ``turn.started``/``message.user`` are skipped rather than invented.
-        ``scope.decision`` is written only for a scope-blocked turn (the
-        prepared DTO carries no finer scope detail — see §6 limits).
-        """
         events: list[dict[str, Any]] = []
         user_message_id = getattr(prepared, "user_message_id", None)
         assistant_message_id = getattr(prepared, "assistant_message_id", None)
@@ -488,8 +444,7 @@ class ChatStreamOutcomeHandler:
                 user_row = None
             if user_row is not None:
                 user_content = getattr(user_row, "content", None)
-                # Phase B branch anchoring: the persisted row is the
-                # source of truth for the conversation chain.
+
                 user_parent_id = getattr(user_row, "parent_id", user_parent_id)
         assistant_parent_id: Any = user_message_id
         if assistant_message_id is not None:
@@ -536,12 +491,6 @@ class ChatStreamOutcomeHandler:
                 }
             )
 
-        # Exactly one checkpoint event per compacting turn, on every path
-        # (grounded and Thường, trigger/manual/overflow alike): prepared
-        # carries the payload whenever prepare-time compaction produced a
-        # block. Legacy payloads without ``reason`` are normalised to
-        # ``trigger``; overflow-recovery checkpoints arrive via the middle
-        # events (runner session_events) instead and keep their reason.
         _checkpoint = getattr(prepared, "history_checkpoint", None)
         if isinstance(_checkpoint, dict) and _checkpoint:
             _checkpoint_payload = dict(_checkpoint)
@@ -582,9 +531,6 @@ class ChatStreamOutcomeHandler:
         if tool_records and not any(
             e.get("event_type") == "tool.call" for e in middle
         ):
-            # Non-runner settle paths (tool records persisted without the
-            # runner's own chronological tool events): synthesise the
-            # call/result pairs from the sanitised records at the tail.
             for record in tool_records:
                 if not isinstance(record, dict):
                     continue
@@ -610,13 +556,6 @@ class ChatStreamOutcomeHandler:
                     }
                 )
 
-        # Close any tool call that never got its result (cancelled /
-        # disconnected / failed mid-execution on a non-realtime settle):
-        # settlement semantics already exist for the realtime path —
-        # apply the same synthetic ABORTED_BEFORE_DISPATCH /
-        # TOOL_OUTCOME_UNKNOWN results here so every logged call is
-        # paired. No-op when all calls already have results (including
-        # the realtime path, whose synthetics are already in ``middle``).
         try:
             from app.services.chat.session_events import settle_open_tool_calls
 
@@ -642,14 +581,7 @@ class ChatStreamOutcomeHandler:
             ),
             "tool_records_count": tool_records_count,
         }
-        # Phase A coverage: every settle through this handler records the
-        # settled assistant content (previously only realtime free-loop
-        # turns carrying loop.model_request did), so the event projector
-        # can rebuild assistant turns from any settle path — completed,
-        # cancelled, failed, disconnected, scope-blocked, meta, fallback.
-        # v1 payloads are sanitised at append time (8000-char strings);
-        # v2 realtime payloads keep the full text. Citations mirror the
-        # persisted evidence exactly as before.
+
         assistant_payload["content"] = message_values.get("content") or ""
         assistant_payload["citations"] = message_values.get("citation_evidence") or []
         if execution_mode:

@@ -27,20 +27,12 @@ def _normalized_query(query: str) -> str:
 def semantic_query_hash(
     query: str, language: str | None = None, mode: str | None = None
 ) -> str:
-    """Hash of one cached answer.
-
-    The mode is part of the hash: the same question answered under a
-    different agent mode is a different answer (a Plan turn reviews a plan
-    before answering), so the two must never share a cache entry.
-    """
     language = language or detect_response_language(query)
     mode = (mode or "normal").strip().lower()
     value = f"{CACHE_VERSION}\0{language}\0{mode}\0{_normalized_query(query)}"
     return blake3(value.encode("utf-8")).hexdigest()
 
 
-# Proactive-refusal / unverifiable-answer templates: never cacheable, even
-# if a future code path labels them SUPPORTED by mistake.
 _REFUSAL_MARKERS = (
     "mình chưa tìm thấy đủ thông tin trong tài liệu của dự án",
     "i could not find enough information in the uploaded sources",
@@ -61,19 +53,12 @@ def _status_name(value: Any) -> str:
 
 
 def should_cache_answer(citation_overall_status: Any, content: str | None = None) -> bool:
-    """Pure gate: only fully supported, non-refusal answers may be cached.
-
-    PARTIALLY_SUPPORTED / filtered / refusal answers must never be replayed
-    for a similar query, so anything but SUPPORTED is rejected here.
-    """
     if _status_name(citation_overall_status) != "SUPPORTED":
         return False
     return not _is_refusal_template(content)
 
 
 class SemanticCacheManager:
-    """Exact, project- and language-scoped cache for validated RAG answers."""
-
     def __init__(self) -> None:
         self.collection_name = settings.QDRANT_COLLECTION_SEMANTIC_CACHE
         self.ttl = settings.SEMANTIC_CACHE_TTL
@@ -93,8 +78,6 @@ class SemanticCacheManager:
     ) -> bool:
         mode = (mode or "normal").strip().lower()
         if isinstance(payload, dict) and payload.get("citation_overall_status"):
-            # Entries written before status tracking record no status and
-            # stay usable; entries that recorded a weaker status never replay.
             if _status_name(payload.get("citation_overall_status")) != "SUPPORTED":
                 return False
         return bool(
@@ -154,7 +137,6 @@ class SemanticCacheManager:
             if redis.set(lock_key, "1", ex=45, nx=True):
                 return None, True
 
-            # Wait briefly for another request for this exact query to finish.
             for _ in range(75):
                 time.sleep(0.2)
                 cached_data = redis.get(redis_key)
@@ -204,10 +186,6 @@ class SemanticCacheManager:
         redis_saved = False
 
         try:
-            # Only fully supported answers may be cached. Callers that know
-            # the validation status (the chat stream) always pass it; legacy
-            # callers without one keep working but still cannot cache a
-            # refusal template.
             if citation_overall_status is not None and not should_cache_answer(
                 citation_overall_status, content
             ):
@@ -219,7 +197,7 @@ class SemanticCacheManager:
             if _is_refusal_template(content):
                 logger.info("Skipping semantic cache write for refusal answer")
                 return False
-            # Never cache unsupported, uncited, or wrong-language responses.
+
             if (
                 not citations
                 or not citation_evidence
@@ -258,8 +236,6 @@ class SemanticCacheManager:
             if not index_vector:
                 return True
 
-            # Keep the vector record for cache observability/cleanup. Reads remain
-            # exact-query only so a nearby embedding can never substitute an answer.
             provider = EmbeddingManager.get_provider(async_mode=False)
             query_vector = provider.embed_text(query)
             qdrant_payload = {
@@ -301,14 +277,6 @@ class SemanticCacheManager:
             logger.exception("Unable to release exact RAG cache lock")
 
     def invalidate_project(self, project_id: str | None) -> None:
-        """Drop every semantic-cache entry scoped to a project (fail-safe).
-
-        Deletes the Qdrant vectors by ``project_id`` filter and the matching
-        Redis keys. Failures are logged and swallowed so the caller's main
-        operation (document delete / reindex) never fails because of cache
-        invalidation. Blocking: call directly from sync/threadpool contexts
-        or via :meth:`invalidate_project_async` from async code.
-        """
         if not project_id:
             return
         project_value = str(project_id)

@@ -1,18 +1,3 @@
-"""Command registry (SPEED_ACCURACY_PLAN slice G).
-
-The backend is the source of truth for the composer command list
-(DeepTutor capability-manifest / harness slash-command style): each
-available command is a registry entry carrying a formatting
-instruction template, an optional ``citation_mode`` suggestion and an
-``exhaustive`` flag. Commands that do not exist yet are registered
-with ``available=False`` so the frontend can render them disabled
-with a beta tooltip instead of inventing its own list.
-
-The backend never parses a command prefix out of the message text
-(that is the frozen slice-F rule for ``/cite``); the frontend strips
-the command and sends the structured ``command`` field per turn.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -28,9 +13,7 @@ class CommandDefinition:
     exhaustive: bool = False
     mode: str | None = None
     available: bool = True
-    #: Modes in which the command's effect actually runs. ``None`` = every
-    #: mode; an empty tuple hides the command everywhere (e.g. ``sac``,
-    #: kept only so the id still resolves for direct API callers).
+
     applicable_modes: tuple[str, ...] | None = None
 
 
@@ -127,19 +110,12 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
 
 
 def resolve_command(command_id: str | None) -> CommandDefinition | None:
-    """Look a command up case-insensitively; unknown ids return None."""
     if not isinstance(command_id, str):
         return None
     return COMMAND_REGISTRY.get(command_id.strip().lower())
 
 
 def command_applicable(definition: CommandDefinition, mode_id: str | None) -> bool:
-    """Whether ``definition``'s effect runs under ``mode_id``.
-
-    ``mode_id=None`` keeps legacy behaviour (no filtering) for callers that
-    do not carry a mode; an empty ``applicable_modes`` hides the command in
-    every mode (``sac`` — reachable only via a direct ``mode`` field).
-    """
     if mode_id is None:
         return True
     if definition.applicable_modes is None:
@@ -148,14 +124,6 @@ def command_applicable(definition: CommandDefinition, mode_id: str | None) -> bo
 
 
 def resolve_commands(command_ids, mode_id: str | None = None) -> list[CommandDefinition]:
-    """Resolve several command ids for one turn, in registry order.
-
-    Only available commands participate; unknown/unavailable/duplicate
-    ids are dropped. Registry order (not client order) decides template
-    stacking order, so merges are deterministic for a given id set.
-    When ``mode_id`` is given, commands not applicable to that mode are
-    dropped too (defence in depth behind the frontend popup filtering).
-    """
     if not command_ids:
         return []
     wanted = {
@@ -173,13 +141,11 @@ def resolve_commands(command_ids, mode_id: str | None = None) -> list[CommandDef
 
 
 def merge_command_instructions(definitions) -> str:
-    """Join command templates in registry order for prompt injection."""
     parts = [d.instruction for d in definitions if d.instruction]
     return "\n".join(parts)
 
 
 def merge_command_citation_mode(definitions) -> str | None:
-    """Strongest citation suggestion wins (verified beats off beats None)."""
     suggestions = {
         d.citation_mode.strip().lower()
         for d in definitions
@@ -193,17 +159,10 @@ def merge_command_citation_mode(definitions) -> str | None:
 
 
 def merge_command_exhaustive(definitions) -> bool:
-    """Exhaustive evidence loading is OR-merged across commands."""
     return any(bool(d.exhaustive) for d in definitions)
 
 
 def merge_command_mode(definitions) -> str | None:
-    """Return the first non-None mode in registry order, or None.
-
-    ``definitions`` is expected in registry order (as returned by
-    ``resolve_commands``); the first definition specifying a mode wins,
-    so the result is deterministic for a given command id set.
-    """
     for definition in definitions:
         mode = definition.mode
         if isinstance(mode, str) and mode.strip():
@@ -227,7 +186,6 @@ def _public_entry(definition: CommandDefinition) -> dict[str, object]:
 
 
 def list_commands() -> dict:
-    """Frontend menu payload: usable commands plus beta placeholders."""
     commands = [
         _public_entry(definition)
         for definition in COMMAND_REGISTRY.values()

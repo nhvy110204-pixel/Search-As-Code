@@ -4,7 +4,6 @@ from typing import List, Any, Dict, Sequence
 from app.sdk.types import FanoutOutcome, SearchHit
 
 def join_result_fields(hits: List[SearchHit], field: str = "content", separator: str = "\n\n") -> str:
-    """Joins a specific field of hits together into a single string."""
     values = []
     for hit in hits:
         if isinstance(hit, dict):
@@ -18,7 +17,6 @@ def join_result_fields(hits: List[SearchHit], field: str = "content", separator:
     return separator.join(values)
 
 def flatten(lst: List[List[Any]]) -> List[Any]:
-    """Flattens a list of lists into a 1D list."""
     flat_list = []
     for sublist in lst:
         if isinstance(sublist, list):
@@ -28,11 +26,9 @@ def flatten(lst: List[List[Any]]) -> List[Any]:
     return flat_list
 
 def unique(lst: List[Any]) -> List[Any]:
-    """Deduplicates a list while preserving original ordering."""
     seen = set()
     result = []
     for item in lst:
-        # If item is not hashable, we fallback to string comparison
         try:
             h = item
             is_new = h not in seen
@@ -48,7 +44,6 @@ def unique(lst: List[Any]) -> List[Any]:
     return result
 
 def dedupe_hits_by_id(hits: List[Any]) -> List[Any]:
-    """Deduplicate search hits by id while preserving first-seen order."""
     seen = set()
     result = []
     for hit in hits:
@@ -64,7 +59,6 @@ def build_fanout_outcome(
     variants: Sequence[str],
     results: Sequence[Any],
 ) -> FanoutOutcome:
-    """Classify per-variant fanout results into a partial-aware outcome."""
     variant_status: Dict[str, str] = {}
     successful: list[list[Any]] = []
     for variant, result in zip(variants, results):
@@ -85,7 +79,6 @@ def build_fanout_outcome(
 
 
 def summarize(text: str, max_chars: int = 500) -> str:
-    """Returns a simple truncated summary of a given string."""
     if not text:
         return ""
     text_clean = " ".join(text.strip().split())
@@ -94,24 +87,22 @@ def summarize(text: str, max_chars: int = 500) -> str:
     return text_clean[:max_chars] + "..."
 
 def infer_vendor(text: str) -> str:
-    """Helper tool to infer the product vendor name from text signatures (CVE specific utility)."""
     if not text:
         return "unknown"
     import re
-    # Simple regex heuristics to look for vendor signatures
+
     text_lower = text.lower()
     vendors = ["microsoft", "apple", "google", "linux", "cisco", "oracle", "apache", "nginx", "adobe", "ibm", "intel", "amd"]
     for v in vendors:
         if v in text_lower:
             return v
-    # Look for "vendor: name" or "by name"
+
     match = re.search(r"(?:vendor|company|product by)\s*:\s*([\w\-]+)", text_lower)
     if match:
         return match.group(1)
     return "unknown"
 
 def official_vendor_advisory(url: str) -> bool:
-    """Determines whether a source URL is from an official vendor advisory domain (CVE specific utility)."""
     if not url:
         return False
     url_lower = url.lower()
@@ -124,7 +115,7 @@ def official_vendor_advisory(url: str) -> bool:
 
 
 _FACET_STOPWORDS = frozenset({
-    # Vietnamese function words (accent-stripped) and English equivalents.
+
     "va", "cua", "la", "co", "duoc", "trong", "cho", "voi", "nhu", "the",
     "nao", "nay", "do", "se", "khong", "mot", "cac", "nhung", "hoac", "khi",
     "neu", "thi", "den", "tu", "ve", "tren", "duoi", "khi", "nao",
@@ -133,7 +124,6 @@ _FACET_STOPWORDS = frozenset({
 
 
 def _facet_tokens(text: str) -> list[str]:
-    """Accent-insensitive tokens for facet coverage (handles VN ``đ``)."""
     lowered = (text or "").replace("đ", "d").replace("Đ", "D").casefold()
     decomposed = unicodedata.normalize("NFD", lowered)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
@@ -155,18 +145,6 @@ def _hit_source_id(hit: Any) -> str:
 
 
 def check_facets(facets: List[str], hits: List[Any]) -> Dict[str, Any]:
-    """Deterministic lexical coverage check for multi-facet questions.
-
-    A facet is covered when every significant term of the facet appears in
-    a single hit's content (accent-insensitive). This replaces self-graded
-    completion scores: generated code should report this coverage instead
-    of asserting ``coverage_score: 1.0``.
-
-    Returns ``{"coverage": float, "covered": [...], "missing": [...],
-    "facets": [{"facet", "covered", "hit_ids", "missing_terms"}]}`` where
-    ``hit_ids`` are chunk ids (falling back to hit ids) supporting the facet.
-    An empty facet list reports coverage ``1.0`` (nothing is missing).
-    """
     hit_token_sets: list[tuple[str, set[str]]] = []
     for hit in hits or []:
         content = hit.get("content") if isinstance(hit, dict) else getattr(hit, "content", "")
@@ -191,7 +169,6 @@ def check_facets(facets: List[str], hits: List[Any]) -> Dict[str, Any]:
             missing_facets.append(facet_text)
         best_missing = sorted(required) if required else []
         if not covered and hit_token_sets and required:
-            # Report terms missing from the best-overlapping hit.
             best_overlap = max(
                 (len(required & tokens) for _, tokens in hit_token_sets),
                 default=0,

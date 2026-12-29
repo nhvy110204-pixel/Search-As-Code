@@ -1,11 +1,3 @@
-"""Chọn khóa LLM cá nhân (BYOK) dùng cho phiên chat.
-
-Thứ tự ưu tiên:
-1. Khóa được chỉ định cho phiên (`llm_key_id`) nếu còn active và thuộc về người dùng.
-2. Khóa OpenAI legacy lưu trong `users.encrypted_custom_api_keys` (nếu có).
-3. Nếu `llm_key_id` là `None` (chế độ Free/mặc định) và không có khóa legacy, dùng khóa hệ thống.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -20,8 +12,6 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ResolvedLLMConfig:
-    """Kết quả phân giải khóa: cấu hình LLM chính và map khóa theo provider."""
-
     personal_config: dict | None = None
     api_keys: dict[str, str] = field(default_factory=dict)
 

@@ -11,12 +11,6 @@ logger = logging.getLogger(__name__)
 
 
 class AsyncOpenAIEmbeddingProvider(AsyncEmbeddingProvider):
-    """Async embedding provider delegating to ``LLMGateway.embed`` (Phase 1).
-
-    Route resolution, platform-key rotation and retry policy are owned by
-    the gateway; this class only keeps the embedding-provider interface.
-    """
-
     def __init__(self, gateway: LLMGateway | None = None):
         self._gateway = gateway
         self._model_name = settings.EMBEDDING_MODEL_NAME
@@ -47,7 +41,6 @@ class AsyncOpenAIEmbeddingProvider(AsyncEmbeddingProvider):
         if not texts:
             raise ValueError("Texts list cannot be empty")
         try:
-            # Keep the historical guard against empty strings causing 400s.
             sanitized_texts = [t if (t and t.strip()) else " " for t in texts]
             return await self._gw().embed(
                 sanitized_texts,

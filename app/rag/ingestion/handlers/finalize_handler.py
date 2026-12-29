@@ -24,29 +24,21 @@ async def finalize_handler(
     project_id: UUID,
     pipeline_state
 ) -> Dict[str, Any]:
-    """
-    Tier 5 Ingestion Pipeline Finalize Handler with Hard Reconciliation Gate.
-    Enforces data integrity invariants (Links == Chunks == Embedded Vectors)
-    before permitting document state transition to READY or PARTIALLY_AVAILABLE.
-    """
     document = uow.documents.get(document_id)
-    
+
     if not document:
         raise ValueError(f"Document {document_id} not found")
-    
+
     failed_chunk_ids = pipeline_state.failed_chunk_ids
     total_processed_chunks = len(pipeline_state.new_chunk_ids) + len(pipeline_state.existing_chunk_ids)
     expected_chunks = pipeline_state.expected_chunk_count if pipeline_state.expected_chunk_count > 0 else total_processed_chunks
     actual_links = pipeline_state.actual_link_count if pipeline_state.actual_link_count > 0 else total_processed_chunks
     actual_embedded = pipeline_state.actual_embedded_count if pipeline_state.actual_embedded_count > 0 else (len(pipeline_state.embedded_chunk_ids) + len(pipeline_state.existing_chunk_ids))
-    
+
     failed_chunks_count = len(failed_chunk_ids)
     failed_ratio = failed_chunks_count / max(1, expected_chunks)
     expected_embedded = expected_chunks - failed_chunks_count
-    
-    # -------------------------------------------------------------
-    # 1. Build Reconciliation Invariant Report
-    # -------------------------------------------------------------
+
     reconciliation_report = {
         "expected_chunk_count": expected_chunks,
         "actual_link_count": actual_links,
@@ -61,11 +53,7 @@ async def finalize_handler(
         "evaluated_at": datetime.utcnow().isoformat(),
     }
     pipeline_state.reconciliation_report = reconciliation_report
-    
-    # -------------------------------------------------------------
-    # 2. Hard Reconciliation Invariant Validation
-    # -------------------------------------------------------------
-    # Invariant A: Significant link creation mismatch
+
     if expected_chunks > 0 and actual_links < int(expected_chunks * 0.90):
         err_msg = (
             f"Reconciliation Invariant Violated: Document {document_id} expected {expected_chunks} chunks "
@@ -81,8 +69,7 @@ async def finalize_handler(
         )
         logger.error(err_msg)
         raise ReconciliationError(err_msg, report=reconciliation_report, is_retryable=True)
-    
-    # Invariant B: Failed chunk ratio exceeds acceptable threshold (5%)
+
     if failed_ratio >= PARTIAL_FAILURE_MAX_RATIO and failed_chunks_count > 0:
         err_msg = (
             f"Reconciliation Threshold Exceeded: Document {document_id} has {failed_chunks_count}/{expected_chunks} "
@@ -127,12 +114,8 @@ async def finalize_handler(
                     "removed_vector_count": len(stale_embedding_ids),
                 },
             )
-    
-    # -------------------------------------------------------------
-    # 3. Assign Business DocumentStatus
-    # -------------------------------------------------------------
+
     if failed_chunks_count > 0:
-        # Tolerable minor loss (< 5%) -> Mark as PARTIALLY_AVAILABLE (completed with warnings)
         document.status = DocumentStatus.PARTIALLY_AVAILABLE
         document.has_partial_failures = True
         logger.warning(
@@ -146,9 +129,9 @@ async def finalize_handler(
             f"Document {document_id} passed Reconciliation Gate with 100% invariant match "
             f"({expected_chunks} chunks, {actual_embedded} vectors, {actual_links} links)"
         )
-    
+
     document.chunk_count = total_processed_chunks
-    
+
     if not document.processing_metadata:
         document.processing_metadata = {}
     if pipeline_state.global_summary:
@@ -157,7 +140,7 @@ async def finalize_handler(
         document.processing_metadata.pop("global_summary", None)
     if pipeline_state.summary_metadata:
         document.processing_metadata["summary"] = dict(pipeline_state.summary_metadata)
-        
+
     document.processing_metadata.update({
         "total_chunks": total_processed_chunks,
         "new_chunks": len(pipeline_state.new_chunk_ids),
@@ -169,18 +152,15 @@ async def finalize_handler(
             if getattr(pipeline_state, step).status == "done"
         ]
     })
-    
+
     if settings.CLEANUP_PIPELINE_STATE_ON_COMPLETION:
         logger.info(f"Cleaning up pipeline state for document {document_id}")
         document.pipeline_state = {}
     else:
         logger.info(f"Preserving pipeline state for document {document_id} (debugging)")
-    
+
     uow.commit()
 
-    # L1 stamp: only a full READY transition counts as user-visible activity
-    # (PARTIALLY_AVAILABLE uploads are not stamped). Own session post-commit,
-    # fully fail-safe.
     if document.status == DocumentStatus.READY:
         stamp_session = SessionLocal()
         try:
@@ -200,7 +180,6 @@ async def finalize_handler(
         finally:
             stamp_session.close()
 
-    # Invalidate project documents metadata cache
     try:
         if redis_cache_service.redis:
             cache_key = f"project:{project_id}:documents_metadata"
@@ -208,7 +187,7 @@ async def finalize_handler(
             logger.info(f"Invalidated project documents metadata cache in finalize_handler: project_id={project_id}")
     except Exception as cache_err:
         logger.warning(f"Failed to invalidate project documents metadata cache in finalize_handler: {cache_err}")
-    
+
     return {
         "status": document.status.value if hasattr(document.status, "value") else str(document.status),
         "chunk_count": total_processed_chunks,

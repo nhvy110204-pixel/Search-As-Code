@@ -1,46 +1,3 @@
-"""Deterministic numeric-consistency check for allocation answers.
-
-Catches one narrow, observed failure class: an answer splits ONE total
-(e.g. the additional sick days in the question) across pay categories
-(full pay / 70% / unpaid), but the per-category day counts do not sum to
-that total. This is pure code, no LLM: it only fires when
-
-* a total is stated in the directive/facet input (``extract_total_days``),
-* at least two pay categories carry an explicit day count in the draft, and
-* the counts (last mention per category) do not sum to the total.
-
-Deliberately NOT checked: single-category statements (a remainder like
-"7 full-pay days remain"), cap restatements ("at most 20 full-pay days
-per year" -- excluded by the ``toi da``/``trong nam`` guards), word
-numbers ("bảy ngày"), and any allocation whose total is not stated.
-When in doubt it stays silent rather than flagging a correct answer.
-
-Band check (``check_band_consistency``): catches the observed q1 failure
-class -- a draft states a seniority of 7 years but applies the
-"from 3 to under 5 years" band and its 16 days. It only fires when all
-three elements are explicit in the text being checked: a band clause
-("tu du X nam den duoi Y nam" / "tu X nam den Y nam" and the shared-unit
-/ hyphen variants), a derived seniority value ("N nam" attached to
-"tham nien", or the difference of two explicit "nam YYYY" year marks in
-one sentence), and an assigned day count ("N ngay") in the same sentence
-as the band. A violation is a derived value outside [low, high).
-Deliberately NOT checked: word numbers ("bay nam"), a band that is
-never stated, a derived value that is never stated, an assigned value
-in a different sentence from the band, "N nam kinh nghiem/cong tac"
-wording without "tham nien" or a year pair, and table enumerations --
-when another stated band contains the derived value and the derived
-mention is not in the flagged band's sentence, the other bands are
-treated as table rows, not as the applied band.
-
-Premise split check (``check_allocation_vs_expected``): recomputes the
-expected split deterministically from explicit premises only -- prior-used
-days in the directive, the additional-days total, and the pay caps stated
-in the evidence -- and flags drafts whose stated categories (numeric or
-explicit "no days" claims) differ. Catches the observed miss where the
-draft assigned all additional days to full pay although prior usage plus
-the cap imply a remainder at 70%. Unstated premises -> no check.
-"""
-
 from __future__ import annotations
 
 import re
@@ -64,8 +21,6 @@ class NumericViolation:
 
 @dataclass(frozen=True)
 class BandClause:
-    """One explicit seniority band clause found in normalized text."""
-
     band_low: int
     band_high: int
     assigned_days: int | None
@@ -82,20 +37,17 @@ class BandViolation:
     message: str
 
 
-# --- total extraction from the question / facet input ---------------------
-
 _TOTAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # "ốm thêm 9 ngày" / "9 ngày ốm thêm" / "them 9 ngay nghi"
+
     re.compile(r"\bthem\s+(\d+)\s*ngay\b"),
-    # "nghỉ ốm tiếp 8 ngày" / "8 ngày nghỉ ốm mới"
+
     re.compile(r"\btiep\s+(\d+)\s*ngay\b"),
     re.compile(r"\b(\d+)\s*ngay\s+nghi\s+om\s+(?:moi|nay|lan\s+nay)\b"),
     re.compile(r"\b(\d+)\s*ngay\b[^.;:]{0,25}?\bthem\b"),
-    # "additional 9 days"
+
     re.compile(r"\badditional\s+(\d+)\s*days?\b"),
     re.compile(r"\b(\d+)\s*days?\b[^.;:]{0,25}?\badditional\b"),
-    # "tổng 9 ngày" / "tổng cộng 9 ngày" (but not "tổng tối đa 20 ngày":
-    # the intervening words keep that cap from matching here)
+
     re.compile(r"\btong\s+(?:cong\s+)?(\d+)\s*ngay\b"),
     re.compile(r"\bin total\s+(\d+)\s*days?\b"),
     re.compile(r"\btotal of\s+(\d+)\s*days?\b"),
@@ -103,7 +55,6 @@ _TOTAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def extract_total_days(text: str | None) -> int | None:
-    """Total day count an allocation must sum to, or None if unstated."""
     if not text:
         return None
     normalized = _normalize(text)
@@ -113,16 +64,6 @@ def extract_total_days(text: str | None) -> int | None:
             return int(match.group(1))
     return None
 
-
-# --- per-category day counts in a draft -----------------------------------
-#
-# Each explicit "N ngay/N days" number is classified by the NEAREST pay
-# category phrase that follows it within the same clause (the lookahead
-# stops at clause/sentence punctuation). Scanning number-by-number --
-# instead of one regex per category -- keeps a comma-separated allocation
-# list ("7 ngay ..., 2 ngay ..., 0 ngay ...") from being swallowed into a
-# single cross-category match. A colon-list form ("nguyen luong: 7 ngay")
-# is handled by a reverse pass. Later mentions overwrite earlier ones.
 
 _NUMBER_RE = re.compile(r"(\d+)\s*(?:ngay|days?)\b")
 _FORWARD_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -140,7 +81,6 @@ _LOOKAHEAD_CHARS = 60
 
 
 def _is_cap_restatement(normalized: str, number_start: int, category_end: int) -> bool:
-    """True for annual-cap statements that are inputs, not allocations."""
     before = normalized[max(0, number_start - 40):number_start]
     if re.search(r"\btoi\s+da\b", before):
         return True
@@ -149,22 +89,16 @@ def _is_cap_restatement(normalized: str, number_start: int, category_end: int) -
 
 
 def extract_allocations(text: str | None) -> dict[str, int]:
-    """Last explicit day count per pay category in ``text``.
-
-    Drafts commonly restate the inputs first (cap, already used, remainder)
-    and list the allocation last, so the last mention per category is the
-    allocation value; cap restatements are excluded outright.
-    """
     if not text:
         return {}
     normalized = _normalize(text)
-    candidates: list[tuple[int, str, int]] = []  # (number position, category, days)
+    candidates: list[tuple[int, str, int]] = []
     for match in _NUMBER_RE.finditer(normalized):
         window = normalized[match.end():match.end() + _LOOKAHEAD_CHARS]
         clause_end = _CLAUSE_END_RE.search(window)
         if clause_end:
             window = window[:clause_end.start()]
-        best: tuple[int, str, int] | None = None  # (category offset, category, category end)
+        best: tuple[int, str, int] | None = None
         for category, pattern in _FORWARD_CATEGORIES:
             cat_match = pattern.search(window)
             if cat_match and (best is None or cat_match.start() < best[0]):
@@ -185,19 +119,6 @@ def extract_allocations(text: str | None) -> dict[str, int]:
     return parts
 
 
-# --- seniority-band check --------------------------------------------------
-#
-# A band clause is one of the explicit Vietnamese forms below (on
-# normalized text): "tu du 3 nam den duoi 5 nam", "tu 3 nam den 5 nam",
-# the shared-unit form "tu du 3 den duoi 5 nam", and the hyphen form
-# "tu 3 - 5 nam". The assigned value is the first explicit "N ngay"
-# after the band within the same sentence (bounded by the next band),
-# falling back to the last "N ngay" before the band in that sentence.
-# The derived seniority is an explicit "N nam" tied to "tham nien", or
-# the difference of two explicit "nam YYYY" marks within one sentence;
-# band spans are masked out first so a band's own bounds can never be
-# mistaken for the derived value.
-
 _BAND_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\btu\s+(?:du\s+)?(\d+)\s+nam\s+den\s+(?:duoi\s+)?(\d+)\s+nam\b"),
     re.compile(r"\btu\s+(?:du\s+)?(\d+)\s+den\s+(?:duoi\s+)?(\d+)\s+nam\b"),
@@ -208,10 +129,8 @@ _SENIORITY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\btham\s*nien\b[^.!?\n;]{0,80}?\b(\d+)\s*nam\b"),
     re.compile(r"\b(\d+)\s*nam\s+tham\s*nien\b"),
 )
-# Ordinal-word bands ("tu nam thu nhat den truoc nam thu ba"): models often
-# paraphrase the document's digit bands ("tu du 1 nam den duoi 3 nam") in
-# ordinal words. Only the "den truoc" (before) form is recognised, mapped
-# to the half-open interval [low, high) like the digit forms.
+
+
 _ORDINAL_BAND_RE = re.compile(
     r"(?:\btu\s+)?nam\s+thu\s+(\d+|muoi\s+mot|[a-z]+)\s+den\s+truoc\s+nam\s+thu\s+(\d+|muoi\s+mot|[a-z]+)\b"
 )
@@ -298,7 +217,6 @@ def _find_bands(normalized: str) -> list[BandClause]:
 
 
 def extract_bands(text: str | None) -> list[BandClause]:
-    """Explicit seniority band clauses in ``text`` (normalized offsets)."""
     if not text:
         return []
     return _find_bands(_normalize(text))
@@ -306,7 +224,7 @@ def extract_bands(text: str | None) -> list[BandClause]:
 
 def _derived_years_normalized(normalized: str, bands: list[BandClause]) -> tuple[int, int] | None:
     masked = _mask_spans(normalized, [(band.start, band.end) for band in bands])
-    candidates: list[tuple[int, int]] = []  # (position, years)
+    candidates: list[tuple[int, int]] = []
     for pattern in _SENIORITY_PATTERNS:
         for match in pattern.finditer(masked):
             candidates.append((match.start(), int(match.group(1))))
@@ -322,7 +240,6 @@ def _derived_years_normalized(normalized: str, bands: list[BandClause]) -> tuple
 
 
 def extract_derived_years(text: str | None) -> int | None:
-    """Explicit seniority years in ``text``, or None if not stated."""
     if not text:
         return None
     normalized = _normalize(text)
@@ -331,15 +248,6 @@ def extract_derived_years(text: str | None) -> int | None:
 
 
 def check_band_consistency(text: str | None) -> list[BandViolation]:
-    """Flag band clauses whose assigned days contradict the derived value.
-
-    Fires only when a band clause, an explicit derived seniority, and an
-    assigned day count in the band's sentence are all present, and the
-    derived value falls outside [band_low, band_high). When another
-    stated band contains the derived value and the derived mention is
-    outside this band's sentence, this band is treated as a table row
-    rather than the applied band and is not flagged.
-    """
     if not text:
         return []
     normalized = _normalize(text)
@@ -389,15 +297,6 @@ def check_numeric_consistency(
     directive: str | None = None,
     include_bands: bool = False,
 ) -> list[NumericViolation | BandViolation]:
-    """Flag drafts whose pay-category day counts miss the stated total.
-
-    Returns [] when the total is unstated/unknown, fewer than two
-    categories carry explicit counts, or the counts sum to the total.
-    With ``include_bands=True``, band violations from
-    ``check_band_consistency`` are appended (the total check keeps its
-    existing silent conditions; band results are independent of the
-    stated total).
-    """
     violations: list[NumericViolation | BandViolation] = []
     resolved_total = total if total is not None else extract_total_days(directive)
     if resolved_total is not None:
@@ -419,18 +318,6 @@ def check_numeric_consistency(
         violations.extend(check_band_consistency(text))
     return violations
 
-
-# --- premise-based expected split ------------------------------------------
-#
-# Catches the remaining observed miss: the draft assigns ALL additional days
-# to full pay ("8 ngay nguyen luong; khong co ngay nao huong 70%") although
-# the question premises (already used 15 days) plus the evidence caps
-# (20 full-pay days, then 70% up to 30) imply a 5/3/0 split. The total
-# check stays silent there (only one category carries a number), and the
-# verifier judged the cap excerpt as supporting the claim. This check
-# recomputes the expected split deterministically from explicit premises
-# only: prior-used days in the directive, the additional-days total, and
-# the caps stated in the evidence texts. Anything unstated -> no check.
 
 _PRIOR_USED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bda\s+(?:nghi\s+om\s+|dung\s+nghi\s+om\s+|dung\s+|nghi\s+)?(\d+)\s*ngay\b"),
@@ -468,7 +355,6 @@ class AllocationExpectedViolation:
 
 
 def extract_prior_used_days(text: str | None) -> int | None:
-    """Explicit already-used sick days stated in the directive, or None."""
     if not text:
         return None
     normalized = _normalize(text)
@@ -480,7 +366,6 @@ def extract_prior_used_days(text: str | None) -> int | None:
 
 
 def extract_pay_caps(texts: list[str]) -> tuple[int | None, int | None]:
-    """(full-pay cap, second-tier cap) stated in evidence texts."""
     joined = _normalize("\n".join(texts or []))
     full_cap: int | None = None
     for pattern in _FULL_CAP_PATTERNS:
@@ -508,7 +393,6 @@ def expected_sick_leave_split(
     full_cap: int,
     second_cap: int | None = None,
 ) -> dict[str, int]:
-    """Deterministic split of ``additional_days`` given prior usage + caps."""
     full = min(additional_days, max(0, full_cap - prior_used))
     rest = additional_days - full
     if second_cap is not None:
@@ -524,8 +408,6 @@ def build_expected_split(
     facet_text: str | None,
     evidence_texts: list[str],
 ) -> ExpectedSplit | None:
-    """Expected split from explicit premises, or None when any premise is
-    unstated (prior used / additional total / full-pay cap)."""
     prior = extract_prior_used_days(directive)
     additional = extract_total_days(facet_text) or extract_total_days(directive)
     full_cap, second_cap = extract_pay_caps(evidence_texts)
@@ -542,8 +424,7 @@ def build_expected_split(
 
 def _explicit_zero_categories(normalized: str) -> dict[str, int]:
     zeros: dict[str, int] = {}
-    # Scan per-prefix with overlapping windows: one regex match would
-    # swallow a second "khong co ngay nao" claim inside its own window.
+
     for match in re.finditer(r"khong\s+co\s+ngay\s+nao\b", normalized):
         window = normalized[match.end():match.end() + 48].split(";")[0].split("\n")[0]
         if "70" in window:
@@ -559,12 +440,6 @@ def check_allocation_vs_expected(
     text: str | None,
     expected: ExpectedSplit,
 ) -> list[AllocationExpectedViolation]:
-    """Flag drafts whose stated allocation contradicts the expected split.
-
-    Only categories the draft actually states (numerically or as an
-    explicit "no days" claim) are compared; unstated categories stay
-    silent so a lone remainder statement is never flagged.
-    """
     if not text:
         return []
     parts = extract_allocations(text)
@@ -595,18 +470,6 @@ def check_allocation_vs_expected(
         message=message,
     )]
 
-
-# --- money-premise check (salary grade + seniority + KPI bonus) ----------
-#
-# Same failure family as the day-allocation premise check, for money:
-# the draft grouped correctly but computed on the wrong base (used the
-# pre-seniority grade salary as if it already included the seniority
-# uplift, then applied the KPI percentage to that wrong base). The
-# expected amounts are recomputed deterministically from explicit
-# premises only: grade stated in the directive, grade salary table and
-# seniority-uplift rule in the evidence, seniority years in the directive,
-# and the KPI grade letter + bonus percentage from the directive/evidence.
-# Anything unstated -> that component is not checked.
 
 _GRADE_RE = re.compile(r"\bngach\s+([abc])\b")
 _KPI_GRADE_RE = re.compile(r"\bloai\s+([a-d])\b")
@@ -646,13 +509,6 @@ def build_expected_money(
     directive: str | None,
     evidence_texts: list[str],
 ) -> ExpectedMoney | None:
-    """Expected base/bonus/total from explicit premises, or None.
-
-    Requires: salary grade in the directive, that grade's salary in the
-    evidence, seniority years in the directive, and the seniority-uplift
-    threshold/percentage in the evidence. KPI grade + percentage are
-    optional (bonus/total stay None without them).
-    """
     if not directive:
         return None
     normalized_directive = _normalize(directive)
@@ -711,11 +567,6 @@ def check_money_vs_expected(
     text: str | None,
     expected: ExpectedMoney,
 ) -> list[MoneyExpectedViolation]:
-    """Flag drafts whose stated money amounts contradict the expected ones.
-
-    Only amounts the draft actually states (money figure near the base /
-    KPI-bonus / total label) are compared; unstated components stay silent.
-    """
     if not text:
         return []
     normalized = _normalize(text)

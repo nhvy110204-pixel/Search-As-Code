@@ -1,5 +1,3 @@
-"""spill.read tool over ``read_spill_slice`` (scoped to the run state dir)."""
-
 from __future__ import annotations
 
 import asyncio

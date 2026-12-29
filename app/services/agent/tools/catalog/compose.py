@@ -1,5 +1,3 @@
-"""answer.compose_facet: compose exactly one facet from filtered evidence."""
-
 from __future__ import annotations
 
 import logging
@@ -39,12 +37,6 @@ _EVIDENCE_DISCIPLINE = (
 
 
 def _usage_tokens(source: Any) -> tuple[int, int, int]:
-    """``(input, output, cached)`` tokens from a gateway stream chunk.
-
-    Providers report usage cumulative-style on the final chunk, so the
-    caller keeps the last non-empty reading. Fake gateways without
-    usage keep ``(0, 0, 0)``.
-    """
     if source is None:
         return 0, 0, 0
     usage = source if isinstance(source, dict) else getattr(source, "usage", None)

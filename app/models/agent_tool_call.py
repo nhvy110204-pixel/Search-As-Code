@@ -12,16 +12,6 @@ from .base import Base, UUIDMixin
 
 
 class AgentToolCall(UUIDMixin, Base):
-    """Durable audit row for one agent tool invocation.
-
-    Written by ``ToolCallAuditService`` when the agent-tools refactor lands:
-    one row inserted at call start (status ``started``) and settled with the
-    outcome (``completed``/``failed``/``blocked``/``skipped``). Summaries are
-    bounded and redacted by the writer — never store secrets or full payloads.
-    Runs survive independently: ``run_id`` uses SET NULL so audit history is
-    not lost when a stream-run row is purged.
-    """
-
     __tablename__ = "agent_tool_calls"
 
     created_at: Mapped[datetime] = mapped_column(

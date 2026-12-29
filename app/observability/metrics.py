@@ -65,9 +65,7 @@ SDK_FANOUT_ENDPOINT_CONCURRENCY_CLAMPED_TOTAL = Counter(
     "Internal fanout requests whose requested concurrency exceeded the API limit",
 )
 
-# Phase 0.5: blocking database work is executed off the event loop. The
-# histogram measures how long a caller waited for the worker thread and the
-# counter tracks failures/timeouts so regressions are visible in production.
+
 DB_TASK_WAIT_SECONDS = Histogram(
     "db_task_wait_seconds",
     "Wall-clock seconds a caller waited for a blocking DB task executed off the event loop",
@@ -90,7 +88,7 @@ CHAT_STREAMS_TOTAL = Counter(
     ["status"],
 )
 
-# Phase 1: LLMGateway calls. Labels never carry API keys or user identifiers.
+
 LLM_GATEWAY_CALLS_TOTAL = Counter(
     "llm_gateway_calls_total",
     "LLMGateway calls by provider, operation, and outcome status",
@@ -123,10 +121,7 @@ CHAT_PIPELINE_STAGE_DURATION_SECONDS = Histogram(
     buckets=AI_LATENCY_BUCKETS,
 )
 
-# Session-event projector shadow-compare (phase A, docs §6): the free loop
-# builds the same opening history from the event log and compares it with
-# the legacy chat_messages projection. Labels carry only match/mismatch —
-# never session/run ids or message content.
+
 SESSION_EVENT_PROJECTOR_SHADOW_TOTAL = Counter(
     "session_event_projector_shadow_total",
     "Session event projector shadow comparisons by result",
@@ -169,17 +164,17 @@ SESSION_EVENT_LIFECYCLE_TOTAL = Counter(
     ["operation", "result"],
 )
 
-# Ingestion pipeline metrics
+
 UPLOAD_REQUESTS_TOTAL = Counter(
     'upload_requests_total',
     'Total upload requests',
-    ['status']  # success, failed, quota_exceeded, rate_limited
+    ['status']
 )
 
 UPLOAD_FILE_SIZE_BYTES = Histogram(
     'upload_file_size_bytes',
     'File size distribution for uploads',
-    buckets=[1e6, 10e6, 50e6, 100e6]  # 1MB, 10MB, 50MB, 100MB
+    buckets=[1e6, 10e6, 50e6, 100e6]
 )
 
 QUOTA_EXCEEDED_TOTAL = Counter(
@@ -191,19 +186,19 @@ QUOTA_EXCEEDED_TOTAL = Counter(
 RATE_LIMIT_EXCEEDED_TOTAL = Counter(
     'rate_limit_exceeded_total',
     'Total rate limit exceeded errors',
-    ['key_type']  # user, project
+    ['key_type']
 )
 
 INGESTION_TASKS_TOTAL = Counter(
     'ingestion_tasks_total',
     'Total ingestion tasks',
-    ['status']  # pending, processing, completed, failed
+    ['status']
 )
 
 INGESTION_STEP_DURATION_SECONDS = Histogram(
     'ingestion_step_duration_seconds',
     'Duration of ingestion pipeline steps',
-    ['step'],  # parse, summary, chunk, dedup, enrich, embed, link, finalize
+    ['step'],
     buckets=[0.1, 0.5, 1, 5, 10, 30, 60, 300]
 )
 
@@ -228,19 +223,19 @@ INGESTION_EMBEDDING_BATCH_SIZE = Histogram(
 INGESTION_COST_USD_TOTAL = Counter(
     'ingestion_cost_usd_total',
     'Total cost in USD for ingestion operations',
-    ['operation']  # embedding, summarization
+    ['operation']
 )
 
 INGESTION_DOCUMENT_SIZE_BYTES = Histogram(
     'ingestion_document_size_bytes',
     'Document size distribution for ingestion',
-    buckets=[1e4, 1e5, 1e6, 10e6, 100e6]  # 10KB, 100KB, 1MB, 10MB, 100MB
+    buckets=[1e4, 1e5, 1e6, 10e6, 100e6]
 )
 
 INGESTION_QDRANT_UPSERTS_TOTAL = Counter(
     'ingestion_qdrant_upserts_total',
     'Total Qdrant upsert operations',
-    ['status']  # success, failed
+    ['status']
 )
 
 INGESTION_ACTIVE_TASKS = Gauge(
@@ -257,7 +252,7 @@ INGESTION_CHUNK_DEDUP_RATIO = Gauge(
 INGESTION_RECONCILIATION_INVARIANTS_TOTAL = Counter(
     'ingestion_reconciliation_invariants_total',
     'Total documents evaluated by Reconciliation Gate by outcome',
-    ['outcome']  # matched, partially_available, violated_links, violated_failed_ratio
+    ['outcome']
 )
 
 INGESTION_QUALITY_SCORE_DISTRIBUTION = Histogram(
@@ -273,7 +268,7 @@ INGESTION_CHUNKS_PER_DOCUMENT = Histogram(
     buckets=[5, 20, 50, 100, 250, 500, 1000, 5000]
 )
 
-# Memory upgrade (M0-M3): spill / compaction / consolidation / qdrant sync.
+
 MEMORY_SPILL_TOTAL = Counter(
     "memory_spill_total",
     "Sandbox outputs offloaded to the spill store",
@@ -316,10 +311,10 @@ MEMORY_QDRANT_SYNC_FAILURES_TOTAL = Counter(
 CITATION_FILTERED_TOTAL = Counter(
     "citation_filtered_total",
     "Answers retained/refused after citation filtering removed unverified content",
-    ["outcome"],  # filtered_partial, refusal
+    ["outcome"],
 )
 
-# Audit log metrics
+
 AUDIT_LOG_EVENTS_TOTAL = Counter(
     'audit_log_events_total',
     'Total audit log events recorded',
@@ -333,10 +328,6 @@ AUDIT_LOG_FAILED_TOTAL = Counter(
 )
 
 class ASGIMetricsMiddleware:
-    """Pure ASGI Middleware: Đảm bảo luồng Stream Token,
-
-    không bị cache toàn bộ dữ liệu vào RAM gây tăng Latency/OOM.
-    """
     def __init__(self, app: ASGIApp):
         self.app = app
 
@@ -376,7 +367,7 @@ class ASGIMetricsMiddleware:
             raise
         finally:
             latency = time.perf_counter() - start_time
-            
+
             route = scope.get("route")
             path_cat = route.path if route and hasattr(route, "path") else path
 
@@ -387,7 +378,6 @@ class ASGIMetricsMiddleware:
 
 
 def init_metrics(app: ASGIApp):
-    """Gắn ASGI app của Prometheus và kích hoạt lớp bọc Middleware điều phối."""
     if not settings.METRICS_ENABLED:
         return
 
@@ -398,7 +388,6 @@ def init_metrics(app: ASGIApp):
 
 
 def _sanitize_coarse_path(path: str) -> str:
-
     if not path or path == "/":
         return "root"
 
@@ -445,7 +434,6 @@ def record_chat_pipeline_stage(stage: str, duration_seconds: float) -> None:
 
 
 def record_session_event_projector_shadow(result: str, build_seconds: float | None = None) -> None:
-    """Record one shadow-compare outcome ("match"|"mismatch") + build time."""
     if result not in ("match", "mismatch"):
         result = "mismatch"
     SESSION_EVENT_PROJECTOR_SHADOW_TOTAL.labels(result=result).inc()
@@ -453,34 +441,27 @@ def record_session_event_projector_shadow(result: str, build_seconds: float | No
         SESSION_EVENT_PROJECTOR_BUILD_SECONDS.observe(max(float(build_seconds), 0.0))
 
 
-# Ingestion metric helper functions
 def track_upload_status(status: str):
-    """Track upload request status."""
     UPLOAD_REQUESTS_TOTAL.labels(status=status).inc()
 
 
 def track_file_size(file_size: int):
-    """Track uploaded file size."""
     UPLOAD_FILE_SIZE_BYTES.observe(file_size)
 
 
 def track_quota_exceeded(user_id: str, project_id: str):
-    """Track quota exceeded event."""
     QUOTA_EXCEEDED_TOTAL.labels(user_id=user_id, project_id=project_id).inc()
 
 
 def track_rate_limit_exceeded(key_type: str):
-    """Track rate limit exceeded event."""
     RATE_LIMIT_EXCEEDED_TOTAL.labels(key_type=key_type).inc()
 
 
 def track_ingestion_task_status(status: str):
-    """Track ingestion task status change."""
     INGESTION_TASKS_TOTAL.labels(status=status).inc()
 
 
 def track_step_duration(step_name: str):
-    """Decorator to track step duration in Prometheus."""
     def decorator(func):
         async def wrapper(*args, **kwargs):
             import time
@@ -500,66 +481,52 @@ def track_step_duration(step_name: str):
 
 
 def track_failed_chunks(document_id: str, count: int):
-    """Track failed chunks for a document."""
     INGESTION_FAILED_CHUNKS_TOTAL.labels(document_id=document_id).inc(count)
 
 
 def track_embedding_batch_size(batch_size: int):
-    """Track embedding batch size."""
     INGESTION_EMBEDDING_BATCH_SIZE.observe(batch_size)
 
 
 def track_cost(operation: str, cost_usd: float):
-    """Track operation cost in USD."""
     INGESTION_COST_USD_TOTAL.labels(operation=operation).inc(cost_usd)
 
 
 def track_document_size(document_size: int):
-    """Track document size for ingestion."""
     INGESTION_DOCUMENT_SIZE_BYTES.observe(document_size)
 
 
 def track_qdrant_upsert(status: str):
-    """Track Qdrant upsert operation."""
     INGESTION_QDRANT_UPSERTS_TOTAL.labels(status=status).inc()
 
 
 def set_active_tasks(count: int):
-    """Set the number of active ingestion tasks."""
     INGESTION_ACTIVE_TASKS.set(count)
 
 
 def set_chunk_dedup_ratio(document_id: str, ratio: float):
-    """Set the chunk deduplication ratio for a document."""
     INGESTION_CHUNK_DEDUP_RATIO.labels(document_id=document_id).set(ratio)
 
 
 def track_reconciliation_outcome(outcome: str):
-    """Track outcome of Reconciliation Gate (matched, partially_available, violated_links, violated_failed_ratio)."""
     INGESTION_RECONCILIATION_INVARIANTS_TOTAL.labels(outcome=outcome).inc()
 
 
 def track_quality_score(profile: str, score: float):
-    """Track Quality Gate score distribution per document profile."""
     INGESTION_QUALITY_SCORE_DISTRIBUTION.labels(profile=profile).observe(score)
 
 
 def track_chunks_count(chunk_count: int):
-    """Track chunk count distribution for an ingested document."""
     INGESTION_CHUNKS_PER_DOCUMENT.observe(chunk_count)
 
 
-# Audit log metric helper functions
 def record_audit_log_event(action: str, status: str):
-    """Record audit log event in Prometheus."""
     AUDIT_LOG_EVENTS_TOTAL.labels(action=action, status=status).inc()
 
 
 def record_audit_log_failed(action: str):
-    """Record failed audit log event in Prometheus."""
     AUDIT_LOG_FAILED_TOTAL.labels(action=action).inc()
 
 
 def record_citation_filtered(outcome: str):
-    """Record an answer retained (or refused) after citation filtering."""
     CITATION_FILTERED_TOTAL.labels(outcome=outcome).inc()

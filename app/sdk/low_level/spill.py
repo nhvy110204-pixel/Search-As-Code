@@ -1,12 +1,3 @@
-"""Dependency-light spill primitives shared by the local SDK, the runner
-SDK and the backend ``SpillStore``.
-
-Sandboxed model code cannot use ``open()``/``Path.read_text()`` (AST
-validator in ``app.guardrails.sandbox``), so spilled output is re-read
-through the trusted ``sdk.read_spill()`` primitive implemented here (local
-mode) and over HTTP by the runner client. Only stdlib is imported so the
-isolated runner can load this module without backend settings.
-"""
 from __future__ import annotations
 
 import os
@@ -15,8 +6,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
-# Locator is a single opaque file name we generate ourselves; anything else
-# (path separators, "..", absolute paths) is rejected before touching disk.
+
 LOCATOR_RE = re.compile(r"^spill_[A-Za-z0-9_-]+\.txt$")
 READ_MAX_CHARS = 8000
 
@@ -37,7 +27,6 @@ def new_locator(turn: int | None = None) -> str:
 
 
 def resolve_spill_path(spill_dir: str | Path, locator: str) -> Path:
-    """Resolve ``locator`` inside ``spill_dir`` or raise ValueError."""
     validate_locator(locator)
     base = Path(spill_dir).resolve()
     target = (base / locator).resolve()
@@ -52,12 +41,6 @@ def read_spill_slice(
     offset_chars: int = 0,
     limit_chars: int = READ_MAX_CHARS,
 ) -> dict:
-    """Read a bounded char slice of a spilled file.
-
-    Raises:
-        ValueError: invalid locator or bounds.
-        FileNotFoundError: no such spill file in this run's spill dir.
-    """
     offset = max(0, int(offset_chars or 0))
     limit = int(limit_chars or READ_MAX_CHARS)
     if limit < 1:
@@ -79,9 +62,6 @@ def read_spill_slice(
     }
 
 
-# --- local (in-process / subprocess) resolution -----------------------------
-# The sandbox wrapper sets STATE_DIR; backend callers may also carry the
-# state dir on the SDK task context (see retrieval.sdk_task_context).
 _state_dir_ctx: ContextVar[str | None] = ContextVar(
     "sdk_state_dir", default=None
 )
@@ -109,7 +89,6 @@ def read_spill(
     offset_chars: int = 0,
     limit_chars: int = READ_MAX_CHARS,
 ) -> dict:
-    """Local-mode ``sdk.read_spill``: read a slice from this run's spill dir."""
     return read_spill_slice(
         _local_spill_dir(), locator,
         offset_chars=offset_chars, limit_chars=limit_chars,

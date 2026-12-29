@@ -1,5 +1,3 @@
-"""FacetTracker: per-facet coverage / draft / verdict state for one run (T3)."""
-
 from __future__ import annotations
 
 import logging
@@ -16,7 +14,7 @@ class FacetState:
     covered: bool = False
     evidence_indexes: list[int] = field(default_factory=list)
     draft: str | None = None
-    verdict: str | None = None  # supported | unsupported | missing_evidence
+    verdict: str | None = None
     verdict_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -47,11 +45,6 @@ _TODO_STATUSES = {"pending", "in_progress", "completed"}
 
 
 def _normalize_todos(raw: Any) -> list[dict[str, str]]:
-    """Normalize todo rows to ``{"content": str, "status": str}`` dicts.
-
-    Unknown statuses fall back to ``pending`` and non-dict / empty-content
-    rows are dropped, so legacy or hand-built states restore cleanly.
-    """
     if not isinstance(raw, list):
         return []
     todos: list[dict[str, str]] = []
@@ -69,8 +62,6 @@ def _normalize_todos(raw: Any) -> list[dict[str, str]]:
 
 
 class FacetTracker:
-    """Ordered facet list with coverage, drafts and verdicts per facet."""
-
     def __init__(
         self,
         facets: list[str] | None = None,
@@ -82,20 +73,17 @@ class FacetTracker:
         self.todos: list[dict[str, str]] = _normalize_todos(todos)
 
     def set_todos(self, items: Any) -> list[dict[str, str]]:
-        """Replace the whole todo list (``todo.write`` semantics)."""
         self.todos = _normalize_todos(items)
         return list(self.todos)
 
     @classmethod
     def single(cls, directive: str) -> "FacetTracker":
-        """Fallback tracker: exactly one facet embracing the whole directive."""
         return cls([str(directive or "")])
 
     def facet_texts(self) -> list[str]:
         return [f.text for f in self.facets]
 
     def update_coverage(self, check_result: dict[str, Any]) -> None:
-        """Apply a ``check_facets`` result by facet text."""
         by_text = {row.get("facet"): row for row in (check_result.get("facets") or [])}
         for facet in self.facets:
             row = by_text.get(facet.text)
@@ -136,7 +124,6 @@ class FacetTracker:
                 FacetState.from_dict(row) for row in state["facets"] if isinstance(row, dict)
             ]
         if state:
-            # Missing key (pre-todos states) restores as an empty list.
             tracker.todos = _normalize_todos(state.get("todos"))
         return tracker
 

@@ -1,5 +1,3 @@
-"""Idempotency handling for chat streaming."""
-
 import hashlib
 import uuid
 
@@ -11,7 +9,6 @@ from app.shared.enums import ChatStreamStatus
 
 
 class ChatStreamIdempotencyHandler:
-
     def __init__(self, stream_run_repo: ChatStreamRunRepository, message_repo):
         self.stream_run_repo = stream_run_repo
         self.message_repo = message_repo
@@ -78,8 +75,7 @@ class ChatStreamIdempotencyHandler:
         return {
             "message_sha256": self._hash_content(content),
             "parent_id": str(parent_id) if parent_id else None,
-            # The mode is part of the request fingerprint: replaying an
-            # idempotency key with a different mode is a different request.
+
             "mode": str(mode) if mode else None,
         }
 

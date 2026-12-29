@@ -46,9 +46,7 @@ from app.services.agent.steps.citation_support import (  # noqa: E402,F401
     numbers_in_text,
 )
 
-# Explicit-absence refusal used when validation fails twice with no usable
-# evidence: say plainly that the project documents may not cover the asked
-# topic instead of a generic unverified-claims sentence (Phase 4 review P2).
+
 _UNVERIFIED_REFUSAL = (
     "Không tìm thấy thông tin phù hợp trong tài liệu của dự án để trả lời "
     "đã kiểm chứng cho câu hỏi này. Tài liệu có thể không đề cập đến chủ "
@@ -59,12 +57,6 @@ _UNVERIFIED_REFUSAL = (
 def _validate_compute_answer(
     state: AgentState, final_answer: str, missing_subparts: list[str]
 ) -> dict:
-    """Verify a compute-completed answer against the executed stdout.
-
-    Passes only when every number in the answer appears in the sandbox
-    output (and no requested sub-question is missing); invented numbers
-    go through the normal retry-then-refuse path.
-    """
     stdout_numbers = numbers_in_text(str(state.get("compute_stdout") or ""))
     invented = sorted(numbers_in_text(final_answer) - stdout_numbers)
     problems: list[str] = []
@@ -132,9 +124,7 @@ async def citation_validator_node(
         }
 
     markers = _CITATION_PATTERN.findall(final_answer)
-    # Compute completion bypass: a marker-free answer to a verified
-    # compute turn is checked against executed stdout instead of evidence
-    # citations. Marker-bearing answers always take the normal path.
+
     if (
         state.get("compute_completed")
         and state.get("compute_turn") == state.get("current_turn")
@@ -269,9 +259,6 @@ async def citation_validator_node(
             requested[evidence.evidence_id] = evidence
         marker_targets.append((marker, evidence, status))
 
-    # Phase 0.5: the content validation touches the database, Qdrant and the
-    # file system - run it in a worker thread so the event loop keeps serving
-    # other streams while the validator waits.
     validated, source_contents = await asyncio.to_thread(
         create_citation_evidence_service().validate_evidence_with_content,
         list(requested.values()),
@@ -385,8 +372,6 @@ async def citation_validator_node(
         retry_count += 1
         updates["citation_retry_counter"] = retry_count
         if retry_count >= 2:
-            # Excerpts per marker let the filter rescue the individual
-            # table cells a rejected row's evidence actually supports.
             marker_sources: dict[str, str] = {}
             for marker_name, marker_evidence, _pre in marker_targets:
                 if marker_evidence is None:
@@ -434,8 +419,7 @@ async def citation_validator_node(
                     from app.services.agent.steps.finalizer_repairs import _append_grounded_scope_repairs
 
                     repair_evidence = list(evidence_by_index.values())
-                    # Phase 0.5: same as above - the blocking validation runs
-                    # in a worker thread.
+
                     repair_statuses, repair_contents = await asyncio.to_thread(
                         create_citation_evidence_service().validate_evidence_with_content,
                         repair_evidence,

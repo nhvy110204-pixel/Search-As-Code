@@ -10,19 +10,10 @@ from app.repositories.base import BaseRepository
 
 
 class ChatStreamEventRepository(BaseRepository[ChatStreamEvent, None, None]):
-    """Append-only durable journal of SSE events for chat stream runs."""
-
     def __init__(self, db: Session):
         super().__init__(ChatStreamEvent, db)
 
     def append_events(self, run_id: UUID, events: list[dict[str, Any]]) -> None:
-        """Persist a batch of pumped ``{id, event, data}`` dicts.
-
-        Idempotent on (run_id, seq): replaying an event that is already
-        journaled (e.g. a legacy replay pumped again) is a no-op instead
-        of a unique-constraint failure. Flushes only; the caller's Unit
-        of Work commits.
-        """
         rows: list[dict[str, Any]] = []
         for event in events:
             try:

@@ -21,8 +21,6 @@ RuntimeFlagKey = Literal[
 
 
 class RuntimeConfigResponse(BaseModel):
-    """Cấu hình runtime hiệu lực của hệ thống kèm nguồn (db hoặc env)."""
-
     model_config = ConfigDict(from_attributes=True)
 
     agent_tools_enabled: bool
@@ -40,8 +38,6 @@ class RuntimeConfigResponse(BaseModel):
 
 
 class RuntimeConfigUpdate(BaseModel):
-    """Cập nhật một phần cấu hình runtime từ trang Admin."""
-
     agent_tools_enabled: Optional[bool] = None
     agent_facet_pipeline_enabled: Optional[bool] = None
     agent_fast_path_enabled: Optional[bool] = None

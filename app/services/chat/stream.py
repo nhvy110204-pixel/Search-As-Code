@@ -1,5 +1,3 @@
-"""Main chat streaming service - orchestrates all components."""
-
 import json
 import asyncio
 import logging
@@ -145,7 +143,6 @@ def _safe_debug_text(value: Any, limit: int = 2000) -> str:
 
 
 class ChatStreamService:
-
     def __init__(
         self,
         db: Session,
@@ -186,10 +183,6 @@ class ChatStreamService:
         content = payload.message.strip()
         self.validator.validate_message(content)
 
-        # Mode resolution happens first: the mode is part of the request
-        # fingerprint (idempotency) and of the answer cache scope, so both
-        # need the canonical id before anything else runs. An unknown or
-        # disabled mode is ignored (fail-closed to the configured default).
         requested_mode = ModeRouter().resolve_requested(payload.mode)
 
         idempotent_run = self.idempotency.get_idempotent_run(user.id, payload.client_request_id)
@@ -201,10 +194,7 @@ class ChatStreamService:
                 content,
                 mode=requested_mode,
             )
-            # Still-running run in this process: reattach to its attachment
-            # and replay whatever the reconnecting client missed (fast
-            # path; the attachment buffer is bounded, so a cursor behind
-            # the trim point falls through to the durable journal).
+
             cursor = payload.resume_after_event_id or 0
             if idempotent_run.status in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
                 attachment = get_stream_registry().get(str(idempotent_run.id))
@@ -227,9 +217,6 @@ class ChatStreamService:
                         prepare_stage_timings_ms,
                     )
                 if attachment is not None or not self._is_stale_run(idempotent_run):
-                    # Live on another worker (or ahead of this process's
-                    # trimmed buffer): poll the durable journal for the
-                    # live tail instead of failing with 409.
                     logger.info(
                         "Resuming chat stream from durable journal run_id=%s cursor=%s",
                         idempotent_run.id,
@@ -252,14 +239,9 @@ class ChatStreamService:
                         prepare_started_at,
                         prepare_stage_timings_ms,
                     )
-                # No live attachment and the row is stale: the owning
-                # worker is gone. Reclaim it (terminal journal event +
-                # FAILED outcome) so the replay below can serve it.
+
                 await asyncio.to_thread(self._reclaim_stale_run, idempotent_run)
-            # Terminal run (or just reclaimed): replay the durable journal
-            # verbatim when present — this preserves steps and the exact
-            # terminal error across restarts and workers. Pre-journal
-            # runs fall back to the legacy completed-content replay / 409.
+
             journal_events, _journal_status, _journal_updated = await asyncio.to_thread(
                 self._load_journal_events, idempotent_run.id, cursor
             )
@@ -296,8 +278,7 @@ class ChatStreamService:
 
         user_keys = self.llm_key_repo.list_for_user(user.id)
         uses_user_key = any(item.is_active for item in user_keys)
-        # Phase 0.5: the rate limiter talks to Redis - run it in a worker
-        # thread so the event loop is not stalled before the stream starts.
+
         await asyncio.to_thread(
             self.validator.enforce_rate_limits,
             user.id,
@@ -305,7 +286,6 @@ class ChatStreamService:
             uses_user_key,
         )
 
-        # Tải ChatSession qua repository để xác định project_id và kiểm tra quyền sở hữu
         chat_session = self.session_repo.get(payload.session_id)
         if not chat_session:
             raise HTTPException(
@@ -327,13 +307,6 @@ class ChatStreamService:
 
         effective_key_id = self._resolve_session_llm_key(user.id, chat_session, payload.llm_key_id)
 
-        # --- Conversation assembly + follow-up/meta classification ---
-        # History is assembled once, BEFORE the semantic-cache lookup, so a
-        # rewritten follow-up caches under its standalone query and a meta
-        # turn never touches the cache. Every turn that already has an
-        # assistant reply is model-classified (no keyword gate, mirroring
-        # the reference loops where the model sees history and decides);
-        # a first turn has nothing to depend on and skips the call.
         from app.services.admin.runtime_config_service import get_runtime_bool
         from app.services.chat.followup import classify_followup, should_classify
         from app.services.llm.gateway import get_llm_gateway
@@ -388,11 +361,6 @@ class ChatStreamService:
                 timeout_value=float(getattr(settings, "HISTORY_COMPACTION_TIMEOUT_SECONDS", 30.0) or 30.0),
             )
 
-        # Manual /compact: force history compaction on this turn regardless
-        # of the trigger (the turn still answers its question from the
-        # compacted history). Resolved here, before assembly, from the same
-        # structured command fields the later registry resolution uses;
-        # a user-disabled /compact behaves as if never sent.
         _early_preferences = _user_turn_preferences(user)
         _early_command_ids = payload.commands or (
             [payload.command] if payload.command else []
@@ -416,22 +384,14 @@ class ChatStreamService:
                 if get_runtime_bool("HISTORY_COMPACTION_LLM_ENABLED", True)
                 else None
             ),
-            # Mode Thường only: splice the nearest interrupted assistant
-            # into history_context for the free-loop projector. Every
-            # other mode keeps the COMPLETED-only history (and the
-            # provider messages are never touched by the anchor).
+
             include_interrupted_assistant_anchor=(requested_mode == "chat"),
-            # Every mode records a compaction checkpoint for the
-            # settle-time history.checkpoint event (trigger, manual
-            # /compact and overflow recovery alike).
+
             record_history_checkpoint=True,
             force_compact=_manual_compact,
             compaction_reason="manual_compact" if _manual_compact else "trigger",
         )
-        # Phase B branch anchoring: branch ids come from the entries
-        # the preparer just selected (its parent-chain walk), so no
-        # second walk/query is needed. Empty with a parent/history is
-        # "branch undeterminable" downstream (legacy fallback).
+
         _branch_message_ids: list[str] = [
             str(entry.get("message_id"))
             for entry in (conversation_history or [])
@@ -450,17 +410,7 @@ class ChatStreamService:
                     "legacy projection will be used",
                     payload.session_id,
                 )
-        # Phase A event projector (mode Thường only): load a bounded
-        # recent window of projector-relevant session events and carry
-        # them on the prepared stream. The free loop builds its opening
-        # messages from the legacy projection as today, shadow-compares
-        # the log projection against it (metrics + warning log only),
-        # and uses the log projection only when
-        # HISTORY_EVENT_PROJECTOR_ENABLED is on (with legacy fallback).
-        # The read is bounded by the same per-session message budget the
-        # legacy history uses (CHAT_HISTORY_LIMIT messages, ~20 relevant
-        # events per message) so long sessions stay cheap; the free loop
-        # further compares only the newest CHAT_HISTORY_LIMIT messages.
+
         _history_events: list[dict[str, Any]] = []
         if requested_mode == "chat" and (
             get_runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", True)
@@ -473,11 +423,7 @@ class ChatStreamService:
                     200,
                     int(getattr(settings, "CHAT_HISTORY_LIMIT", 30) or 30) * 20,
                 )
-                # Phase B: branch-filtered load (messages in the current
-                # branch + tool/checkpoint events of their runs). An
-                # empty branch list loads nothing — the free loop then
-                # falls back to the legacy projection instead of
-                # guessing across branches.
+
                 _history_events = load_recent_session_events(
                     self.db, payload.session_id, limit=_event_limit,
                     branch_message_ids=list(_branch_message_ids),
@@ -493,9 +439,7 @@ class ChatStreamService:
         _followup_mode: str | None = None
         _followup_rewritten: str | None = None
         effective_query = content
-        # Mode Thường (chat/free loop) sees history as real messages and
-        # decides itself — no classifier call and no semantic cache for
-        # that mode (docs/normal-free-loop-pattern.md §3.1).
+
         if (
             requested_mode != "chat"
             and get_runtime_bool("HISTORY_FOLLOWUP_ENABLED", True)
@@ -537,15 +481,6 @@ class ChatStreamService:
                 _followup_rewritten,
             )
 
-        # --- Scope gate (mode Thường / chat only) ---
-        # The free loop has no facet planner to keep it on-topic, so the
-        # per-project policy (projects.settings["chat_mode_policy"]) bounds
-        # it here, before the semantic-cache lookup: one small classifier
-        # call (scope_gate) unless the policy/setting already decides
-        # (open/off/gate-disabled never call the classifier). A blocked
-        # turn is marked like a meta turn (followup_mode="scope_blocked")
-        # and answered with a fixed refusal in _stream_events_inner.
-        # ``project`` was loaded above on this same (main) thread/session.
         _scope_block_reason: str | None = None
         _scope_event: dict[str, Any] | None = None
         _chat_mode_policy: str | None = None
@@ -564,9 +499,6 @@ class ChatStreamService:
                     ),
                 )
 
-            # Document titles give the classifier corpus evidence beyond the
-            # project name (a bare factual question about a covered topic
-            # used to false-positive as out-of-scope).
             _document_titles: list[str] = []
             try:
                 from sqlalchemy import select as _select
@@ -613,8 +545,6 @@ class ChatStreamService:
                 _scope_block_reason,
                 len(_document_titles),
             )
-
-        # Kiểm tra Semantic Cache (Lock và đọc cache)
 
         response_language = detect_response_language(effective_query)
         cache_mode = requested_mode or "normal"
@@ -676,7 +606,6 @@ class ChatStreamService:
                 )
 
         if cached_answer:
-            # Cache Hit: Tạo nhanh tin nhắn ở trạng thái COMPLETED trong DB
             from app.services.agent.runtime.sse_payloads import complete_public_citations
             user_message, assistant_message = self.preparer.prepare_messages_for_cache_hit(
                 payload.session_id,
@@ -741,8 +670,6 @@ class ChatStreamService:
                 logger.warning("Cache hit session event write failed run_id=%s", run.id, exc_info=True)
             self.db.commit()
 
-            # Phase 0.5: the Redis rate limiter round trips are blocking -
-            # run them in a worker thread so the event loop is not stalled.
             try:
                 await asyncio.to_thread(
                     _register_run_in_rate_limits,
@@ -753,8 +680,6 @@ class ChatStreamService:
             except Exception as e:
                 logger.warning("Failed to register cache-hit chat run in Redis: %s", e)
 
-            # Phase 0.5: the conversation history cache lives in Redis - the
-            # invalidation runs in a worker thread.
             try:
                 await asyncio.to_thread(
                     redis_cache_service.invalidate_history, payload.session_id
@@ -797,18 +722,12 @@ class ChatStreamService:
             user.id,
         )
 
-        # Phase 0.5: the conversation history cache lives in Redis - the
-        # invalidation runs in a worker thread.
         try:
             await asyncio.to_thread(
                 redis_cache_service.invalidate_history, payload.session_id
             )
         except Exception as e:
             logger.warning("Failed to invalidate the chat history cache: %s", e)
-
-        # messages/conversation_history were assembled before the cache
-        # lookup (follow-up classification seam); prepare_messages above
-        # does not change the parent-chain history they were built from.
 
         run = self._create_stream_run(
             user.id,
@@ -822,9 +741,6 @@ class ChatStreamService:
             mode=requested_mode,
         )
 
-        # Phase 0.5: the Redis rate limiter round trips are blocking - run them
-        # in a worker thread so the event loop is not stalled while the stream
-        # is prepared.
         try:
             await asyncio.to_thread(
                 _register_run_in_rate_limits,
@@ -835,9 +751,6 @@ class ChatStreamService:
         except Exception as e:
             logger.warning("Failed to register active chat run in Redis: %s", e)
 
-        # The graph's sandbox/runner uses its own database sessions for SDK
-        # telemetry and task-budget accounting. Persist the parent task before
-        # returning the stream so those sessions can satisfy task foreign keys.
         self.db.commit()
 
         record_chat_stream_started()
@@ -849,14 +762,6 @@ class ChatStreamService:
             payload.client_request_id,
         )
 
-        # Slice G: backend registry is the source of truth for commands.
-        # Unknown/unavailable ids (DTO already restricts to the available
-        # set) resolve to no command rather than failing the turn.
-        # Multi-command merge: `commands` list wins over the legacy single
-        # `command`; resolve_commands dedupes in registry order.
-        # Slice H: commands the user disabled in settings are treated as
-        # if they were never sent, and the user's disabled tools +
-        # citation default ride along to the agent initial state.
         _turn_preferences = _user_turn_preferences(user)
         _requested_command_ids = payload.commands or (
             [payload.command] if payload.command else []
@@ -867,16 +772,11 @@ class ChatStreamService:
             requested_mode or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
         )
         _command_definition = _command_definitions[0] if _command_definitions else None
-        # Capability routing: a mode-carrying command (e.g. /sac, /plan)
-        # selects the turn mode when the payload did not already pick one.
+
         _command_mode = merge_command_mode(_command_definitions)
         if _command_mode:
-            # A mode-carrying slash command is an explicit per-turn choice
-            # and wins over the payload's (often merely default) mode.
             requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
             if requested_mode != "chat" and _followup_mode == "scope_blocked":
-                # The command moved the turn out of mode Thường; the scope
-                # gate (chat-only) must not block the new mode's turn.
                 _followup_mode = None
                 _scope_block_reason = None
 
@@ -931,7 +831,6 @@ class ChatStreamService:
         chat_session: ChatSession,
         requested_key_id: uuid.UUID | None,
     ) -> uuid.UUID | None:
-        """Chốt khóa BYOK của phiên và lưu lại để các lượt sau dùng nhất quán."""
         effective_key_id = requested_key_id or chat_session.llm_key_id
         if effective_key_id is None:
             return None
@@ -1034,14 +933,6 @@ class ChatStreamService:
     async def _recall_memory_context_text(
         self, prepared: PreparedChatStream, directive_text: str
     ) -> str:
-        """L2/L3 long-term memory block for non-SaC answer synthesis.
-
-        The SaC planner recalls LTM into the reasoner prompt; the
-        simple-RAG/direct-fallback synthesizer previously received no
-        memory at all, so personal questions ("which department am I
-        in?") were unanswerable even after extraction had learned the
-        facts. Fail-open: any recall error means an empty block.
-        """
         if not settings.MEMORY_RECALL_ENABLED or not prepared.user_id:
             return ""
         try:
@@ -1079,15 +970,6 @@ class ChatStreamService:
         answer_text: str,
         runner_config: dict,
     ) -> None:
-        """Fire-and-forget LTM extraction for non-SaC routes.
-
-        The native SaC loop runs memory extraction as its final step; the
-        simple-RAG / direct-fallback routes bypass the loop entirely, so
-        durable user facts stated on those turns were never learned
-        (observed live). The extractor itself enqueues consolidation and
-        never raises; scheduling is detached and bounded so it can never
-        delay or fail the answer stream.
-        """
         if not settings.MEMORY_CONSOLIDATION_ENABLED or not prepared.user_id:
             return
         answer = (answer_text or "").strip()
@@ -1139,12 +1021,6 @@ class ChatStreamService:
         prepared: PreparedChatStream,
         is_disconnected: Callable[[], Awaitable[bool]],
     ) -> AsyncIterator[dict[str, str]]:
-        # Public entry: pump the inner generator into a resumable buffer.
-        # The HTTP consumer reads from the buffer; if it drops, the producer
-        # keeps running detached until it settles or the grace watchdog
-        # cancels it, and a reconnect (same client_request_id, see
-        # prepare_stream) reattaches by event cursor. ``is_disconnected``
-        # is intentionally unused here: detachment replaces cancellation.
         if prepared.resume_attachment is not None:
             async for resume_event in self._consume_attachment(
                 prepared.resume_attachment, prepared.resume_after_event_id
@@ -1261,7 +1137,7 @@ class ChatStreamService:
         stream_started_at = time.perf_counter()
         timings = ChatStageTimings(str(prepared.run_id), "routing")
         timings.stage_timings_ms.update(prepared.stage_timings_ms)
-        # Resolve BYOK credentials (personal key or platform key) via UnitOfWork
+
         project_id = None
         personal_keys: dict[str, str] = {}
         personal_llm_config = None
@@ -1278,9 +1154,6 @@ class ChatStreamService:
                 personal_keys = resolved.api_keys
                 personal_llm_config = resolved.personal_config
                 if prepared.reasoning_effort and personal_llm_config:
-                    # Ride along inside the BYOK config: the agent SDK, the
-                    # gateway bridge and the direct-RAG factory all read the
-                    # validated level from this one dict.
                     personal_llm_config = {
                         **personal_llm_config,
                         "reasoning_effort": prepared.reasoning_effort,
@@ -1325,11 +1198,7 @@ class ChatStreamService:
         started_at = time.perf_counter()
         event_id = 1
         content_parts: list[str] = []
-        # FREE_LOOP interrupted anchor: holder for the native run_state so
-        # cancellation settlements can persist its tool_records/tool_order
-        # (and partial final_answer) on the FAILED assistant row, which
-        # the next chat turn's preparer anchor then projects. Empty on
-        # every non-native path, so those settlements are unchanged.
+
         _anchor_holder: dict[str, Any] = {}
 
         def _anchor_extra_metadata() -> dict[str, Any] | None:
@@ -1345,9 +1214,6 @@ class ChatStreamService:
             return extra or None
 
         def _anchor_session_events() -> list[dict[str, Any]]:
-            # Session event log v1 (shadow): the runner's chronological
-            # middle events for this turn (empty on non-native paths, where
-            # the outcome only writes the head/tail events).
             holder_state = _anchor_holder.get("run_state")
             if holder_state is None:
                 return []
@@ -1367,22 +1233,15 @@ class ChatStreamService:
             )
 
         cache_saved_or_enqueued = False
-        # Phase 0.5: the LLM usage of the run is accumulated here and written
-        # to the budget service once per completed LLM step.
+
         usage_accumulator = _StepUsageAccumulator()
 
-        # Phase 2: one CancellationController owns every cancellation source
-        # (ASGI disconnect, Redis user-cancel flag, total deadline, budget).
-        # The pump passes a never-disconnected probe, so a dropped SSE client
-        # detaches the consumer instead of cancelling the run here.
         cancellation = CancellationController(
             run_id=prepared.run_id,
             is_disconnected=is_disconnected,
         )
         await cancellation.start()
 
-        # Phase 2b: telemetry trace (fire-and-forget; never blocks the stream
-        # and is a no-op in the test environment by default).
         telemetry = get_telemetry_recorder()
         telemetry_trace_id = telemetry.schedule_start_trace(
             user_id=prepared.user_id,
@@ -1399,18 +1258,6 @@ class ChatStreamService:
             *,
             event_id_override: int | None = None,
         ) -> dict[str, str] | None:
-            """Persist the single terminal settlement for a cancellation.
-
-            Shared by the SaC loop, the simple-RAG branch and the direct-RAG
-            fallback so every path settles exactly once with the same SSE
-            error payload. Returns the error event to yield (or None when
-            the run was already settled).
-
-            ``event_id_override`` is required on paths whose events are
-            numbered by someone else (native adapter counter, fallback
-            service counter): the local ``event_id`` variable does not
-            track those counters, and reusing it would duplicate SSE ids.
-            """
             nonlocal settled
             if settled:
                 return None
@@ -1481,26 +1328,11 @@ class ChatStreamService:
             if event_id_override is not None:
                 resolved_event_id = event_id_override
             else:
-                # The local event_id only advances when this loop assigns it
-                # from the mapper; the mapper counter is always authoritative.
                 resolved_event_id = _next_sse_id()
             return self.streamer._create_event(resolved_event_id, "error", payload)
 
         async def flush_budget_usage() -> tuple[bool, bool]:
-            """Write the pending usage of the current step to the budget service.
-
-            Returns the task/daily budget flags. The database writes run off
-            the event loop (see app/services/agent/runtime/db.py). The pending
-            usage is only cleared after the write succeeded, so a failed or
-            cancelled write can be retried by the final flush.
-
-            ``count_step`` is derived from the accumulator: the write counts
-            one LLM step exactly once, no matter whether it is the write of
-            the step itself or the residual flush of a cancelled stream.
-            """
             if usage_accumulator.write_in_flight:
-                # A previous write is still running in its worker thread; it
-                # will persist the pending usage itself.
                 return False, False
             pending_input = usage_accumulator.input_tokens
             pending_output = usage_accumulator.output_tokens
@@ -1530,7 +1362,6 @@ class ChatStreamService:
                         prepared.user_id, used_tokens, estimated_cost
                     )
             except asyncio.CancelledError:
-                # The worker thread still completes the write.
                 raise
             except Exception:
                 usage_accumulator.write_in_flight = False
@@ -1540,7 +1371,6 @@ class ChatStreamService:
             usage_accumulator.clear_pending_steps()
             return task_exceeded, daily_exceeded
 
-        # Yield message.created
         yield self.streamer._create_event(
             event_id,
             "message.created",
@@ -1548,35 +1378,20 @@ class ChatStreamService:
         )
         event_id += 1
 
-        # Establish state dir
         graph_setup_started = time.perf_counter()
         state_dir = Path(settings.SANDBOX_WORKSPACE_ROOT) / str(prepared.run_id)
         state_dir.mkdir(parents=True, exist_ok=True)
         evidence_dir = Path(settings.EVIDENCE_STORAGE_ROOT) / str(prepared.run_id)
         evidence_dir.mkdir(parents=True, exist_ok=True)
-        # Keep trusted retrieval artifacts outside the model-readable workspace
-        # for every runtime. Local and Docker SDK calls write there directly;
-        # the graph validates and consumes them after sandbox execution.
+
         trusted_evidence_dir = evidence_dir
 
-        # Build initial AgentState
         directive_text = ""
         if prepared.messages:
             directive_text = prepared.messages[-1].get("content", "")
         else:
             directive_text = "Analyze project sources"
 
-        # Slice F: prepare_stream attaches the resolved mode to Prepared.
-        # It is recorded in the run values below for observability/debug
-        # (no new SSE event schema). Direct Prepared constructions leave
-        # it None; pipeline/loop treat that like a missing key (legacy
-        # verified behaviour) for compat.
-        # Slice G: the command template travels as structured state
-        # (instruction text + exhaustive flag), never parsed from the
-        # message text. Unknown/unavailable ids resolve to no command.
-        # Slice H: re-filter against the turn's disabled commands so a
-        # Prepared built outside prepare_stream cannot smuggle a disabled
-        # command (or its instruction) into the agent state.
         _disabled_commands = getattr(prepared, "disabled_commands", None) or []
         _command_definitions = _resolve_turn_commands(
             prepared.commands or ([prepared.command] if prepared.command else []),
@@ -1606,20 +1421,15 @@ class ChatStreamService:
             "commands": [d.id for d in _command_definitions],
             "command_instruction": command_instruction,
             "command_exhaustive": command_exhaustive,
-            # Slice H: consumed by tool_calling (model-visible mount only).
+
             "disabled_tools": list(getattr(prepared, "disabled_tools", None) or []),
             "disabled_commands": list(_disabled_commands),
-            # Scope gate policy (mode Thường): consumed by the FREE_LOOP
-            # tool filter + scope system message in loop.py. None for
-            # non-chat/direct constructors -> loop treats as doc_creative
-            # only inside the free loop (see _run_free_loop).
+
             "chat_mode_policy": getattr(prepared, "chat_mode_policy", None),
             "conversation_history": prepared.conversation_history or [],
-            # Phase A: recent session events for the free loop's
-            # shadow-compare / event-projector cutover (empty elsewhere).
+
             "history_events": list(getattr(prepared, "history_events", None) or []),
-            # Phase B: branch chain + checkpoint for the free-loop
-            # projector / settle-time history.checkpoint emission.
+
             "branch_message_ids": list(
                 getattr(prepared, "branch_message_ids", None) or []
             ),
@@ -1656,12 +1466,10 @@ class ChatStreamService:
             "cost_usd": 0.0,
             "is_complete": False
         }
-        # Per-turn mode selection: the mode router reads this key first
-        # (state -> session -> settings). Absent key = no explicit choice.
+
         if getattr(prepared, "mode", None):
             initial_state["agent_mode"] = prepared.mode
 
-        # Initialize Langfuse callback handler
         langfuse_callback = get_langfuse_callback(
             user_id=prepared.user_id,
             session_id=prepared.session_id,
@@ -1670,9 +1478,6 @@ class ChatStreamService:
             assistant_message_id=prepared.assistant_message_id
         )
 
-        # The native adapter numbers progress events itself; settlement and
-        # error events outside that branch read the authoritative next id
-        # through this slot (None until the native branch binds an adapter).
         adapter = None
         first_content_at: float | None = None
 
@@ -1682,12 +1487,6 @@ class ChatStreamService:
         timings.record("graph_setup", graph_setup_started)
 
         try:
-            # Meta short-circuit: questions about the conversation itself
-            # are answered from history alone — no retrieval, facet
-            # planning, or citation verification, and no semantic-cache
-            # write (query_hash is None for meta turns). Persistence and
-            # the SSE shape mirror the direct-RAG fallback path; on any
-            # generation failure we fall through to the agent pipeline.
             if (
                 getattr(prepared, "followup_mode", None) == "meta"
                 and getattr(prepared, "mode", None) != "chat"
@@ -1753,12 +1552,6 @@ class ChatStreamService:
                     prepared.run_id,
                 )
 
-            # Scope-blocked short-circuit (mode Thường only): the turn was
-            # classified outside the project's scope in prepare_stream, so
-            # it is answered with a fixed refusal — no LLM call, no
-            # retrieval, no semantic cache (query_hash is already None for
-            # chat turns). Persistence mirrors the meta branch above;
-            # execution_mode="scope_refusal" distinguishes it downstream.
             if (
                 getattr(prepared, "followup_mode", None) == "scope_blocked"
                 and getattr(prepared, "mode", None) == "chat"
@@ -1810,8 +1603,6 @@ class ChatStreamService:
                 )
                 return
 
-            # Native AgentLoopRunner + StreamBus + SACEventAdapter: the
-            # only SaC runtime engine (Phase 4).
             timings.set_execution_mode("sac")
             bus = StreamBus(run_id=str(prepared.run_id))
             runner = _create_native_runner(bus, cancellation)
@@ -1856,10 +1647,7 @@ class ChatStreamService:
                             "content": directive_text,
                         }},
                     ]
-                    # Phase B checkpoint: emitted realtime with the head;
-                    # the settle builder emits the same payload and the
-                    # outcome reconciliation drops the duplicate, so it
-                    # lands exactly once per compacting chat turn.
+
                     _prepared_checkpoint = getattr(prepared, "history_checkpoint", None)
                     if isinstance(_prepared_checkpoint, dict) and _prepared_checkpoint:
                         head.append({
@@ -1875,10 +1663,6 @@ class ChatStreamService:
             _anchor_holder["run_state"] = run_state
 
             async def _overflow_compaction_summarize(system: str, human: str) -> str:
-                # Overflow-recovery summarizer (loop.py reads it from the
-                # runner config): same gateway route + caller + caps as the
-                # prepare-time compaction summarizer. Only invoked after a
-                # genuine provider context-overflow, never on normal turns.
                 from app.services.llm.gateway import get_llm_gateway
 
                 async def _call() -> str:
@@ -1919,15 +1703,6 @@ class ChatStreamService:
             )
 
             async def _sample_and_flush_usage() -> None:
-                """Bill the cumulative total_tokens delta once (per step).
-
-                Mirrors the legacy per-LLM-end accounting: record() bills
-                only the part of the cumulative total not seen before, and
-                flush_budget_usage writes it immediately. Raises
-                TaskBudgetExceeded when a budget trips; the caller decides
-                how to settle (mid-stream raise, or cancellation settle
-                where the budget reason has already been recorded).
-                """
                 current_total_tokens = int(
                     run_state.values.get("total_tokens", 0) or 0
                 )
@@ -1970,21 +1745,15 @@ class ChatStreamService:
                         cancel_task, next_task, return_exceptions=True
                     )
                 if cancel_task in done:
-                    # Cancellation wins ties: if the bus also finished in
-                    # the same wakeup (runner died from its own
-                    # throw_if_cancelled and closed the bus), settling must
-                    # still use the cancellation reason — not fall through
-                    # to the generic agent_failure handler.
                     runner_task.cancel()
                     await asyncio.gather(
                         next_task, runner_task, return_exceptions=True
                     )
-                    # Bill any step that completed before the cancellation
-                    # landed but whose boundary event was never consumed.
+
                     try:
                         await _sample_and_flush_usage()
                     except TaskBudgetExceeded:
-                        pass  # reason already recorded; settle below uses it
+                        pass
                     settle_event = await settle_for_cancellation(
                         cancellation.reason,
                         event_id_override=adapter.next_event_id,
@@ -2010,10 +1779,7 @@ class ChatStreamService:
                 if bus_event.type == "message.delta":
                     if first_content_at is None:
                         first_content_at = time.perf_counter()
-                        # The loop performs the grounded answer repair and
-                        # citation-payload building between validation and
-                        # the first delta; record that real elapsed window
-                        # under the same stage names the legacy path used.
+
                         if validating_completed_at is not None:
                             timings.record(
                                 "sac_citation_validation", validating_completed_at
@@ -2025,13 +1791,7 @@ class ChatStreamService:
                     continue
                 for sse_event in adapter.adapt(bus_event):
                     yield sse_event
-                # Phase 4: bill usage per step as the cumulative
-                # total_tokens grows (mirrors the legacy per-LLM-end
-                # accounting). Sampling only at step-boundary events keeps
-                # the consumer from awaiting a DB write on every progress
-                # event. Usage already written stays written if the stream
-                # is cancelled; anything still pending is flushed residually
-                # in the finally block.
+
                 is_step_boundary = bus_event.type in {
                     "agent.sandbox_output",
                     "run.completed",
@@ -2047,14 +1807,10 @@ class ChatStreamService:
             try:
                 await runner_task
             except StreamCancelled as exc:
-                # The loop hit its own cancellation check (deadline /
-                # disconnect / budget) before the consume loop could race
-                # it. Settle with the cancellation reason instead of
-                # falling into the generic agent_failure handler.
                 try:
                     await _sample_and_flush_usage()
                 except TaskBudgetExceeded:
-                    pass  # reason already recorded; settle below uses it
+                    pass
                 settle_event = await settle_for_cancellation(
                     cancellation.reason or exc.reason,
                     event_id_override=adapter.next_event_id,
@@ -2063,12 +1819,8 @@ class ChatStreamService:
                     yield settle_event
                 return
             except RecoverableAgentError as exc:
-                # Map to the recoverable shape the generic handler and
-                # the direct-RAG fallback already understand.
                 raise RuntimeError("graph unavailable") from exc
-            # Stage name kept for dashboard continuity; on the native path
-            # the "load" is an in-memory read (~0ms), unlike the legacy
-            # graph-state fetch — do not compare values across engines.
+
             with timings.measure("sac_final_state_load"):
                 final_answer = (
                     run_state.synthesis.validated_final_answer
@@ -2091,9 +1843,7 @@ class ChatStreamService:
                 usage_accumulator.record(
                     "native-run", total_tokens_done, 0
                 )
-            # Flush pending usage while sac_tasks is still RUNNING; mark_completed
-            # settles sac_tasks to COMPLETED, which would cause the finalizer
-            # flush to fail with 429 "Task is no longer active".
+
             try:
                 await asyncio.shield(_schedule_budget_flush(flush_budget_usage()))
             except asyncio.CancelledError:
@@ -2106,10 +1856,7 @@ class ChatStreamService:
                 )
             settled = True
             elapsed_sec = time.perf_counter() - started_at
-            # FREE_LOOP: persist the turn's sanitized tool records so the
-            # next turn's projector can rebuild the tool pairs, plus the
-            # frozen schema wire order so the next turn's ToolStep keeps
-            # the same prefix order.
+
             _extra_metadata: dict[str, Any] = {}
             _tool_records = run_state.values.get("tool_records")
             if _tool_records:
@@ -2140,9 +1887,7 @@ class ChatStreamService:
                 run_state.values.get("citation_overall_status")
                 or run_state.synthesis.citation_overall_status
             )
-            # Only fully supported answers enter the cache: partially
-            # supported / filtered / refusal answers must never replay.
-            # Unverified ("off") answers are never cached.
+
             if (
                 citation_mode == "verified"
                 and prepared.query_hash
@@ -2174,14 +1919,11 @@ class ChatStreamService:
                     "index_vector": False,
                 }
                 try:
-                    # The exact-query cache is read from Redis. Persist there
-                    # before sending message.done so an immediate repeat can hit.
                     cache_saved_or_enqueued = await asyncio.to_thread(
                         semantic_cache.save_sync, **cache_args
                     )
                     if cache_saved_or_enqueued:
                         try:
-                            # Keep Qdrant's observability vector off the request path.
                             await asyncio.to_thread(
                                 save_semantic_cache.delay,
                                 directive_text,
@@ -2242,14 +1984,6 @@ class ChatStreamService:
             return
 
         except asyncio.CancelledError:
-            # ASGI cancels the generator when the SSE client disconnects. Settle
-            # the run/task before re-raising so quota and
-            # active-run counters are released instead of leaving the run
-            # stuck in STREAMING.
-            # Phase 0.5: the settle runs in a worker thread so the event loop
-            # is not blocked; a second cancellation must not skip the write.
-            # Phase 2: exactly one terminal settlement — skip when the
-            # completed/budget paths already settled this run.
             if not settled:
                 settled = True
                 try:
@@ -2317,13 +2051,9 @@ class ChatStreamService:
                 return
 
             timings.set_execution_mode("direct_rag_fallback")
-            # The adapter counter is authoritative for the next id (the
-            # local event_id lags it after adapted yields).
+
             fallback_start_id = _next_sse_id()
             try:
-                # Inside the try on purpose: a cancellation landing during
-                # this recall must settle disconnected via the handler
-                # below instead of stranding the run in STREAMING.
                 fallback_memory_text = await self._recall_memory_context_text(
                     prepared, directive_text
                 )
@@ -2373,11 +2103,6 @@ class ChatStreamService:
                     },
                 )
             except asyncio.CancelledError:
-                # This fallback runs inside the generic ``except`` handler,
-                # so the main try's CancelledError settlement above never
-                # sees a cancellation landing here. Settle exactly once
-                # (same shielded pattern) instead of stranding the run in
-                # STREAMING when the detached producer is cancelled.
                 if not settled:
                     settled = True
                     try:
@@ -2404,7 +2129,6 @@ class ChatStreamService:
             return
 
         finally:
-            # Phase 3: never leak a running native-loop task.
             if runner_task is not None and not runner_task.done():
                 runner_task.cancel()
                 try:
@@ -2415,8 +2139,7 @@ class ChatStreamService:
                     raise
                 except Exception:
                     pass
-            # Phase 2: stop the cancellation watchers first (shielded so a
-            # cancellation in flight cannot strand them).
+
             try:
                 await asyncio.shield(cancellation.aclose())
             except asyncio.CancelledError:
@@ -2426,18 +2149,12 @@ class ChatStreamService:
                     "Unable to close cancellation controller run_id=%s",
                     prepared.run_id,
                 )
-            # Phase 0.5: flush the usage that is still pending so the tokens of
-            # a cancelled / failed stream are never lost. The write runs off
-            # the event loop and is shielded from a second cancellation so the
-            # accounting always reaches the budget service. It must not mask
-            # the original error.
+
             try:
                 flush_task = _schedule_budget_flush(flush_budget_usage())
                 try:
                     task_exceeded, daily_exceeded = await asyncio.shield(flush_task)
                 except asyncio.CancelledError:
-                    # The shielded flush keeps running in the background; the
-                    # cancellation itself is re-raised by the enclosing block.
                     logger.warning(
                         "Budget flush cancelled while finalizing run_id=%s; "
                         "it continues in the background",
@@ -2445,9 +2162,6 @@ class ChatStreamService:
                     )
                     raise
                 except Exception:
-                    # The pending usage is only cleared after a successful
-                    # write, so one residual retry can still persist it
-                    # (Phase 0.5: a failed step write must not lose usage).
                     task_exceeded, daily_exceeded = await asyncio.shield(
                         _schedule_budget_flush(flush_budget_usage())
                     )
@@ -2462,8 +2176,6 @@ class ChatStreamService:
             except asyncio.CancelledError:
                 raise
             except Exception as flush_error:
-                # Error type only: DB/driver exception text can embed
-                # connection details that must not reach the logs.
                 logger.warning(
                     "Unable to flush the pending LLM usage run_id=%s error_type=%s",
                     prepared.run_id,
@@ -2479,9 +2191,7 @@ class ChatStreamService:
                     )
                 except Exception:
                     logger.exception("Unable to release semantic cache lock task_id=%s", prepared.run_id)
-            # Clean up active run from Redis
-            # Phase 0.5: the Redis round trip is blocking - run it in a worker
-            # thread so the event loop keeps serving other streams.
+
             try:
                 r = redis_cache_service.redis
                 if r is not None:
@@ -2490,8 +2200,6 @@ class ChatStreamService:
             except Exception as e:
                 logger.warning("Failed to remove active run from Redis: %s", e)
 
-            # Clean up temp state directory. rmtree walks the filesystem and
-            # can be slow on large evidence dirs — keep it off the loop.
             if state_dir.exists():
                 try:
                     await asyncio.to_thread(
@@ -2509,8 +2217,7 @@ class ChatStreamService:
                     logger.exception("Unable to clean trusted task evidence task_id=%s", prepared.run_id)
             timings.record("stream_total", stream_started_at)
             timings.log_summary()
-            # Phase 2b: mirror stage timings + outcome into the telemetry
-            # recorder (fire-and-forget, never blocks or fails the stream).
+
             try:
                 telemetry.schedule_timing_spans(
                     telemetry_trace_id, dict(timings.stage_timings_ms)
@@ -2542,16 +2249,6 @@ class ChatStreamService:
         extra_metadata: dict[str, Any] | None = None,
         session_events: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Persist a terminal state for a cancelled SSE stream exactly once.
-
-        Phase 2: ``reason`` from the CancellationController decides the
-        settlement; without it, fall back to the Redis user-cancel flag.
-        ``extra_metadata`` carries a FREE_LOOP turn's tool_records/
-        tool_order onto the FAILED row for the next turn's anchor
-        (None on every non-native path, unchanged behaviour).
-        ``session_events`` likewise forwards the runner's log events
-        (None = legacy no-log behaviour for direct callers).
-        """
         try:
             if reason == CancellationReason.USER_CANCELLED:
                 self.outcome.mark_cancelled(
@@ -2624,8 +2321,6 @@ class ChatStreamService:
         self.db.flush()
         self.db.refresh(run)
 
-        # Use the run UUID as the SaC task/thread UUID so telemetry foreign keys
-        # are valid before the first sandbox SDK call.
         task = SACTask(
             id=run.id,
             user_id=user_id,
@@ -2638,9 +2333,6 @@ class ChatStreamService:
         run.sac_task_id = task.id
         self.db.flush()
 
-        # The Redis rate limiter windows are registered by ``prepare_stream``
-        # through ``_register_run_in_rate_limits`` so the blocking Redis round
-        # trips can run in a worker thread.
         return run
 
     def _create_stream_run_for_cache_hit(
@@ -2653,7 +2345,6 @@ class ChatStreamService:
         content: str,
         parent_id: uuid.UUID | None,
     ) -> ChatStreamRun:
-        """Tạo đối tượng ChatStreamRun ở trạng thái COMPLETED khi trúng Semantic Cache."""
         run = ChatStreamRun(
             user_id=user_id,
             session_id=session_id,
@@ -2670,9 +2361,6 @@ class ChatStreamService:
         self.db.flush()
         self.db.refresh(run)
 
-        # The Redis rate limiter windows are registered by ``prepare_stream``
-        # through ``_register_run_in_rate_limits`` so the blocking Redis round
-        # trips can run in a worker thread.
         return run
 
     def _create_prepared_stream_for_replay(

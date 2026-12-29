@@ -1,4 +1,3 @@
-"""Shadow comparison between legacy and event-log message projections."""
 from __future__ import annotations
 
 import json
@@ -15,7 +14,6 @@ from app.services.chat.event_projection import (
 
 
 def shadow_compare(db: Any, session_id: Any, history: list[Any]) -> str:
-    """Compare messages and tool metadata on the selected branch."""
     ids = [str(message.id) for message in history]
     if not ids:
         return "empty"
@@ -82,7 +80,6 @@ def shadow_compare(db: Any, session_id: Any, history: list[Any]) -> str:
 
 
 def _normalize_message(message: Any) -> tuple[str, str, tuple, str]:
-    """(role, whitespace-normalised content, tool_calls, tool_call_id)."""
     if isinstance(message, dict):
         role = str(message.get("role") or "").strip().lower()
         raw_content = message.get("content") or ""
@@ -133,7 +130,6 @@ def compare_projected_messages(
     *,
     max_messages: int | None = None,
 ) -> dict[str, Any]:
-    """Order-sensitive comparison of the legacy vs event-log projections."""
     old_list = list(old_messages or [])
     new_list = list(new_messages or [])
     if max_messages and int(max_messages) > 0:
@@ -207,7 +203,6 @@ def shadow_compare_projected(
     record_metrics: bool = True,
     branch_message_ids: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the event projection, compare it, record metrics, return both."""
     started = time.perf_counter()
     projected = project_messages_from_events(
         events,

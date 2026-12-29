@@ -13,10 +13,6 @@ if TYPE_CHECKING:
     from .document import DocumentChunk
 
 class DocumentChunkLink(AIEntityMixin, Base):
-    """
-    Link table để share chunks giữa nhiều documents.
-    Hỗ trợ dedup: một chunk có thể được link bởi nhiều documents khác nhau.
-    """
     __tablename__ = "document_chunk_links"
 
     document_id: Mapped[uuid.UUID] = mapped_column(

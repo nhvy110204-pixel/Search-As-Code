@@ -13,17 +13,16 @@ if TYPE_CHECKING:
     from .user import User
 
 class ChatSession(AIEntityMixin, Base):
-    """Phiên hội thoại Chatbot theo phạm vi một Project, không bám vào một document đơn lẻ."""
     __tablename__ = "chat_sessions"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    
+
     project_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    
+
     title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, comment="Tiêu đề gợi nhớ của hội thoại")
 
     llm_key_id: Mapped[Optional[uuid.UUID]] = mapped_column(

@@ -1,13 +1,3 @@
-"""AgentToolRegistry: register / mount-check / execute / batch (§3.2, §3.5).
-
-Execution chain per call: strip ``_``-prefixed model keys -> mount check ->
-args validation -> declared timeout -> handler -> post-process (token
-budget cut, spill of oversized text, evidence registration) -> audit
-start/settle. Business failures return ``ToolResult(success=False)``;
-``LLMError`` (infrastructure) propagates so the loop keeps its existing
-recoverable/terminal mapping.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -76,7 +66,6 @@ class AgentToolRegistry:
         self._tools: dict[str, ToolDefinition] = {}
         self._wire_aliases: dict[str, str] = {}
 
-    # -- registration --------------------------------------------------------
     def register(self, definition: ToolDefinition) -> ToolDefinition:
         self._tools[definition.name] = definition
         if definition.wire_name != definition.name:
@@ -93,7 +82,6 @@ class AgentToolRegistry:
     def list_tools(self) -> list[ToolDefinition]:
         return list(self._tools.values())
 
-    # -- prompt rendering (DeepTutor ToolPromptComposer shape) -----------------
     _PHASE_ORDER = ("exploration", "expansion", "synthesis", "verification", "other")
     _PHASE_LABELS = {
         "exploration": "Phase 1: Exploration",
@@ -104,14 +92,6 @@ class AgentToolRegistry:
     }
 
     def prompt_hints_text(self, names: list[str] | None = None) -> str:
-        """Render model-facing tool guidance grouped by phase.
-
-        Mirrors DeepTutor's phased composer: one bullet per tool with its
-        one-sentence description, then indented When-to-use/Input lines and
-        an optional guideline/note, so the model knows *whether* and *how*
-        to call each tool — not just that it exists. Tools without a
-        description are skipped (never emit empty bullets).
-        """
         selected = [
             self._tools[name]
             for name in (names or [])
@@ -142,12 +122,10 @@ class AgentToolRegistry:
     def __contains__(self, name: str) -> bool:
         return name in self._tools
 
-    # -- mount policy --------------------------------------------------------
     @staticmethod
     def compose_enabled_tools(flags: ToolMountFlags) -> list[str]:
         return compose_enabled_tools(flags)
 
-    # -- audit helpers ---------------------------------------------------------
     async def _audit_start(
         self,
         ctx: ToolContext,
@@ -227,7 +205,6 @@ class AgentToolRegistry:
             error_message=reason,
         )
 
-    # -- single execution ------------------------------------------------------
     async def execute(
         self,
         name: str,
@@ -250,7 +227,7 @@ class AgentToolRegistry:
             message: str, *, status: str = "failed", error_type: str = "ToolError"
         ) -> ToolResult:
             if ctx.budget_limit is not None:
-                pass  # failed calls still settle below; budget checked pre-run
+                pass
             result = ToolResult(content=message, success=False, metadata={"error_type": error_type})
             await self._audit_settle(
                 call_id, status=status, started=started, result=result,
@@ -293,7 +270,6 @@ class AgentToolRegistry:
                         definition.handler(ctx, validated), timeout=definition.timeout_s
                     )
                 else:
-                    # Sync handlers (blocking DB/file work) run off the event loop.
                     def _run_sync() -> Any:
                         return definition.handler(ctx, validated)
 
@@ -308,7 +284,6 @@ class AgentToolRegistry:
                 status="failed", error_type="TimeoutError",
             )
         except LLMError:
-            # Infrastructure: settle, then propagate for loop mapping (§3.1).
             await self._audit_settle(
                 call_id, status="failed", started=started,
                 error_type="LLMError", error_message="LLM infrastructure error",
@@ -321,10 +296,7 @@ class AgentToolRegistry:
             )
         if not isinstance(result, ToolResult):
             result = ToolResult(content=result)
-        # Attribute gateway usage recorded during the handler (embeddings,
-        # internal LLM calls) to this tool's audit row when the handler did
-        # not report its own usage. Single (non-batch) calls only: parallel
-        # batch members share the collector and deltas would cross-attribute.
+
         if (
             _usage_before is not None
             and _collector is not None
@@ -372,8 +344,6 @@ class AgentToolRegistry:
         if isinstance(content, str) and content:
             tokens = await asyncio.to_thread(count_tokens, content)
             if max_tokens and tokens > max_tokens:
-                # Spill oversized text (harness spill-policy as post-process),
-                # then cut what stays inline to the token budget.
                 logger.info(
                     "Tool output exceeds token budget tool=%s tokens=%s max=%s",
                     definition.name, tokens, max_tokens,
@@ -390,7 +360,7 @@ class AgentToolRegistry:
                             result.metadata["spill_total_chars"] = ref.total_chars
                     except Exception:
                         logger.warning("Failed to spill tool output tool=%s", definition.name, exc_info=True)
-                # Char-bounded cut approximating the token budget.
+
                 limit_chars = max(500, max_tokens * 4)
                 if len(content) > limit_chars:
                     content = content[:limit_chars] + "\n...[truncated by tool token budget]"
@@ -405,7 +375,6 @@ class AgentToolRegistry:
                     )
         return result
 
-    # -- batch execution (§3.5) ------------------------------------------------
     async def execute_batch(
         self,
         calls: list[ToolCallRequest],
@@ -414,9 +383,6 @@ class AgentToolRegistry:
         max_parallel: int | None = None,
         max_calls_per_step: int | None = None,
     ) -> list[ToolResult]:
-        """Execute a đợt of calls: safe groups in a bounded pool, barriers
-        flush the pool, duplicates collapse to stubs, excess calls stubbed,
-        results committed in call order with deterministic evidence numbering."""
         batch_id = uuid.uuid4()
         parallel_cap = max(1, int(max_parallel or settings.TOOL_MAX_PARALLEL_CALLS or 8))
         per_step_cap = max(1, int(max_calls_per_step or settings.TOOL_CALLS_PER_STEP_MAX or 12))
@@ -426,7 +392,6 @@ class AgentToolRegistry:
         index = 0
         while index < len(calls):
             if ctx.is_cancelled():
-                # Drain: everything not yet started becomes a skipped stub.
                 for rest in range(index, len(calls)):
                     raw = _strip_private_keys(calls[rest].args)
                     await self._audit_skipped(
@@ -439,7 +404,7 @@ class AgentToolRegistry:
                         metadata={"skipped": True, "reason": "cancelled"},
                     )
                 break
-            # Build the next group of consecutive concurrency-safe calls.
+
             group: list[int] = []
             probe = index
             while probe < len(calls):
@@ -458,7 +423,7 @@ class AgentToolRegistry:
                 )
                 index = group[-1] + 1
                 continue
-            # Barrier (or unknown/excess) call: runs alone, in order.
+
             call_index = index
             if call_index >= per_step_cap:
                 raw = _strip_private_keys(calls[call_index].args)
@@ -492,8 +457,7 @@ class AgentToolRegistry:
                 batch_id=batch_id, call_index=call_index,
             )
             index += 1
-        # Commit evidence numbering in call order for parallel groups whose
-        # registration was deferred.
+
         for pos, result in enumerate(results):
             if result is not None and result.metadata.get("_defer_evidence"):
                 cleaned = ToolResult(
@@ -548,7 +512,6 @@ class AgentToolRegistry:
             outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
             for pos, outcome in zip(tasks.keys(), outcomes):
                 if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
-                    # LLMError and other infra errors propagate like execute().
                     if isinstance(outcome, LLMError):
                         raise outcome
                     results[pos] = ToolResult(

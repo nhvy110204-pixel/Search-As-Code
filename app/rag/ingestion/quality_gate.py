@@ -7,15 +7,13 @@ logger = logging.getLogger(__name__)
 
 
 class EscalationAction:
-    """Escalation directives issued by Quality Gate upon detecting sub-optimal extraction."""
     NONE = "NONE"
-    ESCALATE_TO_SLIDE_OCR = "ESCALATE_TO_SLIDE_OCR"   # Upgrade to Bitmap Diagram OCR
-    ESCALATE_TO_FULL_OCR = "ESCALATE_TO_FULL_OCR"     # Upgrade to Full Page OCR rasterization
-    FALLBACK_PYPDF = "FALLBACK_PYPDF"                 # Fallback to direct pypdf text extraction
-    REJECT = "REJECT"                                 # Corrupt or unparseable document
+    ESCALATE_TO_SLIDE_OCR = "ESCALATE_TO_SLIDE_OCR"
+    ESCALATE_TO_FULL_OCR = "ESCALATE_TO_FULL_OCR"
+    FALLBACK_PYPDF = "FALLBACK_PYPDF"
+    REJECT = "REJECT"
 
 
-# Regex recognizing valid Latin, Vietnamese, standard punctuation, math/code symbols, and whitespace
 VALID_CHAR_PATTERN = re.compile(
     r"[\w\s\.,;:!\?\-\(\)\[\]\{\}\"\'\/\\@#\$%\^&\*\+=<>~`|_\u00C0-\u1EF9\u2010-\u2026]",
     re.UNICODE
@@ -24,18 +22,13 @@ VALID_CHAR_PATTERN = re.compile(
 
 @dataclass
 class QualityAssessment:
-    """
-    Quality Gate Assessment Report for extracted document content.
-    Contains quantitative metrics, composite quality score, diagnostic warnings,
-    and recommended escalation action for self-healing loops.
-    """
     is_acceptable: bool
-    quality_score: float              # Normalized composite quality score (0.0 - 1.0)
-    text_density: float               # Average characters extracted per page
-    valid_char_ratio: float           # Ratio of meaningful/printable characters (0.0 - 1.0)
+    quality_score: float
+    text_density: float
+    valid_char_ratio: float
     warnings: List[str] = field(default_factory=list)
     escalation_action: str = EscalationAction.NONE
-    size_to_text_ratio: float = 0.0   # File size (bytes) per extracted character
+    size_to_text_ratio: float = 0.0
     total_pages: int = 1
     total_chars: int = 0
 
@@ -59,14 +52,6 @@ def evaluate_parse_quality(
     file_size_bytes: int = 0,
     current_profile: str = "DIGITAL_BOOK"
 ) -> QualityAssessment:
-    """
-    Evaluates the quality of extracted text using 3 core quantitative metrics:
-    1. Text Density (Chars / Page)
-    2. Valid Character Ratio (Gibberish / Unicode / Replacement character check)
-    3. Size-to-Text Ratio (Byte size vs extracted text length)
-
-    Returns a QualityAssessment with composite score and escalation recommendation.
-    """
     clean_text = (markdown_content or "").strip()
     total_chars = len(clean_text)
     pages = max(1, total_pages)
@@ -75,7 +60,6 @@ def evaluate_parse_quality(
 
     warnings: List[str] = []
 
-    # 1. Total Emptiness Check
     if total_chars == 0:
         warnings.append("Văn bản bóc tách hoàn toàn rỗng.")
         if current_profile == "DIGITAL_BOOK":
@@ -99,8 +83,6 @@ def evaluate_parse_quality(
             total_chars=0
         )
 
-    # 2. Valid Character Ratio & Gibberish / Unicode Check
-    # Check for Unicode Replacement Character \ufffd or malformed binary sequences
     replacement_char_count = clean_text.count("\ufffd")
     valid_chars_count = len(VALID_CHAR_PATTERN.findall(clean_text))
     valid_char_ratio = valid_chars_count / total_chars if total_chars > 0 else 0.0
@@ -112,7 +94,6 @@ def evaluate_parse_quality(
     if valid_char_ratio < 0.75:
         warnings.append(f"Tỷ lệ ký tự hợp lệ thấp ({valid_char_ratio:.1%}), văn bản có thể chứa mã rác/nhị phân.")
 
-    # 3. Size-to-Text Ratio
     size_to_text_ratio = file_size_bytes / max(1, total_chars)
     if file_size_mb >= 3.0 and total_chars < 300:
         warnings.append(
@@ -120,7 +101,6 @@ def evaluate_parse_quality(
             f"(nghi ngờ tài liệu chứa nhiều sơ đồ/hình ảnh chưa được quét OCR)."
         )
 
-    # 4. Text Density Thresholds per Profile
     if current_profile == "DIGITAL_BOOK" and text_density < 120.0:
         warnings.append(f"Mật độ chữ thấp cho tài liệu dạng sách ({text_density:.1f} ký tự/trang).")
     elif current_profile == "SLIDE_VISUAL" and text_density < 30.0:
@@ -128,11 +108,9 @@ def evaluate_parse_quality(
     elif current_profile == "SCANNED" and text_density < 40.0:
         warnings.append(f"Mật độ nhận diện OCR thấp ({text_density:.1f} ký tự/trang).")
 
-    # 5. Determine Escalation Action
     escalation_action = EscalationAction.NONE
 
     if valid_char_ratio < 0.65 or replacement_ratio > 0.10:
-        # Heavily corrupted font mapping -> Fallback to raw pypdf extraction
         escalation_action = EscalationAction.FALLBACK_PYPDF
     elif file_size_mb >= 3.0 and total_chars < 300:
         if current_profile == "DIGITAL_BOOK":
@@ -144,14 +122,12 @@ def evaluate_parse_quality(
     elif current_profile == "SLIDE_VISUAL" and text_density < 25.0 and total_chars < 150:
         escalation_action = EscalationAction.ESCALATE_TO_FULL_OCR
 
-    # 6. Calculate Composite Quality Score (0.0 - 1.0)
     density_target = 150.0 if current_profile == "DIGITAL_BOOK" else 60.0
     density_factor = min(1.0, text_density / density_target)
     validity_factor = valid_char_ratio * (1.0 - min(1.0, replacement_ratio * 5.0))
 
     composite_score = round(0.5 * validity_factor + 0.5 * density_factor, 2)
 
-    # Acceptance threshold
     is_acceptable = (
         composite_score >= 0.40
         and valid_char_ratio >= 0.70

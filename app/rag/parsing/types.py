@@ -6,7 +6,7 @@ from typing import Any
 
 
 class ParserError(RuntimeError):
-    """Raised when parsing fails or the selected parser is not ready."""
+    pass
 
 
 @dataclass(frozen=True)

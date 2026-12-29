@@ -11,7 +11,6 @@ from app.shared.enums import ChatStreamStatus
 
 
 class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
-
     def __init__(self, db: Session):
         super().__init__(ChatStreamRun, db)
 
@@ -51,7 +50,6 @@ class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
         return self.db.execute(stmt).scalars().first()
 
     def touch(self, run_id: UUID) -> None:
-        """Advance ``updated_at`` as the producer heartbeat/lease."""
         stmt = (
             update(ChatStreamRun)
             .where(ChatStreamRun.id == run_id, ChatStreamRun.is_deleted == False)
@@ -63,8 +61,6 @@ class ChatStreamRunRepository(BaseRepository[ChatStreamRun, None, None]):
     def list_stale_streaming_runs(
         self, before: datetime, limit: int = 100
     ) -> list[ChatStreamRun]:
-        """STARTED/STREAMING runs not updated since ``before`` (orphans
-        left behind by a lost worker or a process restart)."""
         stmt = (
             select(ChatStreamRun)
             .where(

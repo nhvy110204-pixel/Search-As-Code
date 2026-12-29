@@ -1,10 +1,3 @@
-"""Pure grounded-repair helpers for the finalizer step.
-
-Canonical implementations live here (Tier 5); the ``finalizer_node`` step
-in this package re-imports them. The service-assigned ``evidence_index``
-values are never renumbered here — markers always reference the original
-indexes.
-"""
 from __future__ import annotations
 
 import re
@@ -22,8 +15,6 @@ _MAX_EVIDENCE_PER_PAGE = 4
 
 
 def _source_has_article_section(content: str, article_number: int, required_terms: str) -> bool:
-    """Match terms inside the named article section, not an incidental reference."""
-
     raw_content = content or ""
     heading_pattern = re.compile(
         r"(?im)(?:^|[\r\n]|\*\*)\s*(?:\*\*)?\s*(?:điều|article)\s+"
@@ -41,14 +32,6 @@ def _source_has_article_section(content: str, article_number: int, required_term
 
 
 def _bounded_evidence_hits(raw_hits: list[Any]) -> list[dict[str, Any]]:
-    """Limit finalizer context while preserving evidence order and identity.
-
-    Evidence markers shown to the model map back to positions in this list, so
-    malformed entries and duplicate source identities must not be dropped here.
-    The citation-evidence service owns rejection and ambiguity reporting and has
-    to see the original positions; this pass only bounds page over-representation
-    and the total number of excerpts.
-    """
     selected: list[Any] = []
     page_counts: dict[tuple[str, Any], int] = {}
     for hit in raw_hits:
@@ -67,7 +50,6 @@ def _bounded_evidence_hits(raw_hits: list[Any]) -> list[dict[str, Any]]:
 
 
 def _strip_empty_numbered_headings(answer: str) -> str:
-    """Remove question headings the model echoed without providing an answer."""
     lines = (answer or "").splitlines()
     kept: list[str] = []
 
@@ -98,8 +80,6 @@ def _strip_empty_numbered_headings(answer: str) -> str:
 
 
 def _strip_unretrieved_article_section(answer: str, article_number: int) -> str:
-    """Remove answer text about an article when no matching excerpt was retrieved."""
-
     lines = (answer or "").splitlines()
     kept: list[str] = []
     skipping_section = False
@@ -125,8 +105,6 @@ def _append_grounded_scope_repairs(
     evidence_records: list[Any],
     source_contents: dict[str, str],
 ) -> str:
-    """Fill common unanswered facets from complete, already validated excerpts."""
-
     completed_answer = answer or ""
     missing_facets = set(_missing_answer_facets(directive, completed_answer))
     sources = [
@@ -410,4 +388,3 @@ def _append_grounded_scope_repairs(
                 + "\n".join(additions)
             )
     return _strip_empty_numbered_headings(completed_answer)
-

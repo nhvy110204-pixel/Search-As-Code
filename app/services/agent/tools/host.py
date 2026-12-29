@@ -1,12 +1,3 @@
-"""ToolHost: NodeHost-equivalent step host backed by the tool registry.
-
-Every step delegates to the existing node functions unless its feature flag
-routes it through the registry (memory recall happens inside planner_node;
-the facet pipeline and tool-calling reasoner live here). With
-``AGENT_TOOLS_ENABLED=False`` the chat service constructs the plain
-``NodeHost`` instead, which remains the documented rollback path.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -30,8 +21,6 @@ logger = logging.getLogger(__name__)
 
 
 class ToolHost:
-    """Step host whose optional paths run through ``AgentToolRegistry``."""
-
     def __init__(
         self,
         *,
@@ -41,9 +30,7 @@ class ToolHost:
     ) -> None:
         self._cancellation = cancellation
         self._registry = registry or build_default_registry()
-        # Lát J: the run's event bus, so a model-callable tool can open a
-        # public event (ask.user pauses the turn for a user question).
-        # None keeps every existing host (and its tests) unchanged.
+
         self._bus = bus
 
     @property

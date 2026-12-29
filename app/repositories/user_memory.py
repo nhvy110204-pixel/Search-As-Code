@@ -16,7 +16,6 @@ class UserMemoryRepository(BaseRepository[UserMemory, UserMemoryCreateDTO, UserM
         super().__init__(UserMemory, db)
 
     def get_owned(self, memory_id: uuid.UUID, user_id: uuid.UUID) -> Optional[UserMemory]:
-        """Ownership-safe fetch: row only when it belongs to ``user_id``."""
         stmt = select(UserMemory).where(
             UserMemory.id == memory_id,
             UserMemory.user_id == user_id,
@@ -90,7 +89,6 @@ class UserMemoryRepository(BaseRepository[UserMemory, UserMemoryCreateDTO, UserM
         self.db.flush()
 
     def deactivate_owned(self, memory_id: uuid.UUID, user_id: uuid.UUID) -> bool:
-        """Soft-delete (consolidator audit trail): set is_active=false, keep row."""
         result = self.db.execute(
             update(UserMemory)
             .where(

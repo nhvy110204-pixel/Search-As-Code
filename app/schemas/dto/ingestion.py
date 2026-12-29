@@ -1,11 +1,9 @@
-"""DTOs for document ingestion pipeline."""
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel
 
 
 class IngestionTaskResponse(BaseModel):
-    """Response DTO for ingestion task status."""
     task_id: str
     document_id: Optional[str] = None
     project_id: Optional[str] = None
@@ -27,7 +25,6 @@ class IngestionTaskResponse(BaseModel):
 
 
 class IngestionProgressEventDTO(BaseModel):
-    """Authoritative event envelope for Realtime SSE & Redis Pub/Sub."""
     event_id: str
     seq_num: int
     task_id: str
@@ -49,7 +46,6 @@ class IngestionProgressEventDTO(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
-    """Response DTO for document upload."""
     document_id: str
     task_id: Optional[str] = None
     celery_task_id: Optional[str] = None
@@ -60,7 +56,6 @@ class DocumentUploadResponse(BaseModel):
 
 
 class ReindexDocumentResponse(BaseModel):
-    """Response DTO for re-indexing a single document."""
     task_id: str
     document_id: str
     celery_task_id: Optional[str] = None
@@ -70,7 +65,6 @@ class ReindexDocumentResponse(BaseModel):
 
 
 class ReindexProjectResponse(BaseModel):
-    """Response DTO for re-indexing all documents in a project."""
     project_id: str
     task_ids: list[str]
     total_queued: int
@@ -79,7 +73,6 @@ class ReindexProjectResponse(BaseModel):
 
 
 class ProjectIngestionStatsResponse(BaseModel):
-    """Response DTO for project knowledge base metrics."""
     total_documents: int
     total_chunks: int
     total_size_bytes: int
@@ -89,4 +82,3 @@ class ProjectIngestionStatsResponse(BaseModel):
     last_synced_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
-

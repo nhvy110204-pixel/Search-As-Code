@@ -1,5 +1,3 @@
-"""citation.verify_facet: deterministic narrowing + LLM verifier, fail-open."""
-
 from __future__ import annotations
 
 import json
@@ -23,12 +21,6 @@ _MARKER = re.compile(r"\[(\d+)\]")
 
 
 def _usage_tokens(source: Any) -> tuple[int, int, int]:
-    """``(input, output, cached)`` tokens from a gateway result.
-
-    Reads the normalized ``usage`` dict when present (``LLMResult``),
-    falling back to token attributes on the result object itself.
-    Fake gateways without usage keep ``(0, 0, 0)``.
-    """
     if source is None:
         return 0, 0, 0
     usage = source if isinstance(source, dict) else getattr(source, "usage", None)
@@ -73,8 +65,7 @@ async def verify_facet_handler(ctx: ToolContext, args: VerifyFacetArgs) -> ToolR
     if invalid:
         reasons.append(f"citation markers not in facet evidence: {invalid}")
     uncited = _uncited_factual_sentences(args.draft or "")
-    # A segment that explicitly says the evidence does not specify the facet
-    # is a legitimate missing-evidence segment, not an uncited claim.
+
     lowered = (args.draft or "").casefold()
     is_missing_segment = "chưa nêu trong đoạn trích" in lowered or "not specified in the retrieved" in lowered
     if uncited and not is_missing_segment and markers:
@@ -92,8 +83,7 @@ async def verify_facet_handler(ctx: ToolContext, args: VerifyFacetArgs) -> ToolR
             content=args.draft,
             metadata={"facet": args.facet, "verdict": verdict, "reasons": reasons},
         )
-    # LLM verifier, narrowed to this facet + its cited excerpts. Fail-open
-    # on infrastructure errors, exactly like the current citation validator.
+
     input_tokens = output_tokens = cached_tokens = 0
     try:
         cited = [e for e in args.evidence if e.evidence_index in set(markers)]

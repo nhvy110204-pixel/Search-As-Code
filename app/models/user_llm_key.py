@@ -26,8 +26,7 @@ class UserLLMKey(AIEntityMixin, Base):
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
     key_hint: Mapped[str] = mapped_column(String(32), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
-    # Live model ids this credential can see, persisted at fetch time so the
-    # picker survives reloads/devices without re-probing the provider.
+
     discovered_models: Mapped[list] = mapped_column(JSON, default=list, nullable=False, server_default=text("'[]'"))
     discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

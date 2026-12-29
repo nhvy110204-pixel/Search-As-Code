@@ -12,7 +12,7 @@ from app.schemas.dto.project import ProjectCreate, ProjectUpdate
 class ProjectRepository(BaseRepository[Project, ProjectCreate, ProjectUpdate]):
     def __init__(self, db: Session):
         super().__init__(Project, db)
-    
+
     def get_project(self, id: uuid.UUID) -> Optional[Project]:
         return self.get(id=id)
 
@@ -23,14 +23,12 @@ class ProjectRepository(BaseRepository[Project, ProjectCreate, ProjectUpdate]):
         return project.owner_user_id == user_id
 
     def check_read_permission(self, user_id: uuid.UUID, project_id: uuid.UUID) -> bool:
-        """Project chưa có bảng thành viên nên quyền đọc = quyền sở hữu."""
         project = self.get(id=project_id)
         if not project:
             return False
         return project.owner_user_id == user_id
 
     def count_owned_projects(self, user_id: uuid.UUID) -> int:
-        """Số dự án còn hoạt động thuộc sở hữu của người dùng."""
         result = self.db.execute(
             select(func.count(Project.id))
             .where(Project.owner_user_id == user_id)
@@ -79,7 +77,6 @@ class ProjectRepository(BaseRepository[Project, ProjectCreate, ProjectUpdate]):
         page_size: int = 100,
         filters: Optional[Dict[str, Any]] = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Paginate projects with document_count and session_count. Returns (projects_data, total)."""
         doc_count_subq = (
             select(func.count(Document.id))
             .where(Document.project_id == Project.id, Document.is_deleted == False)

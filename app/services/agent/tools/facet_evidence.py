@@ -1,4 +1,3 @@
-"""Evidence preparation, validation, deduplication, and grouping helpers for FacetPipeline."""
 from __future__ import annotations
 
 import asyncio
@@ -53,7 +52,6 @@ def _numbers_in(text: str) -> list[str]:
 
 
 def _ungrounded_numbers(draft: str, evidence_contents: list[str], directive: str) -> list[str]:
-    """Numbers in the draft absent from cited evidence and the directive."""
     def _split_pools(text: str) -> tuple[set[str], set[str]]:
         plain: set[str] = set()
         pct: set[str] = set()
@@ -150,7 +148,6 @@ def _ungrounded_numbers(draft: str, evidence_contents: list[str], directive: str
 
 
 def _build_counting_inventory(records, contents) -> list[tuple[str, int, str, int]] | None:
-    """Deterministic numbered-heading inventory from verified chunks."""
     by_num: dict[int, tuple[str, str, int]] = {}
     for record in records or []:
         content = str((contents or {}).get(record.evidence_id) or "")
@@ -191,7 +188,6 @@ def resolve_facet_tracker(state: dict[str, Any]) -> FacetTracker:
 
 
 def select_evidence_hits(state: dict[str, Any]) -> list[Any]:
-    """Same selection rule as the legacy finalizer."""
     run_id = state.get("task_id")
     selected_run_id = state.get("selected_evidence_run_id")
     selected_turn = state.get("selected_evidence_turn")
@@ -263,7 +259,6 @@ def _chunk_id_of_hit(hit: Any) -> str:
 
 
 def _dedupe_hits(hits: list[Any]) -> list[Any]:
-    """Drop hits whose chunk was already seen (first occurrence wins)."""
     seen: set[str] = set()
     out: list[Any] = []
     for hit in hits:
@@ -277,7 +272,6 @@ def _dedupe_hits(hits: list[Any]) -> list[Any]:
 
 
 def group_facets(facet_texts: list[str], facet_groups: list[str] | None = None) -> list[str]:
-    """Merge facets sharing one non-empty ``group_id`` into a single facet."""
     groups = list(facet_groups or [])
     merged: list[str] = []
     slot_by_group: dict[str, int] = {}
@@ -295,7 +289,6 @@ def group_facets(facet_texts: list[str], facet_groups: list[str] | None = None) 
 
 
 def _parse_document_read_content(content: Any) -> dict[str, str]:
-    """Extract chunk texts from ``document.read`` text blocks by header."""
     text = content if isinstance(content, str) else ""
     matches = list(_READ_BLOCK_HEADER.finditer(text))
     out: dict[str, str] = {}
@@ -316,7 +309,6 @@ def _build_exhaustive_hit(
     file_name: str,
     project_id: Any,
 ) -> dict[str, Any] | None:
-    """Normalize one ``document.read`` source into a fanout-style hit dict."""
     if not isinstance(source, dict):
         return None
     nested = source.get("metadata") if isinstance(source.get("metadata"), dict) else {}

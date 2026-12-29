@@ -17,14 +17,12 @@ class ChatSessionService(BaseService[ChatSession, ChatSessionCreate, ChatSession
 
     @service_boundary("Check Project Access")
     def project_is_accessible(self, project_id: uuid.UUID, user_id: uuid.UUID) -> bool:
-        """Chat session chỉ được tạo/truy cập trong project mà user sở hữu."""
         if self.uow is None:
             return False
         return self.uow.projects.check_read_permission(user_id, project_id)
 
     @service_boundary("Create Chat Session with User")
     def create_with_user(self, payload: ChatSessionCreate, user_id: uuid.UUID) -> ChatSession:
-        """Create chat session with user_id directly."""
         create_data = payload.model_dump()
         create_data["user_id"] = user_id
         return self.repo.create(ChatSessionCreate(**create_data))
@@ -53,7 +51,6 @@ class ChatSessionService(BaseService[ChatSession, ChatSessionCreate, ChatSession
     def update_owned(
         self, session_id: uuid.UUID, user_id: uuid.UUID, payload: ChatSessionUpdate
     ) -> ChatSession:
-        """Cập nhật phiên: tiêu đề và khóa LLM cá nhân (BYOK) được dùng cho phiên."""
         session = self.repo.get(session_id)
         if not session or session.user_id != user_id:
             raise HTTPException(status_code=404, detail="Chat session not found")

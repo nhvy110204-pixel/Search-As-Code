@@ -16,10 +16,6 @@ if TYPE_CHECKING:
     from .user import User
 
 class IngestionTask(AIEntityMixin, Base):
-    """
-    Quản lý vòng đời và trạng thái chi tiết của một tác vụ xử lý tài liệu chạy ngầm (Background Job).
-    Giúp UI cập nhật tiến độ (Progress Bar) theo thời gian thực cho User.
-    """
     __tablename__ = "ingestion_tasks"
 
     document_id: Mapped[uuid.UUID] = mapped_column(
@@ -46,7 +42,7 @@ class IngestionTask(AIEntityMixin, Base):
         nullable=False,
         comment="Trạng thái chi tiết: pending, parsing, summarizing, chunking, embedding, completed, failed"
     )
-    
+
     progress: Mapped[float] = mapped_column(
         Float, 
         default=0.0, 
@@ -54,13 +50,13 @@ class IngestionTask(AIEntityMixin, Base):
         nullable=False,
         comment="Tiến độ xử lý từ 0.0 đến 100.0"
     )
-    
+
     error_message: Mapped[Optional[str]] = mapped_column(
         Text, 
         nullable=True, 
         comment="Lưu vết stack trace ngắn nếu pipeline gặp lỗi"
     )
- 
+
     started_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime, 
         nullable=True,

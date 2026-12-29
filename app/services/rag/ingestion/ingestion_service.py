@@ -33,14 +33,12 @@ from app.shared.enums import IngestionTaskStatus, DocumentStatus
 from app.core.audit import log_audit_event
 
 
-
 class IngestionService:
     def __init__(self, uow_factory: UnitOfWork):
         self.uow_factory = uow_factory
 
     @staticmethod
     def _invalidate_semantic_cache(project_id: UUID) -> None:
-        """Fail-safe semantic-cache invalidation (sync worker context)."""
         try:
             semantic_cache.invalidate_project(str(project_id))
         except Exception as exc:
@@ -62,11 +60,10 @@ class IngestionService:
         mime_type: str,
         description: Optional[str] = None
     ) -> DocumentUploadResponse:
-
         try:
             track_file_size(file_size)
             track_document_size(file_size)
-            
+
             validate_file_size(file_size)
             validate_file_type(file_content, file_name)
 
@@ -94,7 +91,7 @@ class IngestionService:
             compressed_content = compress_data(file_content)
             compressed_size = len(compressed_content)
             compression_ratio = get_compression_ratio(file_size, compressed_size)
-            
+
             storage_size = compressed_size
 
             with self.uow_factory() as uow:  
@@ -112,7 +109,6 @@ class IngestionService:
                 )
 
                 if not is_new:
-
                     track_upload_status("success_cached")
                     return DocumentUploadResponse(
                         document_id=str(document.id),
@@ -130,7 +126,6 @@ class IngestionService:
 
                 uow.commit()
 
-            # Invalidate project files cache
             try:
                 if redis_cache_service.redis:
                     cache_key = f"project:{project_id}:documents_metadata"
@@ -163,7 +158,7 @@ class IngestionService:
                     uow.commit()
 
             track_upload_status("success")
-            
+
             return DocumentUploadResponse(
                 document_id=str(document.id),
                 task_id=str(task.id),
@@ -172,7 +167,6 @@ class IngestionService:
                 status=document.status.value if hasattr(document.status, "value") else document.status,
             )
 
-            
         except Exception as e:
             track_upload_status("failed")
             raise
@@ -184,7 +178,7 @@ class IngestionService:
 
     @service_boundary("Get Ingestion Status")
     def get_ingestion_status(self, task_id: UUID, user_id: UUID) -> IngestionTaskResponse:
-        with self.uow_factory() as uow:  # type: UnitOfWork
+        with self.uow_factory() as uow:
             task = uow.ingestion_tasks.get(task_id)
             if not task or task.user_id != user_id:
                 raise ValueError(f"Task {task_id} not found")
@@ -227,7 +221,6 @@ class IngestionService:
 
     @service_boundary("Stream Project Ingestion Events")
     async def stream_project_ingestion_events(self, project_id: UUID, user_id: UUID):
-        """Streams realtime ingestion events for all active tasks in a project via Redis Pub/Sub."""
         with self.uow_factory() as uow:
             if not uow.projects.check_read_permission(user_id, project_id):
                 yield f": error: unauthorized\n\n"
@@ -313,7 +306,6 @@ class IngestionService:
 
     @service_boundary("Reindex Document")
     def reindex_document(self, document_id: UUID, user_id: UUID) -> ReindexDocumentResponse:
-        """Kích hoạt chạy lại toàn bộ pipeline Ingestion cho một tài liệu."""
         with self.uow_factory() as uow:
             document = uow.documents.get(document_id)
             if not document:
@@ -325,19 +317,16 @@ class IngestionService:
                     detail="You do not have write permission on this project",
                 )
 
-            # Create new ingestion task
             task = uow.ingestion_tasks.create_task(
                 document_id=document.id,
                 project_id=document.project_id,
                 user_id=user_id
             )
             document.status = DocumentStatus.PROCESSING
-            # Clear checkpoint state so the pipeline re-runs every step
-            # instead of resuming from the previous run's DONE markers.
+
             document.pipeline_state = {}
             uow.commit()
 
-            # Invalidate cache
             try:
                 if redis_cache_service.redis:
                     cache_key = f"project:{document.project_id}:documents_metadata"
@@ -370,7 +359,6 @@ class IngestionService:
 
     @service_boundary("Reindex Project")
     def reindex_project(self, project_id: UUID, user_id: UUID) -> ReindexProjectResponse:
-        """Kích hoạt nạp lại toàn bộ tài liệu trong một dự án."""
         with self.uow_factory() as uow:
             if not uow.projects.check_write_permission(user_id, project_id):
                 raise HTTPException(
@@ -392,8 +380,7 @@ class IngestionService:
                     user_id=user_id
                 )
                 doc.status = DocumentStatus.PROCESSING
-                # Clear checkpoint state so the pipeline re-runs every step
-                # instead of resuming from the previous run's DONE markers.
+
                 doc.pipeline_state = {}
                 task_ids.append(str(task.id))
                 ingest_document.delay(str(task.id), str(doc.id), str(project_id))
@@ -425,7 +412,6 @@ class IngestionService:
 
     @service_boundary("Get Project Ingestion Stats")
     def get_project_stats(self, project_id: UUID, user_id: UUID) -> ProjectIngestionStatsResponse:
-        """Lấy tổng hợp chỉ số tri thức & trạng thái RAG của một Project."""
         with self.uow_factory() as uow:
             if not uow.projects.check_read_permission(user_id, project_id):
                 raise HTTPException(
@@ -446,4 +432,3 @@ class IngestionService:
                 status_breakdown=stats["status_breakdown"],
                 last_synced_at=stats["last_synced_at"]
             )
-

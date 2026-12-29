@@ -1,17 +1,3 @@
-"""In-process registry of resumable chat-stream attachments.
-
-A public ``stream_events`` call pumps the inner generator into this
-attachment's bounded SSE buffer in a background task. The HTTP consumer
-reads from the buffer; if it disconnects, the producer keeps running
-(detached) until it finishes or a grace watchdog cancels it when nobody
-reattaches. A reconnect with the same ``client_request_id`` looks the
-attachment up by run id and replays from its event cursor.
-
-Scope limit: this registry is the same-process fast path only. Every
-pumped event is also journaled durably (``chat_stream_events``), so a
-resume landing on another worker — or after a restart — falls back to
-journal replay/polling in ``ChatStreamService`` instead of failing.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -21,8 +7,6 @@ from dataclasses import dataclass, field
 
 @dataclass
 class StreamAttachment:
-    """One pumped chat stream: buffered SSE events plus producer state."""
-
     run_id: str
     assistant_message_id: str
     user_id: str
@@ -38,13 +22,6 @@ class StreamAttachment:
 
 
 class StreamRegistry:
-    """Run-id keyed attachment store for same-process SSE resume.
-
-    No ``@service_boundary`` by design: in-process plumbing whose owning
-    boundaries are ``ChatStreamService.prepare_stream``/``stream_events``
-    (mirrors ``StreamBus``).
-    """
-
     def __init__(self) -> None:
         self._by_run_id: dict[str, StreamAttachment] = {}
 
@@ -71,8 +48,6 @@ def get_stream_registry() -> StreamRegistry:
 
 
 async def never_disconnected() -> bool:
-    """Producer-side disconnect probe: detachment is handled by the pump,
-    never by cancelling the underlying run."""
     return False
 
 

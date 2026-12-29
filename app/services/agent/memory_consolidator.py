@@ -1,15 +1,3 @@
-"""MemoryConsolidatorService (M1): turn a finished run into ADD/UPDATE/DELETE
-operations over L2/L3 ``UserMemory`` rows instead of append-only inserts.
-
-Flow: recall top-K candidates (ownership+project scoped) -> LLM proposes a
-JSON ops batch -> the whole batch is validated *before* anything is applied
-(content bounds, target ownership via repository query, update+delete
-conflicts) -> vectors for adds/updates are upserted first (failure aborts
-with no DB writes and cleans up partial ups) -> ops are applied in one
-UnitOfWork transaction (updates/deletes deactivate the old row, keeping the
-audit trail) -> stale vectors are deleted after the commit, with a resync
-fallback. Explicit ``UserPreference`` rows are never touched here.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -43,12 +31,10 @@ _MAX_CONTENT_CHARS = 500
 
 
 class BatchRejected(ValueError):
-    """The LLM-proposed ops batch failed validation; nothing was applied."""
+    pass
 
 
 def parse_ops(raw_text: str) -> list[dict]:
-    """Tolerant JSON extraction: fenced blocks, prose around the payload,
-    a bare list of strings (legacy extractor format) or single-op objects."""
     text = (raw_text or "").strip()
     cleaned = (
         text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -128,7 +114,6 @@ def validate_ops(
     *,
     project_id=None,
 ) -> list[MemoryConsolidationOpDTO]:
-    """Validate the whole batch up front; any hard violation rejects it all."""
     ops: list[MemoryConsolidationOpDTO] = []
     seen_targets: dict[str, str] = {}
     seen_add_hashes: set[str] = set()
@@ -173,10 +158,10 @@ def validate_ops(
                     memory_type=_parse_type(raw.get("memory_type")) if raw.get("memory_type") else None,
                 )
             )
-        else:  # ADD
+        else:
             content_hash = memory_content_hash(content)
             if content_hash in seen_add_hashes:
-                continue  # in-batch duplicate: keep the first only
+                continue
             seen_add_hashes.add(content_hash)
             ops.append(
                 MemoryConsolidationOpDTO(
@@ -203,10 +188,6 @@ def _require_target(raw: dict, owned_ids: set[str]) -> str:
     return target_str
 
 
-# ---------------------------------------------------------------------------
-# Sync DB helpers
-# ---------------------------------------------------------------------------
-
 def _owned_target_ids(session: Session, user_id, project_id, target_ids: list[str]) -> set[str]:
     if not target_ids:
         return set()
@@ -224,12 +205,10 @@ def _owned_target_ids(session: Session, user_id, project_id, target_ids: list[st
 
 
 def _apply_ops_sync(session: Session, job: dict) -> dict:
-    """Apply validated ops in one UnitOfWork. ``job`` carries plain data and
-    pre-generated ids/vectors' embedding ids (no LLM/Qdrant calls here)."""
     user_id = uuid.UUID(job["user_id"])
     project_id = uuid.UUID(job["project_id"]) if job.get("project_id") else None
-    stale: list[dict] = []  # {memory_id, embedding_id} vectors to delete post-commit
-    cleanup_embedding_ids: list[str] = []  # upserted vectors for skipped adds
+    stale: list[dict] = []
+    cleanup_embedding_ids: list[str] = []
     counts = {"added": 0, "updated": 0, "deleted": 0, "skipped_duplicates": 0}
 
     with UnitOfWork(session) as uow:
@@ -295,7 +274,7 @@ def _apply_ops_sync(session: Session, job: dict) -> dict:
                     )
                 )
                 counts["updated"] += 1
-            else:  # DELETE
+            else:
                 target_id = uuid.UUID(prepared["target_id"])
                 row = repo.get_owned(target_id, user_id)
                 if row is None:
@@ -314,8 +293,6 @@ _SYSTEM_PROMPT = (
 
 
 class MemoryConsolidatorService:
-    """Tier 5 service: LLM-proposed, batch-validated memory maintenance."""
-
     @service_boundary("memory.consolidate")
     async def consolidate(
         self,
@@ -392,8 +369,6 @@ class MemoryConsolidatorService:
         if not ops:
             return {"status": "no_ops", "added": 0, "updated": 0, "deleted": 0}
 
-        # Embed first, upsert vectors, and only then touch Postgres: a vector
-        # failure aborts the batch with zero DB writes.
         write_ops = [o for o in ops if o.op != MemoryOperation.DELETE]
         vectors: list[list[float]] = []
         if write_ops:

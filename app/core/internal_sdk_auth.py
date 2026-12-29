@@ -23,13 +23,6 @@ class SDKTaskContext:
 
 
 def _sdk_secret() -> str | None:
-    """Internal SDK signing secret.
-
-    Production requires the dedicated ``INTERNAL_SDK_TOKEN_SECRET`` (enforced
-    by settings validation). Outside production we fall back to the JWT
-    secret so the local sandbox subprocess can use the HTTP SDK client
-    without extra configuration.
-    """
     if settings.INTERNAL_SDK_TOKEN_SECRET:
         return settings.INTERNAL_SDK_TOKEN_SECRET
     if settings.APP_ENV == "prod":

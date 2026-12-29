@@ -1,32 +1,3 @@
-"""Pending user interactions for a running turn (plan review / ask_user).
-
-A turn that needs the user pauses *in place*: the SSE connection stays
-open, the run keeps its state, and the answer arrives on a separate HTTP
-call that resolves the pending interaction. Nothing is re-run and no new
-message is created - the same turn continues where it stopped.
-
-The broker keeps the pending interaction reachable from both sides:
-
-- Redis holds the request and the answer, so the answering request may
-  land on another worker than the running turn (the waiting turn polls
-  Redis for the answer key);
-- an in-process ``asyncio.Event`` is the fast path (same worker: the
-  answer wakes the waiter immediately, no polling latency).
-
-Redis is optional: without it the broker degrades to the in-process path,
-which only works when the answer hits the same worker. That limitation is
-deliberate and documented - the durable "resume after restart" path is a
-separate slice (it needs a checkpoint table, see
-``docs/plans/SPEED_ACCURACY_PLAN.md`` Lát J).
-
-Reference patterns (read before changing):
-- DeepTutor ``deeptutor/tools/ask_user.py``: the tool packages the
-  questions and the pipeline interprets the result as "pause this same
-  turn until the user answers".
-- deepseek-harness ``packages/interaction/user-questions``: the question
-  call waits with a timeout and resolves with a settled answer.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -41,32 +12,22 @@ from app.services.core.redis_service import redis_cache_service
 
 logger = logging.getLogger(__name__)
 
-#: Redis key prefixes (namespaced per interaction id).
+
 _REQUEST_KEY = "ragflash:interaction:{interaction_id}:request"
 _ANSWER_KEY = "ragflash:interaction:{interaction_id}:answer"
 
-#: How often the waiting turn checks Redis for an answer written by
-#: another worker. Small enough to feel instant, large enough to not
-#: hammer Redis on a long wait.
+
 _POLL_INTERVAL_S = 0.2
 
-#: Upper bound of per-run answered-question records kept for duplicate
-#: detection (oldest run evicted first; a run only needs its record while
-#: it is still alive, which is minutes, not the process lifetime).
+
 _MAX_ANSWERED_RUNS = 512
 
 
 def _normalize_question(question: str) -> str:
-    """Canonical form for duplicate detection: case/whitespace-insensitive."""
     return " ".join(str(question or "").strip().lower().split())
 
 
 def _normalize_questions(questions: Any) -> tuple[dict[str, Any], ...]:
-    """Canonical question batch: each item ``{question, options, context}``.
-
-    Mirrors the harness/DeepTutor batch shape (several questions asked in
-    one pause, answered together). Items may be dicts or plain strings.
-    """
     normalized: list[dict[str, Any]] = []
     for item in questions or ():
         if isinstance(item, dict):
@@ -85,13 +46,6 @@ def _normalize_questions(questions: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _normalize_options(options: Any) -> tuple[dict[str, str], ...]:
-    """Canonical option shape: ``{"label": ..., "description": ...}``.
-
-    Mirrors the harness ``AskUserQuestionOption`` (and DeepTutor's v3 card):
-    a suggestion is a label plus optional context the UI shows under it.
-    Plain strings (older callers, the plan gate's approve/reject) become
-    label-only options.
-    """
     normalized: list[dict[str, str]] = []
     for item in options or ():
         if isinstance(item, dict):
@@ -106,8 +60,6 @@ def _normalize_options(options: Any) -> tuple[dict[str, str], ...]:
 
 
 class InteractionKind:
-    """Kinds of pending interaction the broker can carry."""
-
     PLAN_REVIEW = "plan_review"
     QUESTION = "question"
     SANDBOX_APPROVAL = "sandbox_approval"
@@ -115,8 +67,6 @@ class InteractionKind:
 
 @dataclass(frozen=True)
 class InteractionRequest:
-    """One pending question addressed to the user."""
-
     id: str
     kind: str
     run_id: str
@@ -125,16 +75,13 @@ class InteractionRequest:
     question: str
     options: tuple[dict[str, str], ...] = ()
     plan_content: str = ""
-    #: Full question batch (single-question asks normalize to one entry).
+
     questions: tuple[dict[str, Any], ...] = ()
-    #: Epoch seconds when the wait expires (0 = unknown); drives the
-    #: client's countdown, mirroring the harness timed-ask surface.
+
     expires_at: float = 0.0
     created_at: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
-        # Frozen dataclass: normalize via object.__setattr__ so every
-        # construction path (create/from_dict/direct) shares one shape.
         object.__setattr__(self, "options", _normalize_options(self.options))
         questions = _normalize_questions(self.questions)
         if not questions and self.question:
@@ -188,8 +135,6 @@ class InteractionRequest:
 
 @dataclass(frozen=True)
 class InteractionAnswer:
-    """The user's answer to one pending interaction."""
-
     answer: str = ""
     decision: str | None = None
     answered_by: str | None = None
@@ -215,45 +160,24 @@ class InteractionAnswer:
 
 @dataclass
 class _Pending:
-    """In-process state of one pending interaction."""
-
     request: InteractionRequest
     answered: asyncio.Event = field(default_factory=asyncio.Event)
     answer: InteractionAnswer | None = None
 
 
 class InteractionBroker:
-    """Registry of pending interactions with a Redis-backed answer handoff.
-
-    No ``@service_boundary`` by design: in-process plumbing whose owning
-    boundaries are the agent runtime (which pauses) and the chat
-    controller (which answers), mirroring ``StreamRegistry``.
-    """
-
     def __init__(self) -> None:
         self._pending: dict[str, _Pending] = {}
-        # run_id -> {normalized question: answer}. A model that re-asks the
-        # exact question it already got answered must not reopen the panel
-        # (observed live: gpt-4o-mini re-asked the same question turn after
-        # turn, trapping the user in an answer loop).
+
         self._answered_questions: dict[str, dict[str, str]] = {}
 
-    # -- duplicate-question guard -------------------------------------------
     def find_answered_question(self, run_id: str, question: str) -> str | None:
-        """The earlier answer when this run already asked ``question``."""
         per_run = self._answered_questions.get(str(run_id or ""))
         if not per_run:
             return None
         return per_run.get(_normalize_question(question))
 
     def last_answered_question(self, run_id: str) -> tuple[str, str] | None:
-        """Most recent ``(normalized question, answer)`` of this run.
-
-        The live loop showed models re-ask with *reworded* text, so exact
-        matching alone does not stop the loop. Production policy therefore
-        allows at most one answered question per run: a second ask (any
-        wording) returns the first answer instead of reopening the panel.
-        """
         per_run = self._answered_questions.get(str(run_id or ""))
         if not per_run:
             return None
@@ -261,7 +185,6 @@ class InteractionBroker:
         return question, answer
 
     def record_answered_question(self, run_id: str, question: str, answer: str) -> None:
-        """Remember one answered question for duplicate detection."""
         run_key = str(run_id or "")
         normalized = _normalize_question(question)
         if not run_key or not normalized:
@@ -274,7 +197,6 @@ class InteractionBroker:
             self._answered_questions[run_key] = per_run
         per_run[normalized] = str(answer or "")
 
-    # -- creation ------------------------------------------------------------
     def create(
         self,
         *,
@@ -311,7 +233,7 @@ class InteractionBroker:
             expires_at=time.time() + max(1, int(ttl_s)),
         )
         self._pending[request.id] = _Pending(request=request)
-        # Redis rejects a zero TTL; the wait itself keeps its own timeout.
+
         self._write_request(request, max(1, int(ttl_s)))
         logger.info(
             "Interaction opened kind=%s interaction_id=%s run_id=%s",
@@ -338,9 +260,7 @@ class InteractionBroker:
                 exc_info=True,
             )
 
-    # -- reading -------------------------------------------------------------
     def get(self, interaction_id: str) -> InteractionRequest | None:
-        """The pending request, from memory or from Redis (other worker)."""
         pending = self._pending.get(interaction_id)
         if pending is not None:
             return pending.request
@@ -366,17 +286,11 @@ class InteractionBroker:
             logger.warning("Could not read interaction key %s", key, exc_info=True)
             return None
 
-    # -- answering -----------------------------------------------------------
     def answer(
         self,
         interaction_id: str,
         answer: InteractionAnswer,
     ) -> bool:
-        """Deliver an answer to the waiting turn.
-
-        The first answer wins: a second submit for the same interaction is
-        rejected so a double click cannot change the outcome of a run.
-        """
         pending = self._pending.get(interaction_id)
         if pending is not None:
             if pending.answer is not None:
@@ -387,7 +301,7 @@ class InteractionBroker:
                 self.record_answered_question(
                     pending.request.run_id, pending.request.question, answer.answer
                 )
-        # Redis is written first: a waiter in another worker polls this key.
+
         redis = redis_cache_service.redis
         if redis is not None:
             try:
@@ -398,7 +312,6 @@ class InteractionBroker:
                     nx=True,
                 )
                 if not stored and pending is None:
-                    # Another worker already settled this interaction.
                     return False
             except Exception:
                 logger.warning(
@@ -413,19 +326,12 @@ class InteractionBroker:
         )
         return True
 
-    # -- waiting -------------------------------------------------------------
     async def wait(
         self,
         request: InteractionRequest,
         timeout_s: float,
         is_cancelled: Any = None,
     ) -> InteractionAnswer | None:
-        """Wait for the answer; ``None`` when the wait times out.
-
-        ``is_cancelled`` (optional) is the turn's cancellation probe: a
-        user stop / client disconnect / budget trip ends the wait early
-        instead of holding a dead turn open until the timeout.
-        """
         pending = self._pending.get(request.id)
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
@@ -461,7 +367,6 @@ class InteractionBroker:
             await asyncio.sleep(_POLL_INTERVAL_S)
 
     def release(self, interaction_id: str) -> None:
-        """Drop the in-process state of a settled interaction."""
         self._pending.pop(interaction_id, None)
 
 
@@ -476,12 +381,6 @@ def get_interaction_broker() -> InteractionBroker:
 
 
 def pause_turn_deadline(cancellation: Any) -> None:
-    """Freeze the turn's total deadline while it waits for the user.
-
-    Guarded (``getattr``): any cancellation controller that does not
-    implement the pause (a test double, the planner batch path) is left
-    untouched — the wait then obeys the run's normal deadline.
-    """
     pauser = getattr(cancellation, "pause_deadline", None)
     if callable(pauser):
         try:
@@ -491,7 +390,6 @@ def pause_turn_deadline(cancellation: Any) -> None:
 
 
 def resume_turn_deadline(cancellation: Any) -> None:
-    """Undo :func:`pause_turn_deadline` (guarded the same way)."""
     resumer = getattr(cancellation, "resume_deadline", None)
     if callable(resumer):
         try:

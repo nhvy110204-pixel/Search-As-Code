@@ -38,12 +38,6 @@ class MemoryEventRepository(BaseRepository[MemoryEvent, MemoryEventCreateDTO, Me
         days: int = 7,
         limit: int = 20,
     ) -> list[MemoryEvent]:
-        """Newest-first stamps in the window.
-
-        Scope: rows for this project plus global rows (``project_id IS NULL``,
-        e.g. preference stamps) so global activity stays visible from any
-        project. With no project context only global rows are returned.
-        """
         cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(days)))
         stmt = select(MemoryEvent).where(
             MemoryEvent.user_id == user_id,

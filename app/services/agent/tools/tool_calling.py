@@ -1,36 +1,3 @@
-"""Reasoner tool-calling turn (T2): native tool-calling with JSON fallback.
-
-The gateway now carries native tool definitions end to end:
-``PreparedLLMCall.tools`` holds the neutral OpenAI function schemas
-(``ToolDefinition.openai_schema()``), ``prepare_call``/``prepare_gateway_call``
-accept ``tools=``, and every adapter translates per provider and emits
-*completed* tool calls (aggregated fragments, attached to the finishing
-stream chunk) in the normalized ``{index, id, name, arguments}`` shape
-consumed by ``_native_actions`` below.
-
-This turn prefers those native calls when present and executes *every*
-parseable call of the turn: mounted calls go through
-``AgentToolRegistry.execute_batch`` (results committed in call order,
-one ``ToolMessage`` per call), a non-mounted call becomes a stub error
-for that call only, and ``sandbox.exec`` is an exclusive barrier — the
-first valid sandbox call is handed to the sandbox loop via
-``_pending_code`` exactly as before and later calls are stubbed skipped.
-When a provider emits no native call (weak models, unsupported routes),
-it falls back to the JSON-action protocol: the model replies with one
-JSON action ``{"tool": "<mounted name>", "args": {...}}`` (or
-``{"done": true}``); only then do (reduced) schemas stay in the prompt,
-because there is no ``tools=`` channel to carry them. Providers without
-the capability simply stay on the JSON protocol / sandbox mode — no
-platform-key switching ever happens (§11.1).
-
-``_pending_code`` decision: the fake completion-signal pending code is
-dropped for the native/multi-call path (results travel as ToolMessages
-in state now). It is kept for the legacy JSON-fallback pure-tool path,
-because the runtime loop still needs ``_pending_code`` to run a sandbox
-turn and continue searching there; the sandbox.exec branch itself is
-unchanged (real code -> pending code -> executor step).
-"""
-
 from __future__ import annotations
 
 import inspect
@@ -54,7 +21,6 @@ _warned_routes: set[str] = set()
 
 
 def gateway_supports_native_tool_calling(gateway: Any, prepared: Any = None) -> bool:
-    """True only if the gateway can *send* tool definitions (not just read)."""
     complete_sig = inspect.signature(getattr(gateway, "complete", object))
     if "tools" in complete_sig.parameters:
         return True
@@ -73,7 +39,6 @@ def _warn_once(gateway: Any, prepared: Any) -> None:
 
 
 def parse_json_action(text: str) -> dict[str, Any] | None:
-    """Parse one ``{"tool": ..., "args": {...}}`` / ``{"done": true}`` action."""
     cleaned = (text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned)
     match = re.search(r"\{.*\}", cleaned, re.DOTALL)
@@ -107,15 +72,6 @@ def _resolve_with_tools(
     caller: str,
     schemas: list[dict[str, Any]],
 ) -> tuple[Any, Any]:
-    """Resolve ``(gateway, prepared)`` carrying the mounted tool schemas.
-
-    Preferred path: the resolver accepts ``tools=`` (the real
-    ``prepare_gateway_call`` does). Legacy/fake resolvers with the old
-    two-argument signature keep working: they are called unchanged and
-    the schemas are attached to the returned prepared object best-effort
-    (dataclass ``replace`` when it has a ``tools`` field, else setattr).
-    The gateway re-applies its capability gate per route regardless.
-    """
     try:
         params = inspect.signature(resolver).parameters
     except (TypeError, ValueError):
@@ -139,20 +95,11 @@ def _resolve_with_tools(
 
 
 def _canonical_tool_name(registry: AgentToolRegistry, name: str) -> str:
-    """Map a provider wire name (``retrieval_fanout``) back to the canonical
-    catalog name (``retrieval.fanout``); unknown names pass through."""
     definition = registry.get(name) if registry is not None else None
     return definition.name if definition is not None else name
 
 
 def _native_actions(tool_calls: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
-    """Every parseable native call of this turn, in provider call order.
-
-    Each action keeps the provider ``id`` as ``tool_call_id`` so its
-    result can travel back as a proper ToolMessage. Ordering follows the
-    adapters' stream ``index`` when present (stable for equal/missing
-    indexes); unparseable JSON argument strings skip only that call.
-    """
     calls = [call for call in (tool_calls or ()) if isinstance(call, dict)]
 
     def _index_key(call: dict[str, Any]) -> tuple[int, int]:
@@ -165,9 +112,7 @@ def _native_actions(tool_calls: tuple[dict[str, Any], ...]) -> list[dict[str, An
     actions: list[dict[str, Any]] = []
     for call in sorted(calls, key=_index_key):
         name = call.get("name")
-        # Adapters emit the normalized "arguments" key (JSON string, or a
-        # {"_raw": ...} dict when the provider JSON was unparseable — that
-        # dict flows through as args so registry validation reports it).
+
         raw_args = call.get("arguments")
         if raw_args is None:
             raw_args = call.get("args")
@@ -189,7 +134,6 @@ def _native_actions(tool_calls: tuple[dict[str, Any], ...]) -> list[dict[str, An
 
 
 def _native_action(tool_calls: tuple[dict[str, Any], ...]) -> dict[str, Any] | None:
-    """Legacy single-action view: the first parseable native call."""
     actions = _native_actions(tool_calls)
     return actions[0] if actions else None
 
@@ -220,10 +164,7 @@ def _make_tool_message(
         content=_result_message_text(canonical_name, result),
         tool_call_id=str(tool_call_id),
         name=wire_name,
-        # Replay metadata (Lát E): a native turn returns ToolMessages only
-        # (existing contract), so the call's args/native flag ride along
-        # for the next turn to rebuild the assistant tool_calls half of
-        # the pair. Adapters ignore ToolMessage additional_kwargs.
+
         additional_kwargs={
             "tool_call_args": action.get("args") or {},
             "native_tool_call": bool(native),
@@ -232,7 +173,6 @@ def _make_tool_message(
 
 
 def _call_ids_of(message: AIMessage) -> list[str]:
-    """Provider call ids carried by an AIMessage (LangChain or wire form)."""
     calls = getattr(message, "tool_calls", None) or (
         getattr(message, "additional_kwargs", None) or {}
     ).get("tool_calls")
@@ -248,21 +188,6 @@ def _call_ids_of(message: AIMessage) -> list[str]:
 
 
 def _replayable_tool_pairs(state: dict[str, Any]) -> list[Any]:
-    """Native tool-call/tool-result pairs already present in state messages.
-
-    Lát E replay: a multi-turn native loop must resend each completed
-    ``AIMessage(tool_calls)`` immediately followed by its ``ToolMessage``
-    results so adapters can ship the pair to the provider. Only complete,
-    correctly ordered groups are replayed (every tool result after its
-    assistant call, no dangling calls); plain-text messages are skipped,
-    keeping the working-memory Human the only text of the old shape.
-
-    Our own native turns return ToolMessages only, so an orphan group of
-    native-marked ToolMessages (``native_tool_call`` metadata stored by
-    ``_make_tool_message``) gets its assistant ``tool_calls`` half rebuilt
-    from the stored name/args/id. JSON-fallback ToolMessages are marked
-    non-native and never replayed, preserving that path exactly.
-    """
     replay: list[Any] = []
     pending_ai: AIMessage | None = None
     pending_ids: list[str] = []
@@ -291,7 +216,7 @@ def _replayable_tool_pairs(state: dict[str, Any]) -> list[Any]:
 
     def flush_pending() -> None:
         nonlocal pending_ai, pending_ids, pending_results
-        # Strict pairing: a group ships only when every call was answered.
+
         if pending_ai is not None and pending_results and not pending_ids:
             replay.append(pending_ai)
             replay.extend(pending_results)
@@ -307,9 +232,6 @@ def _replayable_tool_pairs(state: dict[str, Any]) -> list[Any]:
                 flush_pending()
                 pending_ai, pending_ids, pending_results = msg, list(call_ids), []
             else:
-                # Plain-text assistant message: not replayed; it closes
-                # any open native group (its results, if any ever arrive,
-                # then replay as a rebuilt orphan group instead).
                 flush_pending()
                 flush_orphans()
                 pending_ai, pending_ids, pending_results = None, [], []
@@ -325,12 +247,10 @@ def _replayable_tool_pairs(state: dict[str, Any]) -> list[Any]:
                 flush_pending()
                 orphan_results.append(msg)
             else:
-                # Unmatched result without native metadata: invalid order,
-                # never replayed.
                 flush_pending()
                 flush_orphans()
             continue
-        # Human/other messages are not replayed.
+
         flush_pending()
         flush_orphans()
     flush_pending()
@@ -351,22 +271,6 @@ def project_tool_history(
     registry: AgentToolRegistry | None = None,
     native_supported: bool = True,
 ) -> list[Any]:
-    """Project persisted history entries into LangChain messages (MVP).
-
-    Assistant entries carrying ``tool_records`` (written at turn end by the
-    free loop, see ``AgentLoopRunner._run_free_loop``) are rebuilt as an
-    ``AIMessage`` with ``tool_calls`` immediately followed by one
-    ``ToolMessage`` per record — but only when the current route supports
-    native tool-calling. On routes without native tools the tool half is
-    dropped entirely (the assistant text itself still projects), because
-    providers there cannot consume tool-call/tool-result pairs; this
-    mirrors the JSON-fallback path, which never replays pairs either.
-    Entries without records project exactly as plain role/content pairs.
-    Entries flagged ``_interrupted`` (the nearest FAILED/CANCELLED
-    assistant anchor attached by the preparer for chat turns) project
-    exactly like ordinary entries: their stored partial text and any
-    stored tool pairs are replayed as-is, and no tool is ever re-run.
-    """
     projected: list[Any] = []
     for entry in history or []:
         if not isinstance(entry, dict):
@@ -408,8 +312,7 @@ def project_tool_history(
                 )
                 tool_messages.append(
                     ToolMessage(
-                        # Mirrors the 4000-char storage cap
-                        # (_TOOL_RECORD_RESULT_MAX_CHARS in loop.py).
+
                         content=str(record.get("result_summary") or "")[:4000],
                         tool_call_id=call_id,
                         name=wire,
@@ -455,13 +358,6 @@ async def run_tool_calling_turn(
     gateway_resolver: Any = None,
     emit: Any = None,
 ) -> dict[str, Any]:
-    """One reasoner turn in tool-calling mode (flag-gated by the host).
-
-    ``emit`` (optional) is the host's ``(event_type, payload)`` publishing
-    hook (the run's StreamBus). It travels to the handlers through
-    ``ToolContext.extras["emit_event"]`` so a model-callable tool can open a
-    public event (``ask.user`` pausing the turn for a user question).
-    """
     system_message = None
     for msg in state.get("messages", []) or []:
         if isinstance(msg, SystemMessage):
@@ -485,7 +381,7 @@ async def run_tool_calling_turn(
         facet_pipeline_enabled=get_runtime_bool("AGENT_FACET_PIPELINE_ENABLED", False),
         agent_tools_enabled=True,
         interaction_enabled=bool(getattr(settings, "AGENT_ASK_USER_ENABLED", True)),
-        # Slice H: user-disabled tools leave the model-visible surface.
+
         disabled_tools=frozenset(str(n) for n in (state.get("disabled_tools") or [])),
         **readiness_flags(),
     )
@@ -507,8 +403,6 @@ async def run_tool_calling_turn(
         _warn_once(gateway, prepared)
     hints_text = registry.prompt_hints_text(mounted)
     if native_supported:
-        # Schemas travel only through the gateway `tools=` channel; the
-        # prompt keeps hints + canonical names + the wire-name note.
         instruction = (
             "\n\nTool-calling mode: call mounted tools through the native tool-calling channel; "
             "do not write JSON actions or code fences for tool calls.\n"
@@ -520,8 +414,6 @@ async def run_tool_calling_turn(
             f"Mounted tool names: {mounted}"
         )
     else:
-        # Legacy/fake gateways cannot carry `tools=`; the JSON fallback
-        # still needs the (reduced) schemas inline to be usable at all.
         instruction = (
             "\n\nTool-calling mode: reply with ONLY one JSON action object, no prose, no code fences.\n"
             'Use {"tool": "<name>", "args": {...}} to call exactly one mounted tool, '
@@ -532,12 +424,7 @@ async def run_tool_calling_turn(
             "JSON actions may use either those wire names or the canonical dotted names below — both are accepted.\n"
             f"Mounted tool names: {mounted}"
         )
-    # Lát E: replay completed native tool-call/tool-result pairs from
-    # state between the system prompt and this turn's Human instruction
-    # (empty unless a previous native turn left a valid pair behind).
-    # Gemini requires every model function_call turn to follow a user turn
-    # or a function_response turn, so whenever replay pairs exist we seed
-    # an initial HumanMessage (the user's directive) before the first pair.
+
     replay_pairs = _replayable_tool_pairs(state)
     if replay_pairs:
         seed_user = str(state.get("directive") or "").strip() or "Tiếp tục xử lý yêu cầu từ tài liệu."
@@ -596,14 +483,9 @@ async def run_tool_calling_turn(
     )
     ctx.turn_number = int(state.get("current_turn", 0) or 0) + 1
     if emit is not None:
-        # Host-side hook for tools that must open a public event (ask.user).
-        # Never taken from model args or from serialized state.
         ctx.extras["emit_event"] = emit
 
     async def _run_segment(indices: list[int]) -> dict[int, ToolResult]:
-        """Execute mounted non-sandbox calls of ``indices`` via the batch
-        scheduler (committed in call order); unmounted / empty-sandbox
-        calls in the segment become per-call stub errors."""
         results: dict[int, ToolResult] = {}
         to_run: list[int] = []
         for idx in indices:
@@ -639,9 +521,6 @@ async def run_tool_calling_turn(
                 results[idx] = batch_result
         return results
 
-    # sandbox.exec is an exclusive barrier: the first mounted call with
-    # real code is handed to the sandbox loop via _pending_code (legacy
-    # branch preserved); calls before it run now, calls after it stub.
     sandbox_idx: int | None = None
     sandbox_code = ""
     for position, act in enumerate(actions):
@@ -710,9 +589,7 @@ async def run_tool_calling_turn(
         act["canonical"] in mounted_set and act["canonical"] != "sandbox.exec"
         for act in actions
     )
-    # Native path: no fake completion-signal pending code (ToolMessages
-    # carry the results). Legacy JSON fallback keeps it — the runtime
-    # loop needs _pending_code to run a sandbox turn and continue there.
+
     pending_code: str | None = None
     if not is_native and executed_any:
         pending_code = (

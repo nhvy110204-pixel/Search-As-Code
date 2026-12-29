@@ -1,11 +1,3 @@
-"""Định nghĩa các gói tài khoản và hạn mức sử dụng miễn phí.
-
-Gói "pro" dùng chung các giá trị mặc định của hệ thống (nhóm Chat/Budget trong
-`settings`) nên hành vi hiện tại của người dùng trả phí không thay đổi. Gói
-"free" siết hạn mức để bảo vệ chi phí nền tảng, còn "enterprise" nới rộng.
-Mọi giá trị đều có thể ghi đè bằng biến môi trường.
-"""
-
 from dataclasses import dataclass
 
 from app.config.settings import settings
@@ -16,8 +8,6 @@ GB = 1024 * 1024 * 1024
 
 @dataclass(frozen=True)
 class PlanLimits:
-    """Hạn mức áp dụng cho một gói tài khoản."""
-
     id: str
     label: str
     storage_bytes: int
@@ -46,7 +36,6 @@ class PlanLimits:
         return self.daily_messages <= 0
 
     def message_limit(self, uses_user_key: bool) -> int:
-        """Hạn mức tin nhắn/ngày: người dùng có khóa riêng được hạn mức cao hơn."""
         if uses_user_key:
             return self.daily_messages_byok
         return self.daily_messages
@@ -104,7 +93,6 @@ DEFAULT_PLAN_ID = UserPlan.FREE.value
 
 
 def get_plan(plan_id: str | None) -> PlanLimits:
-    """Trả về hạn mức của gói tài khoản; gói không hợp lệ rơi về gói miễn phí."""
     if not plan_id:
         return PLANS[DEFAULT_PLAN_ID]
     return PLANS.get(str(plan_id).lower(), PLANS[DEFAULT_PLAN_ID])

@@ -17,7 +17,7 @@ def count_tokens_batch(texts: List[str], model_name: str = "gpt-4o-mini") -> int
         encoding = tiktoken.encoding_for_model(model_name)
     except KeyError:
         encoding = tiktoken.get_encoding("cl100k_base")
-    
+
     total_tokens = 0
     for text in texts:
         if text and text.strip():
@@ -25,7 +25,6 @@ def count_tokens_batch(texts: List[str], model_name: str = "gpt-4o-mini") -> int
     return total_tokens
 
 def get_embedding_cost(tokens: int, model_name: str = "text-embedding-3-small") -> float:
-    # Pricing per token TODO: feature to add pricing from database 
     pricing = {
         "text-embedding-3-small": 0.020 / 1_000_000,
         "text-embedding-3-large": 0.130 / 1_000_000,

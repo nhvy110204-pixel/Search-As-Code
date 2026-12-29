@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 def _count_sdk_operations(session, task_id: Any, turn_number: int) -> int:
-    """Count the SDK operations logged for a turn (runs in a worker thread)."""
     query = select(func.count(SDKOperation.id)).where(
         SDKOperation.task_id == task_id,
         SDKOperation.turn_number == turn_number
@@ -30,24 +29,17 @@ def _count_sdk_operations(session, task_id: Any, turn_number: int) -> int:
     return session.scalar(query) or 0
 
 async def executor_node(state: AgentState) -> dict:
-    """
-    Node ACT: AST-validate rồi execute model-generated code trong sandbox.
-    Build compact TurnSummary để REASONER dùng làm working memory.
-    """
     code = state.get("_pending_code", "") or ""
     if not code:
-        # Reasoner did not generate code, meaning it wants to finish.
-        # Pass through without incrementing current_turn.
         return {
             "is_complete": True,
             "execution_status": "not_executed",
             "_pending_code": None
         }
-        
+
     turn_num = state.get("current_turn", 0) + 1
     state_dir = Path(state["state_dir"])
 
-    # AST validation trước khi chạm tới subprocess
     validation_started = time.perf_counter()
     try:
         validation_errors = validate_code(code)
@@ -98,7 +90,6 @@ async def executor_node(state: AgentState) -> dict:
             "_pending_code": None,
         }
 
-    # Execute trong sandbox
     executor_kwargs = {
         "task_id": state["task_id"],
         "state_dir": state_dir,
@@ -108,7 +99,7 @@ async def executor_node(state: AgentState) -> dict:
     if state.get("user_id"):
         executor_kwargs["user_id"] = state["user_id"]
     executor = SandboxExecutor(**executor_kwargs)
-    # Run execution with turn_number propagated
+
     execution_started = time.perf_counter()
     try:
         result = await executor.execute(code, timeout=120, turn_number=turn_num)
@@ -146,9 +137,6 @@ async def executor_node(state: AgentState) -> dict:
             execution_status = "completed"
             safe_stderr = result.stderr
 
-        # Query the database to get actual SDK call count logged during execution
-        # Phase 0.5: the count query runs in a worker thread with its own session
-        # so the event loop is not blocked by the telemetry read.
         import sys
         from app.config.settings import settings
         if "pytest" in sys.modules or settings.APP_ENV == "test" or os.environ.get("APP_ENV") == "test":
@@ -168,7 +156,6 @@ async def executor_node(state: AgentState) -> dict:
                     raise
                 sdk_calls_count = 0
 
-        # List state files after execution
         state_files = []
         if state_dir.exists():
             state_files = [
@@ -176,7 +163,6 @@ async def executor_node(state: AgentState) -> dict:
                 if f.is_file() and f.suffix == ".json"
             ]
 
-        # Build compact TurnSummary for working memory
         action_summary = _summarize_action(code)
         outcome_summary = _summarize_outcome(result)
         turn_summary = TurnSummary(
@@ -185,7 +171,6 @@ async def executor_node(state: AgentState) -> dict:
             outcome=outcome_summary,
         )
 
-        # Create TurnRecord (full record for checkpointing)
         turn_record = TurnRecord(
             turn_number=turn_num,
             generated_code=code,
@@ -198,7 +183,6 @@ async def executor_node(state: AgentState) -> dict:
             outcome_summary=outcome_summary,
         )
 
-        # Build observation message to feed back to REASONER
         observation_result = result
         if safe_stderr != result.stderr:
             observation_result = type(result)(
@@ -230,9 +214,6 @@ async def executor_node(state: AgentState) -> dict:
             "_pending_code": None,
         }
     finally:
-        # Phase 0.5: flush the SDK operations logged during this turn to
-        # Langfuse without blocking the event loop. The flush is scheduled as a
-        # background task that keeps its own reference, so no span is lost.
         try:
             task_uuid = uuid.UUID(str(state["task_id"]))
             flush_sdk_operations_to_langfuse(task_uuid, turn_num)
@@ -244,12 +225,11 @@ async def executor_node(state: AgentState) -> dict:
 
 
 def _summarize_action(code: str) -> str:
-    """Summarize action line from code — use the first line containing sdk."""
     for line in code.splitlines():
         line = line.strip()
         if line.startswith("sdk.") or "sdk." in line:
             return line[:120]
-    # Fallback: first non-blank non-comment line
+
     for line in code.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
@@ -258,11 +238,10 @@ def _summarize_action(code: str) -> str:
 
 
 def _summarize_outcome(result) -> str:
-    """Summarize outcome line from stdout/stderr."""
     if result.returncode != 0:
         first_err = (result.stderr or "").splitlines()[0] if result.stderr else "error"
         return f"FAILED: {first_err[:120]}"
-    # Get last non-empty line of stdout
+
     lines = [l for l in (result.stdout or "").splitlines() if l.strip()]
     return lines[-1][:120] if lines else "OK (no output)"
 
@@ -272,7 +251,6 @@ _SPILL_TAIL_CHARS = 800
 
 
 def _spilled_stdout_section(result, state_dir: Path | None, turn_num: int) -> str | None:
-    """Offload oversized stdout to the run's spill store; ``None`` = keep legacy truncation."""
     stdout = result.stdout or ""
     if not _settings.MEMORY_SPILL_ENABLED or state_dir is None or not stdout:
         return None

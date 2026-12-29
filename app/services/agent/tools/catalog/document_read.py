@@ -1,11 +1,3 @@
-"""Direct document inventory/read tools (project-scoped, no vector search).
-
-``document.list`` inventories the current project's documents and
-``document.read`` reads chunks directly by chunk/document/page. Project
-scope always comes from ``ToolContext``; document/chunk existence outside
-the current project is never revealed.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -24,9 +16,7 @@ from app.services.agent.tools.contract import ToolContext, ToolDefinition, ToolM
 
 logger = logging.getLogger(__name__)
 
-#: Cap image refs echoed into metadata so a chunk carrying many refs (or a
-#: stray data URI) cannot bloat the tool result. Refs are ids/paths only;
-#: image bytes are never embedded.
+
 _MAX_IMAGE_REFS = 10
 _MAX_REF_CHARS = 500
 
@@ -98,7 +88,6 @@ def _load_inventory(
     status: str | None,
     limit: int,
 ) -> dict[str, Any]:
-    """Plain inventory rows for one project (runs inside ``run_db_task``)."""
     filters: dict[str, Any] = {"project_id": project_id}
     if status:
         filters["status"] = status
@@ -106,9 +95,6 @@ def _load_inventory(
         page=1, page_size=limit, filters=filters
     )
 
-    # One grouped pass over the listed documents: real chunk counts and the
-    # highest page_index (page_count = max(page_index) + 1), falling back to
-    # the legacy one-based page_number when page_index is absent.
     aggregates: dict[uuid.UUID, tuple[int, int | None, int | None]] = {}
     document_ids = [doc.id for doc in documents]
     if document_ids:
@@ -162,11 +148,6 @@ def _load_read(
     offset_chunks: int,
     limit_chunks: int,
 ) -> dict[str, Any]:
-    """Plain chunk rows for one read (runs inside ``run_db_task``).
-
-    Any miss or cross-project mismatch collapses to ``not_in_project`` so a
-    caller cannot probe for documents/chunks in other projects.
-    """
     doc_repo = DocumentRepository(session)
     chunk_repo = DocumentChunkRepository(session)
 
@@ -187,7 +168,7 @@ def _load_read(
             "chunks": [_chunk_to_plain(chunk)],
         }
 
-    assert document_id is not None  # validated by the handler
+    assert document_id is not None
     document = doc_repo.get_document(document_id)
     if document is None or document.project_id != project_id:
         return {"error": "not_in_project", "chunks": []}
@@ -208,7 +189,6 @@ def _load_read(
 
 
 def _preview_url(chunk: dict[str, Any]) -> str:
-    """Derive the source-preview URL from chunk fields, if possible."""
     if not chunk.get("source_digest") or chunk.get("page_index") is None:
         return ""
     try:
@@ -308,11 +288,7 @@ async def document_read_handler(ctx: ToolContext, args: DocumentReadArgs) -> Too
         )
 
     chunks: list[dict[str, Any]] = loaded["chunks"]
-    # Sources carry the full source-identity fields (digest/page_index/
-    # parser_signature from `_chunk_to_plain`) so downstream evidence
-    # preparation (prepare_evidence) accepts read hits directly — e.g. the
-    # facet pipeline's exhaustive-evidence loading — instead of rejecting
-    # every chunk as an invalid reference. Content stays in the text blocks.
+
     sources = [
         {
             "chunk_id": c["chunk_id"],
@@ -328,8 +304,7 @@ async def document_read_handler(ctx: ToolContext, args: DocumentReadArgs) -> Too
         }
         for c in chunks
     ]
-    # Image/diagram chunks: surface refs + a derivable preview URL in
-    # metadata only — never image bytes/base64 in the text content.
+
     images = [
         {
             "chunk_id": c["chunk_id"],

@@ -15,15 +15,11 @@ if TYPE_CHECKING:
     from .user import User
 
 class Document(AIEntityMixin, Base):
-    """
-    Quản lý một file tài liệu lớn (PDF/Docx/TXT/MD) được upload vào một Project.
-    Mỗi document sẽ được convert sang markdown và chunk để phục vụ retrieval.
-    """
     __tablename__ = "documents"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
-    
+
     file_name: Mapped[str] = mapped_column(String(255), nullable=False, comment="Tên tài liệu / Tên Project")
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="Mô tả tóm tắt nội dung tài liệu")
     file_content: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True, comment="Nội dung file gốc lưu trong PostgreSQL BYTEA (max 100MB)")
@@ -70,10 +66,6 @@ class Document(AIEntityMixin, Base):
 
 
 class DocumentChunk(AIEntityMixin, Base):
-    """
-    Các đoạn văn nhỏ (Text Chunks) được cắt từ file lớn kèm Vector Embedding độc lập của dự án đó.
-    Vector embedding được lưu trong Qdrant, Postgres chỉ lưu metadata + embedding_id reference.
-    """
     __tablename__ = "document_chunks"
 
     document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), nullable=False)
@@ -82,8 +74,7 @@ class DocumentChunk(AIEntityMixin, Base):
     enriched_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="Nội dung sau khi enrich với title + global summary")
     chunk_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="Blake3 hash của chunk content cho dedup")
     token_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
-    # Legacy one-based page number. When page_index is known, page_number is
-    # expected to equal page_index + 1.
+
     page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     page_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     crop: Mapped[Optional[list[float]]] = mapped_column(JSONB, nullable=True)
@@ -111,7 +102,6 @@ class DocumentChunk(AIEntityMixin, Base):
     embed_status: Mapped[str] = mapped_column(String(20), default="pending", server_default=text("'pending'"), nullable=False, comment="pending, done, failed")
     chunk_source: Mapped[str] = mapped_column(String(50), default="auto", server_default=text("'auto'"), nullable=False, comment="auto vs existing (cho chunk dedup)")
 
-    # Qdrant embedding_id (UUID reference)
     embedding_id: Mapped[uuid.UUID] = mapped_column(nullable=False, index=True, comment="Reference to vector in Qdrant")
 
     meta_data: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False)

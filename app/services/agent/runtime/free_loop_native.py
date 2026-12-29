@@ -1,4 +1,3 @@
-"""Native tool-calling helpers, scope filtering, and action execution for FREE_LOOP."""
 from __future__ import annotations
 
 import json
@@ -17,7 +16,6 @@ _FREE_LOOP_FINISH_INSTRUCTION = (
 
 
 def _free_loop_prior_tool_order(history: Any) -> list[str]:
-    """Wire-name order frozen by the newest prior turn carrying one."""
     for entry in reversed(list(history or [])):
         if not isinstance(entry, dict):
             continue
@@ -38,7 +36,6 @@ def _free_loop_prior_tool_order(history: Any) -> list[str]:
 def _apply_prior_tool_order(
     items: list[Any], wire_of: Any, prior_order: list[str]
 ) -> list[Any]:
-    """Reorder ``items`` by a prior turn's wire order (stable)."""
     if not prior_order:
         return list(items)
     by_wire: dict[str, Any] = {}
@@ -60,7 +57,6 @@ def _apply_prior_tool_order(
 
 
 def _resolve_free_loop_policy(values: dict[str, Any]) -> str:
-    """Per-project Thường policy for this run (missing/invalid -> doc_creative)."""
     from app.services.chat.scope_gate import resolve_chat_mode_policy
 
     return resolve_chat_mode_policy(
@@ -69,7 +65,6 @@ def _resolve_free_loop_policy(values: dict[str, Any]) -> str:
 
 
 def filter_free_loop_tools(mounted: list[str], policy: str) -> list[str]:
-    """FREE_LOOP ToolStep filter (second line of defence after the scope gate)."""
     if policy == "open":
         return list(mounted)
     from app.services.chat.scope_gate import POLICY_EXCLUDED_TOOLS
@@ -79,7 +74,6 @@ def filter_free_loop_tools(mounted: list[str], policy: str) -> list[str]:
 
 
 def _free_loop_scope_message(policy: str) -> str:
-    """Short scope instruction prepended to a non-open FREE_LOOP conversation."""
     if policy == "off":
         return (
             "[Phạm vi project] Mode Thường đang tắt cho project này: chỉ trả lời "
@@ -124,7 +118,6 @@ async def execute_free_loop_actions(
     ctx: ToolContext,
     round_number: int,
 ) -> list[ToolResult]:
-    """Execute one round's actions via the registry batch scheduler."""
     ctx.turn_number = round_number
     mounted_set = set(mounted)
     cached_tool_results = ctx.extras.get("overflow_tool_result_cache")

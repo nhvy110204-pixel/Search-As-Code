@@ -1,4 +1,3 @@
-"""Compatibility shim — real implementation lives in ``app.core.llm``."""
 from __future__ import annotations
 
 from app.core.llm.circuit_breaker import (

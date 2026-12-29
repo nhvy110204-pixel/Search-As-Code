@@ -1,22 +1,3 @@
-"""Per-run token usage collection for every LLM call (incl. embeddings).
-
-Pattern follows the two reference projects (see
-``docs/comparison_3projects_2026-12-15.md``):
-
-* DeepTutor canonicalises provider usage dialects into
-  prompt/completion/total + cache read/creation, records every call in a
-  durable ledger (numbers/ids only, never prompts or secrets), and
-  aggregates a per-turn cost summary with a cache-hit rate.
-* deepseek-harness keeps a per-step token measurement anchor
-  (input/output/total/cache-read) in the session projection so totals are
-  reconstructable per step.
-
-Here the gateway records each successful call into a run-scoped collector
-bound via a context variable; loop steps and tool executions set the
-current node label so usage attributes to planner/reasoner/tools/etc.
-No collector bound (background jobs, tests) -> recording is a no-op.
-"""
-
 from __future__ import annotations
 
 import contextvars
@@ -47,8 +28,6 @@ class TokenUsageRecord:
 
 @dataclass
 class TokenUsageCollector:
-    """Append-only per-run usage records with aggregation helpers."""
-
     records: list[TokenUsageRecord] = field(default_factory=list)
 
     def record(
@@ -77,7 +56,6 @@ class TokenUsageCollector:
         )
 
     def snapshot(self) -> tuple[int, int, int]:
-        """Current (input, output, cached) sums for delta attribution."""
         totals = self.totals()
         return (
             totals["input_tokens"],
@@ -142,7 +120,6 @@ def current_token_node() -> str:
 def token_usage_scope(
     collector: TokenUsageCollector | None = None,
 ) -> Iterator[TokenUsageCollector]:
-    """Bind a collector (a fresh one when omitted) for this async context."""
     bound = collector if collector is not None else TokenUsageCollector()
     token_collector = _collector_var.set(bound)
     token_node = _node_var.set("run")
@@ -155,7 +132,6 @@ def token_usage_scope(
 
 @contextmanager
 def token_node(name: str) -> Iterator[None]:
-    """Attribute gateway usage recorded inside the block to ``name``."""
     token = _node_var.set(name or "unknown")
     try:
         yield
@@ -184,13 +160,6 @@ def record_usage(
     duration_ms: float | None = None,
     status: str = "ok",
 ) -> None:
-    """Record one gateway call into the bound collector, if any.
-
-    Usage dicts come from the adapters' normalised shape
-    (``input_tokens``/``output_tokens``/``cached_tokens``); the common
-    provider aliases are accepted defensively. All-zero usage (fake
-    adapters, providers that do not report) records nothing.
-    """
     collector = _collector_var.get()
     if collector is None or not usage:
         return

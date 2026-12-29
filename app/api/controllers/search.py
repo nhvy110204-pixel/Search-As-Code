@@ -25,9 +25,6 @@ def search_knowledge(
     current_user: User = Depends(get_current_user),
     service: SearchService = Depends(get_search_service)
 ):
-    """
-    Endpoint tra cứu danh sách Knowledge và bộ lọc phân loại cho Frontend.
-    """
     try:
         return service.search_knowledge(payload, current_user)
     except RuntimeError as e:

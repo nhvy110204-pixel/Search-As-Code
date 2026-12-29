@@ -6,7 +6,6 @@ from app.shared.enums import StepStatus
 
 @dataclass
 class StepState:
-    """State for a single pipeline step."""
     status: StepStatus = StepStatus.PENDING
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -17,9 +16,6 @@ class StepState:
 
 @dataclass
 class PipelineState:
-    """Complete pipeline state for checkpoint/resume functionality."""
-    
-    # Step states
     virus_scan: StepState = field(default_factory=StepState)
     parse: StepState = field(default_factory=StepState)
     summary: StepState = field(default_factory=StepState)
@@ -29,8 +25,7 @@ class PipelineState:
     embed: StepState = field(default_factory=StepState)
     link: StepState = field(default_factory=StepState)
     finalize: StepState = field(default_factory=StepState)
-    
-    # Tracking data
+
     global_summary: Optional[str] = None
     summary_metadata: Dict[str, Any] = field(default_factory=dict)
     chunk_hashes: List[str] = field(default_factory=list)
@@ -38,23 +33,19 @@ class PipelineState:
     existing_chunk_ids: List[str] = field(default_factory=list)
     embedded_chunk_ids: List[str] = field(default_factory=list)
     failed_chunk_ids: List[str] = field(default_factory=list)
-    
-    # Reconciliation & Quarantine tracking
+
     expected_chunk_count: int = 0
     actual_link_count: int = 0
     actual_embedded_count: int = 0
     quarantine_reason: Optional[str] = None
     reconciliation_report: Dict[str, Any] = field(default_factory=dict)
-    
-    # Step history for debugging
+
     step_history: List[Dict[str, Any]] = field(default_factory=list)
-    
-    # Metadata
+
     version: str = "1.0"
     last_updated: Optional[datetime] = None
-    
+
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSONB storage."""
         def _sanitize(obj: Any) -> Any:
             if isinstance(obj, UUID):
                 return str(obj)
@@ -77,7 +68,7 @@ class PipelineState:
                 "error": step.error,
                 "metadata": _sanitize(step.metadata),
             }
-        
+
         return _sanitize({
             "virus_scan": step_to_dict(self.virus_scan),
             "parse": step_to_dict(self.parse),
@@ -104,10 +95,9 @@ class PipelineState:
             "version": self.version,
             "last_updated": self.last_updated.isoformat() if self.last_updated else None,
         })
-    
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PipelineState":
-        """Create from dictionary for JSONB storage."""
         def dict_to_step(step_data: Dict[str, Any]) -> StepState:
             return StepState(
                 status=StepStatus(step_data.get("status", "pending")),
@@ -117,7 +107,7 @@ class PipelineState:
                 error=step_data.get("error"),
                 metadata=step_data.get("metadata", {}),
             )
-        
+
         return cls(
             virus_scan=dict_to_step(data.get("virus_scan", {})),
             parse=dict_to_step(data.get("parse", {})),
@@ -144,9 +134,8 @@ class PipelineState:
             version=data.get("version", "1.0"),
             last_updated=datetime.fromisoformat(data["last_updated"]) if data.get("last_updated") else None,
         )
-    
+
     def mark_step_started(self, step_name: str) -> None:
-        """Mark a step as started."""
         step = getattr(self, step_name)
         step.status = StepStatus.IN_PROGRESS
         step.started_at = datetime.utcnow()
@@ -156,9 +145,8 @@ class PipelineState:
             "action": "started",
             "timestamp": datetime.utcnow().isoformat(),
         })
-    
+
     def mark_step_completed(self, step_name: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-        """Mark a step as completed."""
         step = getattr(self, step_name)
         step.status = StepStatus.DONE
         step.completed_at = datetime.utcnow()
@@ -171,9 +159,8 @@ class PipelineState:
             "timestamp": datetime.utcnow().isoformat(),
             "metadata": metadata,
         })
-    
+
     def mark_step_failed(self, step_name: str, error: str) -> None:
-        """Mark a step as failed."""
         step = getattr(self, step_name)
         step.status = StepStatus.FAILED
         step.error = error
@@ -186,25 +173,22 @@ class PipelineState:
             "error": error,
             "tries": step.tries,
         })
-    
+
     def get_next_step(self) -> Optional[str]:
-        """Get the next step to execute based on current state."""
         steps_order = ["virus_scan", "parse", "summary", "chunk", "dedup", "enrich", "embed", "link", "finalize"]
         for step_name in steps_order:
             step = getattr(self, step_name)
             if step.status in [StepStatus.PENDING, StepStatus.FAILED]:
                 return step_name
         return None
-    
+
     def can_resume_from(self, step_name: str) -> bool:
-        """Check if pipeline can resume from a specific step."""
         steps_order = ["virus_scan", "parse", "summary", "chunk", "dedup", "enrich", "embed", "link", "finalize"]
         step_index = steps_order.index(step_name)
-        
-        # All previous steps must be DONE
+
         for i in range(step_index):
             prev_step = getattr(self, steps_order[i])
             if prev_step.status != StepStatus.DONE:
                 return False
-        
+
         return True
