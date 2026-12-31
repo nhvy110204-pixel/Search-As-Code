@@ -5,9 +5,9 @@ Covers the two behaviours that make "mode" more than a label:
 - ``ModeRegistry`` really registers ``plan`` with a plan-gated loop strategy
   and a ``plan_review`` approval gate, and the run freezes a snapshot that
   carries enough data (``tools_used``, ``fallback_route``) to steer the run;
-- a plan-gated turn *pauses in place*: it emits ``plan.review``, waits for
-  the user, and either continues (approved) or stops with a notice and no
-  retrieval (rejected / timed out);
+- a plan-gated turn *presents* the plan document (persisted on the session,
+  no broker wait) and ends; chat feedback revises it across later turns and
+  only an explicit approval starts execution;
 - ``ask.user`` is a model-callable tool that pauses the same way and hands
   the user's answer back to the model, mounted only when the interaction
   feature flag is on;
@@ -355,123 +355,143 @@ def _plan_run_state(host: _PlanGateHost, *, language: str = "vi") -> AgentRunSta
     return run_state
 
 
-async def _run_plan_turn(
+async def _run_plan_presentation_turn(
     monkeypatch,
     host: _PlanGateHost,
-    answer: InteractionAnswer | None,
     *,
-    language: str = "vi",
-    timeout_s: float = 5.0,
+    existing_doc: dict | None = None,
+    directive: str = "So sánh SSE và WebSocket",
+    title_outcome: str = "fake",
 ):
     monkeypatch.setattr(settings, "AGENT_TOOLS_ENABLED", False, raising=False)
-    monkeypatch.setattr(
-        settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", timeout_s, raising=False
-    )
-    broker = get_interaction_broker()
-    created: list[InteractionRequest] = []
-    original_create = broker.create
+    captured: dict = {}
+    title_calls = {"count": 0}
+    captured["title_calls"] = title_calls
 
-    def spy_create(**kwargs):
-        request = original_create(**kwargs)
-        created.append(request)
-        return request
+    async def fake_run_db_task(fn, *args, **kwargs):
+        captured["args"] = args
+        return None
 
-    monkeypatch.setattr(broker, "create", spy_create)
+    async def fake_generate_plan_base_title(goal, facets, language, config):
+        title_calls["count"] += 1
+        if title_outcome == "raise":
+            raise RuntimeError("llm unavailable")
+        return "Kế hoạch SSE và WebSocket", {
+            "caller": "agent.plan_title",
+            "requested_provider": "fake",
+            "requested_model": "fake-model",
+            "duration_ms": 3,
+        }
 
-    run_state = _plan_run_state(host, language=language)
+    import app.services.agent.runtime.loop as loop_module
+
+    monkeypatch.setattr(loop_module, "run_db_task", fake_run_db_task)
+    monkeypatch.setattr(loop_module, "generate_plan_base_title", fake_generate_plan_base_title)
+    run_state = _plan_run_state(host)
+    run_state.values["directive"] = directive
+    run_state.values["plan_active"] = True
+    run_state.values["plan_doc_existing"] = existing_doc
     bus = StreamBus(run_id=str(run_state.identity.run_id))
     runner = AgentLoopRunner(host=host, bus=bus)
-
-    async def answer_when_asked() -> None:
-        for _ in range(200):
-            if created:
-                break
-            await asyncio.sleep(0.01)
-        if created and answer is not None:
-            broker.answer(created[0].id, answer)
-
-    task = asyncio.create_task(runner.run(run_state, {"configurable": {}}))
-    await answer_when_asked()
-    result = await asyncio.wait_for(task, timeout=10.0)
+    result = await asyncio.wait_for(runner.run(run_state, {"configurable": {}}), timeout=10.0)
     events = [event async for event in bus.subscribe(from_seq=0)]
-    return result, events, created
+    return result, events, captured
 
 
 @pytest.mark.anyio
-async def test_plan_gate_waits_then_continues_on_approval(monkeypatch):
+async def test_plan_presentation_persists_draft_and_ends_turn(monkeypatch):
     host = _PlanGateHost()
-    _result, events, created = await _run_plan_turn(
-        monkeypatch, host, InteractionAnswer(answer="", decision="approved")
+    result, events, captured = await _run_plan_presentation_turn(monkeypatch, host)
+
+    assert result.values.get("plan_presented") is True
+    assert "finalizer" not in host.calls
+    assert "reasoner" not in host.calls
+    assert not [e for e in events if e.type == "plan.review"]
+    assert "SSE" in result.values["final_answer"]
+    doc = captured["args"][1]
+    assert doc["status"] == "draft"
+    assert doc["revision"] == 1
+    assert captured["title_calls"]["count"] == 1
+    assert doc["title"] == "Kế hoạch SSE và WebSocket"
+    assert doc["title_base"] == "Kế hoạch SSE và WebSocket"
+    assert doc["filename"] == "ke-hoach-sse-va-websocket.md"
+    assert "Kế hoạch SSE và WebSocket" in doc["content"]
+    assert "SSE" in doc["content"] and "WebSocket" in doc["content"]
+    assert doc["filename"] in result.values["final_answer"]
+    assert "khung bên phải" not in result.values["final_answer"]
+    assert "Truy xuất" in doc["content"] and "Truy xuất" not in result.values["final_answer"]
+    assert doc["history"] == []
+    _event_types = [e.get("event_type") for e in result.values.get("session_events") or []]
+    assert "loop.model_request" in _event_types and "loop.round" in _event_types
+    assert "plan.presented" in _event_types
+
+
+@pytest.mark.anyio
+async def test_plan_presentation_revision_increments_and_keeps_goal(monkeypatch):
+    _first, _events, captured_first = await _run_plan_presentation_turn(
+        monkeypatch, _PlanGateHost()
     )
+    first_doc = captured_first["args"][1]
 
-    review_events = [e for e in events if e.type == "plan.review"]
-    assert [e.payload["status"] for e in review_events] == ["pending", "approved"]
-    pending = review_events[0].payload
-    assert pending["kind"] == InteractionKind.PLAN_REVIEW
-    assert {option["label"] for option in pending["options"]} == {"approve", "reject"}
-    # The plan document renders the planner's facets for the user.
-    assert "SSE" in pending["plan_content"] and "WebSocket" in pending["plan_content"]
-    # Approved => the run continued through synthesis and answered.
-    assert host.calls["finalizer"] == 1
-    assert any(e.type == "message.delta" for e in events)
-    assert created and created[0].kind == InteractionKind.PLAN_REVIEW
-
-
-@pytest.mark.anyio
-async def test_plan_gate_stops_the_turn_on_rejection(monkeypatch):
     host = _PlanGateHost()
-    result, events, _created = await _run_plan_turn(
+    result, _events2, captured = await _run_plan_presentation_turn(
         monkeypatch,
         host,
-        InteractionAnswer(answer="Chưa cần thiết", decision="rejected"),
+        existing_doc=first_doc,
+        directive="Bỏ WebSocket, chỉ tập trung SSE",
     )
 
-    assert run_state_decision(result) == "rejected"
-    # Rejected => no retrieval, no synthesis, nothing learned.
-    assert "reasoner" not in host.calls
-    assert "finalizer" not in host.calls
-    assert "memory_extractor" not in host.calls
-    assert [e.payload["status"] for e in events if e.type == "plan.review"][-1] == "rejected"
-    deltas = [e.payload["content"] for e in events if e.type == "message.delta"]
-    assert deltas and "không thực thi" in deltas[0]
+    doc = captured["args"][1]
+    assert doc["revision"] == 2
+    assert doc["goal"] == first_doc["goal"] == "So sánh SSE và WebSocket"
+    assert captured["title_calls"]["count"] == 0
+    assert doc["title"] == "Kế hoạch SSE và WebSocket v2"
+    assert doc["filename"] == "ke-hoach-sse-va-websocket-v2.md"
+    assert result.values.get("plan_presented") is True
+    assert len(doc["history"]) == 1
+    assert doc["history"][0]["revision"] == 1
+    assert doc["history"][0]["title"] == first_doc["title"]
+    assert doc["history"][0]["filename"] == first_doc["filename"]
+    _event_types = [e.get("event_type") for e in result.values.get("session_events") or []]
+    assert "plan.presented" in _event_types
+    assert "loop.model_request" not in _event_types
 
 
 @pytest.mark.anyio
-async def test_plan_gate_stops_the_turn_when_the_review_times_out(monkeypatch):
-    host = _PlanGateHost()
-    result, _events, _created = await _run_plan_turn(
-        monkeypatch, host, None, timeout_s=0.05
+async def test_plan_title_falls_back_when_llm_fails(monkeypatch):
+    _result, _events, captured = await _run_plan_presentation_turn(
+        monkeypatch, _PlanGateHost(), title_outcome="raise"
     )
-    assert run_state_decision(result) == "timeout"
-    assert "reasoner" not in host.calls
-    assert "chờ duyệt" in result.values["final_answer"]
+
+    doc = captured["args"][1]
+    assert doc["title"] == "Kế hoạch So sánh SSE và WebSocket"
+    assert doc["filename"] == "ke-hoach-so-sanh-sse-va-websocket.md"
+    _event_types = [e.get("event_type") for e in _result.values.get("session_events") or []]
+    assert "plan.presented" in _event_types
+    assert "loop.model_request" not in _event_types
+
+
+def test_build_session_plan_context_guidance():
+    from app.services.agent.modes.plan import build_session_plan_context
+
+    draft = build_session_plan_context({
+        "title": "Kế hoạch X", "revision": 2, "status": "draft",
+        "goal": "Mục tiêu X", "content": "### Kế hoạch X\n- mục một",
+    })
+    assert "Kế hoạch X" in draft and "revision 2" in draft
+    assert "draft, not yet approved; discuss and evaluate only, do not execute" in draft
+
+    approved = build_session_plan_context({
+        "title": "Kế hoạch X", "revision": 2, "status": "approved",
+        "goal": "Mục tiêu X", "content": "### Kế hoạch X",
+    })
+    assert "approved; executing it is allowed" in approved
+    assert build_session_plan_context(None) == ""
+    assert build_session_plan_context({"content": ""}) == ""
 
 
 @pytest.mark.anyio
-async def test_plan_gate_accepts_a_free_form_approval(monkeypatch):
-    host = _PlanGateHost()
-    result, _events, _created = await _run_plan_turn(
-        monkeypatch, host, InteractionAnswer(answer="approve")
-    )
-    assert run_state_decision(result) == "approved"
-    assert host.calls["finalizer"] == 1
-
-
-@pytest.mark.anyio
-async def test_plan_gate_treats_an_unrecognised_free_form_answer_as_rejection(monkeypatch):
-    """Fail closed: without an explicit decision the turn only continues on
-    an unambiguous approval word, so a typed note never authorises work."""
-    host = _PlanGateHost()
-    result, _events, _created = await _run_plan_turn(
-        monkeypatch, host, InteractionAnswer(answer="để xem lại đã")
-    )
-    assert run_state_decision(result) == "rejected"
-    assert result.values.get("plan_review_feedback") == "để xem lại đã"
-    assert "reasoner" not in host.calls
-
-
-@pytest.mark.anyio
-async def test_normal_mode_never_opens_a_plan_gate(monkeypatch):
+async def test_normal_mode_never_presents_a_plan(monkeypatch):
     host = _PlanGateHost()
     monkeypatch.setattr(settings, "AGENT_TOOLS_ENABLED", False, raising=False)
     run_state = _plan_run_state(host)
@@ -480,13 +500,10 @@ async def test_normal_mode_never_opens_a_plan_gate(monkeypatch):
     )
     bus = StreamBus(run_id=str(run_state.identity.run_id))
     runner = AgentLoopRunner(host=host, bus=bus)
-    await asyncio.wait_for(runner.run(run_state, {"configurable": {}}), timeout=10.0)
+    result = await asyncio.wait_for(runner.run(run_state, {"configurable": {}}), timeout=10.0)
     events = [event async for event in bus.subscribe(from_seq=0)]
+    assert not result.values.get("plan_presented")
     assert not [e for e in events if e.type == "plan.review"]
-
-
-def run_state_decision(run_state: AgentRunState) -> str | None:
-    return run_state.values.get("plan_review_decision")
 
 
 # --------------------------------------------------------------------------

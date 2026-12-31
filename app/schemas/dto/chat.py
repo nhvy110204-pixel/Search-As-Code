@@ -70,6 +70,7 @@ class PreparedChatStream:
     project_id: uuid.UUID | None = None
     client_request_id: str | None = None
     replay_content: str | None = None
+    replay_execution_mode: str | None = None
     replay_citations: list[dict[str, Any]] | None = None
     replay_prompt_tokens: int = 0
     replay_completion_tokens: int = 0
@@ -91,6 +92,11 @@ class PreparedChatStream:
     citation_mode_default: str | None = None
 
     mode: str | None = None
+
+    plan_active: bool = False
+    plan_doc_existing: dict[str, Any] | None = None
+    plan_execution_content: str | None = None
+    session_plan_context: str | None = None
 
     resume_attachment: ResumableStreamAttachment | None = None
     resume_after_event_id: int = 0

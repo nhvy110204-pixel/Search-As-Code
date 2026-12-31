@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -20,10 +21,19 @@ from app.core.llm.usage_tracking import (
     token_usage_scope,
 )
 from app.core.logger import service_boundary
+from app.schemas.dto.source import EvidenceRecord
 from app.services.admin.runtime_config_service import get_runtime_bool
 from app.services.agent.modes.contract import LoopStrategy
-from app.services.agent.modes.plan import build_plan_document
+from app.services.agent.modes.plan import (
+    build_plan_chat_brief,
+    build_plan_document,
+    fallback_plan_base_title,
+    generate_plan_base_title,
+    slugify_plan_title,
+    strip_plan_version,
+)
 from app.services.agent.modes.router import ModeRouter
+from app.services.agent.runtime.db import run_db_task
 from app.services.agent.runtime.cancellation import (
     CancellationController,
     StreamCancelled,
@@ -277,12 +287,11 @@ class AgentLoopRunner:
             )
             return run_state
         await self._search_loop(run_state, config)
-        if run_state.values.get("plan_review_decision") not in (None, "", "approved"):
-            notice = str(run_state.values.get("final_answer") or "")
-            run_state.synthesis.final_answer = notice
-            run_state.synthesis.validated_final_answer = notice
-            if notice:
-                self._emit("message.delta", {"content": notice})
+        if run_state.values.get("plan_presented"):
+            run_state.synthesis.final_answer = run_state.values.get("final_answer") or ""
+            run_state.sync_from_values()
+            if run_state.synthesis.final_answer:
+                self._emit("message.delta", {"content": run_state.synthesis.final_answer})
             self._emit(
                 "run.completed",
                 {"status": "completed", "validated": False},
@@ -348,109 +357,160 @@ class AgentLoopRunner:
         strategy = getattr(snapshot, "loop_strategy", "")
         return str(strategy) == LoopStrategy.PLAN_GATED_LOOP.value
 
-    async def _plan_review_gate(
+    async def _present_plan_document(
         self, run_state: AgentRunState, config: Any
-    ) -> bool:
+    ) -> None:
         identity = run_state.identity
         language = identity.response_language or "en"
+        existing = run_state.values.get("plan_doc_existing") or {}
+        if not isinstance(existing, dict):
+            existing = {}
+        goal = str(
+            run_state.values.get("plan_goal")
+            or existing.get("goal")
+            or identity.directive
+            or ""
+        )
+        revision = int(existing.get("revision") or 0) + 1
+        existing_base = strip_plan_version(
+            str(existing.get("title_base") or existing.get("title") or "")
+        )
+        title_telemetry: dict[str, Any] | None = None
+        if existing_base and existing_base not in ("Kế hoạch thực thi", "Execution plan"):
+            base_title = existing_base
+        else:
+            try:
+                generated = await generate_plan_base_title(
+                    goal,
+                    run_state.values.get("facets") or [],
+                    language,
+                    config,
+                )
+                if isinstance(generated, tuple):
+                    base_title, title_telemetry = generated
+                else:
+                    base_title = generated
+            except Exception:
+                logger.warning("Plan title generation failed; using fallback", exc_info=True)
+                base_title = ""
+            base_title = strip_plan_version(str(base_title or "").strip()) or fallback_plan_base_title(
+                goal, language
+            )
+        plan_title = f"{base_title} v{revision}" if revision > 1 else base_title
+        run_state.values["plan_title"] = plan_title
+        run_state.values["plan_goal"] = goal
         plan_content = build_plan_document(run_state.values, language=language)
-        broker = get_interaction_broker()
-        request = broker.create(
-            kind=InteractionKind.PLAN_REVIEW,
-            run_id=str(identity.run_id),
-            session_id=str(identity.session_id or ""),
-            user_id=str(identity.user_id or ""),
-            question=(
-                "Kế hoạch đã sẵn sàng. Bạn muốn tôi thực thi theo kế hoạch này?"
-                if language != "en"
-                else "The plan is ready. Should I execute it?"
-            ),
-            options=("approve", "reject"),
-            plan_content=plan_content,
-            ttl_s=int(getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900),
-        )
-        self._emit(
-            "plan.review",
-            {
-                "interaction_id": request.id,
-                "kind": InteractionKind.PLAN_REVIEW,
-                "status": "pending",
-                "question": request.question,
-                "options": list(request.options),
-                "plan_content": plan_content,
-                "expires_at": request.expires_at,
-                "run_id": str(identity.run_id),
-            },
-        )
-        timeout_s = float(
-            getattr(settings, "AGENT_PLAN_REVIEW_TIMEOUT_SECONDS", 900) or 900
-        )
+        history: list[dict[str, Any]] = []
+        prior_history = existing.get("history")
+        if isinstance(prior_history, list):
+            history = [item for item in prior_history if isinstance(item, dict)]
+        if existing.get("content"):
+            prior_entry = {
+                "revision": existing.get("revision"),
+                "title": existing.get("title"),
+                "title_base": existing.get("title_base"),
+                "filename": existing.get("filename"),
+                "goal": existing.get("goal"),
+                "content": existing.get("content"),
+                "status": existing.get("status"),
+                "updated_at": existing.get("updated_at"),
+            }
+            if not any(
+                item.get("revision") == prior_entry["revision"]
+                for item in history
+            ):
+                history.append(prior_entry)
+        history = history[-20:]
+        doc = {
+            "filename": f"{slugify_plan_title(plan_title)}.md",
+            "title": plan_title,
+            "title_base": base_title,
+            "content": plan_content,
+            "goal": goal,
+            "status": "draft",
+            "revision": revision,
+            "run_id": str(identity.run_id),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "history": history,
+        }
 
-        if self._cancellation is not None:
-            pauser = getattr(self._cancellation, "pause_deadline", None)
-            if callable(pauser):
-                pauser()
+        def _persist(session, session_id_str: str, doc_obj: dict) -> None:
+            import uuid as _uuid
 
-        pause_turn_deadline(self._cancellation)
-        try:
-            answer = await broker.wait(
-                request,
-                timeout_s,
-                (self._cancellation.is_cancelled if self._cancellation is not None else None),
-            )
-        finally:
-            broker.release(request.id)
-            resume_turn_deadline(self._cancellation)
-        if answer is None:
-            logger.info(
-                "Plan review timed out run_id=%s interaction_id=%s",
-                identity.run_id,
-                request.id,
-            )
-            run_state.values["plan_review_decision"] = "timeout"
-            run_state.values["final_answer"] = (
-                "Mình đã chờ duyệt kế hoạch quá lâu nên dừng lượt này. Hãy gửi lại yêu cầu khi bạn sẵn sàng."
-                if language != "en"
-                else "I waited too long for the plan review, so I stopped this turn. Send the request again when you are ready."
-            )
-            run_state.values["is_complete"] = True
-            return False
-        decision = (answer.decision or "").strip().lower()
-        approved = decision == "approved" or (
-            not decision and answer.answer.strip().lower() in {"approve", "approved", "yes"}
+            from app.models.chat_session import ChatSession as _ChatSession
+
+            sess = session.get(_ChatSession, _uuid.UUID(session_id_str))
+            if sess is None:
+                return
+            metadata = dict(sess.metadata_ or {})
+            plan = dict(metadata.get("plan") or {})
+            plan["active"] = True
+            plan["doc"] = doc_obj
+            plan["pending_execution"] = False
+            metadata["plan"] = plan
+            sess.metadata_ = metadata
+            session.commit()
+
+        await run_db_task(
+            _persist, str(identity.session_id), doc, operation="plan.persist"
         )
-        run_state.values["plan_review_decision"] = "approved" if approved else "rejected"
-        run_state.values["plan_review_feedback"] = answer.answer
-        if approved:
-            self._emit(
-                "plan.review",
-                {
-                    "interaction_id": request.id,
-                    "kind": InteractionKind.PLAN_REVIEW,
-                    "status": "approved",
-                    "question": request.question,
-                    "run_id": str(identity.run_id),
+        run_state.values["plan_doc"] = doc
+        run_state.values["plan_presented"] = True
+        _turn_events = run_state.values.get("session_events")
+        if not isinstance(_turn_events, list):
+            _turn_events = []
+            run_state.values["session_events"] = _turn_events
+        if title_telemetry:
+            _turn_events.append({
+                "event_type": "loop.model_request",
+                "schema_version": 2,
+                "payload": {
+                    "round": 1,
+                    "caller": title_telemetry.get("caller") or "agent.plan_title",
+                    "requested_provider": title_telemetry.get("requested_provider"),
+                    "requested_model": title_telemetry.get("requested_model"),
+                    "tools": [],
+                    "messages": [
+                        {"type": "human", "content": f"Goal: {goal}", "tool_calls": []}
+                    ],
                 },
-            )
-            return True
-        self._emit(
-            "plan.review",
-            {
-                "interaction_id": request.id,
-                "kind": InteractionKind.PLAN_REVIEW,
-                "status": "rejected",
-                "question": request.question,
-                "feedback": answer.answer,
+            })
+            _turn_events.append({
+                "event_type": "loop.round",
+                "schema_version": 2,
+                "payload": {
+                    "round": 1,
+                    "kind": "plan_title",
+                    "text_chars": len(plan_title),
+                    "duration_ms": int(title_telemetry.get("duration_ms") or 0),
+                    "native": False,
+                    "tool_calls": [],
+                },
+            })
+        _turn_events.append({
+            "event_type": "plan.presented",
+            "schema_version": 2,
+            "payload": {
+                "revision": revision,
+                "title": plan_title,
+                "title_base": base_title,
+                "filename": doc["filename"],
+                "goal": goal,
+                "content": plan_content,
                 "run_id": str(identity.run_id),
             },
+        })
+        run_state.values["final_answer"] = build_plan_chat_brief(
+            run_state.values,
+            plan_title,
+            doc["filename"],
+            language=language,
         )
-        run_state.values["final_answer"] = (
-            "Kế hoạch đã bị từ chối nên mình không thực thi. Bạn có thể sửa yêu cầu rồi gửi lại."
-            if language != "en"
-            else "The plan was rejected, so I did not execute it. Adjust the request and send it again."
+        logger.info(
+            "Plan presented run_id=%s revision=%s",
+            identity.run_id,
+            doc["revision"],
         )
-        run_state.values["is_complete"] = True
-        return False
 
     def _sandbox_gate_enabled(self, run_state: AgentRunState) -> bool:
         snapshot = run_state.mode_snapshot
@@ -603,6 +663,9 @@ class AgentLoopRunner:
     async def _apply_final_repairs(self, run_state: AgentRunState) -> None:
         values = run_state.values
         final_answer = run_state.synthesis.final_answer or ""
+        final_answer = re.sub(
+            r"(?m)^([ \t]*`{3,})[ \t]+(\[\d+\][^\n]*)$", r"\1\n\2", final_answer
+        )
         validated_evidence = list(run_state.synthesis.validated_evidence or [])
         directive = str(values.get("directive") or run_state.identity.directive)
 
@@ -612,7 +675,12 @@ class AgentLoopRunner:
             and re.search(r"\bdieu\s+(?:20|21)\b", normalized)
             and re.search(r"(?:khác|so sánh|phân biệt|đối chiếu|compare)", normalized)
         )
-        if _missing_answer_facets(directive, final_answer) or comparison_requested:
+        answer_markers = re.findall(r"\[(\d+)\]", final_answer)
+        if (
+            _missing_answer_facets(directive, final_answer)
+            or comparison_requested
+            or (not answer_markers and not validated_evidence and bool(values.get("evidence")))
+        ):
             repair_evidence: list[EvidenceRecord] = []
             for raw_record in values.get("evidence", []) or []:
                 try:
@@ -636,6 +704,22 @@ class AgentLoopRunner:
                 repaired_answer = _append_grounded_scope_repairs(
                     final_answer, directive, supported, repair_contents
                 )
+                if not answer_markers and supported:
+                    marker_text = "".join(
+                        f"[{record.evidence_index}]" for record in supported[:3]
+                    )
+                    response_language = str(run_state.identity.response_language or "")
+                    if response_language.lower().startswith("en"):
+                        supplement = (
+                            "The information above is backed by retrieved excerpts "
+                            f"{marker_text}."
+                        )
+                    else:
+                        supplement = (
+                            "Các thông tin trên được đối chiếu từ các đoạn trích "
+                            f"đã truy xuất {marker_text}."
+                        )
+                    repaired_answer = repaired_answer.rstrip() + "\n\n" + supplement
                 if repaired_answer != final_answer:
                     final_answer = repaired_answer
                     cited = {

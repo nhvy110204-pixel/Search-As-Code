@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
-from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ChatSessionBase(BaseModel):
@@ -18,6 +18,9 @@ class ChatSessionUpdate(ChatSessionBase):
         None,
         description="Khóa LLM cá nhân (BYOK) dùng cho phiên; null = dùng khóa mặc định hoặc khóa nền tảng",
     )
+    plan_active: Optional[bool] = Field(
+        None, description="Bật/tắt plan mode bền theo phiên (logged plan state)"
+    )
 
 
 class ChatSessionResponse(ChatSessionBase):
@@ -27,8 +30,30 @@ class ChatSessionResponse(ChatSessionBase):
     llm_key_id: Optional[uuid.UUID] = None
     created_at: datetime
     updated_at: datetime
+    plan_active: bool = False
+    plan_doc: Optional[Dict[str, Any]] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_plan_state(cls, data):
+        meta = getattr(data, "metadata_", None) if not isinstance(data, dict) else data.get("metadata_")
+        if not isinstance(meta, dict):
+            return data
+        plan = meta.get("plan") or {}
+        if not isinstance(plan, dict):
+            return data
+        values = {"plan_active": bool(plan.get("active")), "plan_doc": plan.get("doc")}
+        if isinstance(data, dict):
+            return {**data, **values}
+        return {
+            **{
+                f: getattr(data, f, None)
+                for f in ("id", "user_id", "project_id", "llm_key_id", "created_at", "updated_at", "title")
+            },
+            **values,
+        }
 
 
 class ChatSessionListResponse(BaseModel):

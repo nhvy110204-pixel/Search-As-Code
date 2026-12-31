@@ -32,7 +32,7 @@ session_events_router = APIRouter(tags=["Chat"])
 
 class InteractionAnswerPayload(BaseModel):
     answer: str = ""
-    decision: Literal["approved", "rejected"] | None = None
+    decision: Literal["approved", "rejected", "revision_requested"] | None = None
 
 
 @router.post("/interactions/{interaction_id}/answer")
@@ -67,6 +67,46 @@ async def answer_chat_interaction(
             detail="Interaction already answered",
         )
     return {"status": "answered", "interaction_id": interaction_id}
+
+
+@router.get("/interactions/pending-by-run/{run_id}")
+async def get_pending_interaction_by_run(
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    broker = get_interaction_broker()
+    request: InteractionRequest | None = broker.get_by_run(run_id)
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No pending interaction for this run",
+        )
+    if request.user_id and request.user_id != str(current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Interaction belongs to another user",
+        )
+    return request.to_dict()
+
+
+@router.get("/interactions/pending-by-session/{session_id}")
+async def get_pending_interaction_by_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    broker = get_interaction_broker()
+    request: InteractionRequest | None = broker.get_by_session(session_id)
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No pending interaction for this session",
+        )
+    if request.user_id and request.user_id != str(current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Interaction belongs to another user",
+        )
+    return request.to_dict()
 
 
 def get_chat_completion_provider() -> ChatCompletionProvider:

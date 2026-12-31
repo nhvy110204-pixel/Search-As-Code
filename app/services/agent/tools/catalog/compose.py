@@ -29,6 +29,7 @@ class ComposeFacetArgs(BaseModel):
     response_language: str = Field(default="vi", description="Language code for the segment (vi/en/...).")
     feedback: str = Field(default="", description="Previous verification feedback to address when recomposing a rejected segment.")
     instruction: str = Field(default="", description="Optional formatting instruction from the user-selected command (slice G registry template); injected as its own prompt section without overriding citation rules.")
+    session_plan_context: str = Field(default="", description="Snapshot of the current session plan document, when the session has one; context for discussing the plan, not evidence.")
 
 
 _EVIDENCE_DISCIPLINE = (
@@ -84,6 +85,11 @@ async def compose_facet_handler(ctx: ToolContext, args: ComposeFacetArgs) -> Too
         )
     if args.feedback:
         system_prompt += f"\nPrevious attempt failed verification: {args.feedback}. Fix it."
+    if args.session_plan_context and args.session_plan_context.strip():
+        system_prompt += (
+            "\nCurrent session plan (context for discussing the plan, not "
+            f"independent evidence; execute only when its status is approved):\n{args.session_plan_context.strip()}\n"
+        )
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(

@@ -87,6 +87,15 @@ def update_chat_session(
     return service.update_owned(session_id=session_id, user_id=current_user.id, payload=payload)
 
 
+@router.post("/{session_id}/plan/approve", response_model=ChatSessionResponse)
+def approve_session_plan(
+    session_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    service: ChatSessionService = Depends(get_chat_session_service)
+):
+    return service.approve_plan(session_id=session_id, user_id=current_user.id)
+
+
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_chat_session(
     session_id: uuid.UUID,

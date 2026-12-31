@@ -367,6 +367,13 @@ async def finalizer_node(state: AgentState, config: Optional[RunnableConfig] = N
             if history_lines
             else ""
         )
+        _session_plan_context = str(state.get("session_plan_context") or "").strip()
+        if _session_plan_context:
+            history_context += (
+                "Current session plan (context for discussing the plan, not "
+                "independent evidence; execute only when its status is approved):\n"
+                f"{_session_plan_context}\n\n"
+            )
         history_instruction = (
             load_prompt("finalizer_history.txt")
         )

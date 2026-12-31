@@ -1,4 +1,4 @@
-# Reference — API routes (85 route)
+# Reference — API routes (88 route)
 
 > LƯU Ý: File này được SINH TỰ ĐỘNG bởi `scripts/graph_docs_check.py --write-all`. Đừng sửa tay — sửa code nguồn rồi chạy lại lệnh trên. Kiểm tra độ tươi: `python scripts/graph_docs_check.py`.
 
@@ -24,7 +24,10 @@ Nguồn: decorator trong `app/api/controllers/` cộng tiền tố `/api/v1` (xe
 | `GET` | `/api/v1/chat-sessions/{session_id}` | `app/api/controllers/chat_session.py` | `get_chat_session` | [09](09-chat-sessions-streaming.md) |
 | `PUT` | `/api/v1/chat-sessions/{session_id}` | `app/api/controllers/chat_session.py` | `update_chat_session` | [09](09-chat-sessions-streaming.md) |
 | `GET` | `/api/v1/chat-sessions/{session_id}/events` | `app/api/controllers/chat.py` | `list_session_events` | [09](09-chat-sessions-streaming.md) |
+| `POST` | `/api/v1/chat-sessions/{session_id}/plan/approve` | `app/api/controllers/chat_session.py` | `approve_session_plan` | [09](09-chat-sessions-streaming.md) |
 | `GET` | `/api/v1/chat/commands` | `app/api/controllers/chat.py` | `list_chat_commands` | [09](09-chat-sessions-streaming.md) |
+| `GET` | `/api/v1/chat/interactions/pending-by-run/{run_id}` | `app/api/controllers/chat.py` | `get_pending_interaction_by_run` | [09](09-chat-sessions-streaming.md) |
+| `GET` | `/api/v1/chat/interactions/pending-by-session/{session_id}` | `app/api/controllers/chat.py` | `get_pending_interaction_by_session` | [09](09-chat-sessions-streaming.md) |
 | `POST` | `/api/v1/chat/interactions/{interaction_id}/answer` | `app/api/controllers/chat.py` | `answer_chat_interaction` | [09](09-chat-sessions-streaming.md) |
 | `POST` | `/api/v1/chat/stream` | `app/api/controllers/chat.py` | `stream_chat` | [09](09-chat-sessions-streaming.md) |
 | `POST` | `/api/v1/chat/stream/{run_id}/cancel` | `app/api/controllers/chat.py` | `cancel_chat_stream` | [09](09-chat-sessions-streaming.md) |

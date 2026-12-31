@@ -62,6 +62,68 @@ class ChatSessionService(BaseService[ChatSession, ChatSessionCreate, ChatSession
             key = self.uow.user_llm_keys.get(key_id)
             if not key or key.user_id != user_id:
                 raise HTTPException(status_code=400, detail="LLM key not found")
+        plan_active = changes.pop("plan_active", None)
+        if plan_active is not None:
+            metadata = dict(session.metadata_ or {})
+            plan = dict(metadata.get("plan") or {})
+            previous_active = bool(plan.get("active"))
+            plan["active"] = bool(plan_active)
+            metadata["plan"] = plan
+            changes["metadata_"] = metadata
+            if bool(plan_active) != previous_active:
+                from app.services.chat.session_events import append_session_events
+
+                _doc = plan.get("doc") if isinstance(plan.get("doc"), dict) else {}
+                append_session_events(
+                    self.session_repo.db,
+                    session_id=session.id,
+                    run_id=None,
+                    events=[{
+                        "event_type": "plan.mode_changed",
+                        "schema_version": 2,
+                        "payload": {
+                            "active": bool(plan_active),
+                            "revision": _doc.get("revision"),
+                            "title": _doc.get("title"),
+                        },
+                    }],
+                )
         if changes and set(changes) == {"llm_key_id"}:
             return self.session_repo.update_llm_key(session, changes.get("llm_key_id"))
         return self.repo.update(session, changes)
+
+    @service_boundary("Approve Session Plan")
+    def approve_plan(self, session_id: uuid.UUID, user_id: uuid.UUID) -> ChatSession:
+        session = self.repo.get(session_id)
+        if not session or session.user_id != user_id:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        metadata = dict(session.metadata_ or {})
+        plan = dict(metadata.get("plan") or {})
+        doc = plan.get("doc")
+        if not isinstance(doc, dict) or not doc.get("content"):
+            raise HTTPException(status_code=404, detail="No plan document for this session")
+        if doc.get("status") == "approved":
+            raise HTTPException(status_code=409, detail="Plan already approved")
+        plan["doc"] = {**doc, "status": "approved"}
+        plan["active"] = False
+        plan["pending_execution"] = True
+        metadata["plan"] = plan
+        from app.services.chat.session_events import append_session_events
+
+        append_session_events(
+            self.session_repo.db,
+            session_id=session.id,
+            run_id=None,
+            events=[{
+                "event_type": "plan.approved",
+                "schema_version": 2,
+                "payload": {
+                    "revision": doc.get("revision"),
+                    "title": doc.get("title"),
+                    "filename": doc.get("filename"),
+                    "goal": doc.get("goal"),
+                    "run_id": doc.get("run_id"),
+                },
+            }],
+        )
+        return self.repo.update(session, {"metadata_": metadata})

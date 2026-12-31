@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 
 from app.models.chat_stream_run import ChatStreamRun
 from app.repositories.chat_stream_run import ChatStreamRunRepository
+from app.services.agent.runtime.sse_payloads import complete_public_citations
 from app.shared.enums import ChatStreamStatus
 
 
@@ -51,10 +52,15 @@ class ChatStreamIdempotencyHandler:
         if run.status == ChatStreamStatus.COMPLETED and run.user_message_id and run.assistant_message_id:
             assistant_message = self.message_repo.get(run.assistant_message_id)
             if assistant_message:
+                metadata = assistant_message.metadata_ or {}
                 return {
                     "replay_content": assistant_message.content,
                     "replay_prompt_tokens": assistant_message.prompt_tokens,
                     "replay_completion_tokens": assistant_message.completion_tokens,
+                    "replay_citations": complete_public_citations(
+                        [],
+                        metadata.get("citation_evidence") or [],
+                    ),
                 }
         if run.status in {ChatStreamStatus.STARTED, ChatStreamStatus.STREAMING}:
             raise HTTPException(

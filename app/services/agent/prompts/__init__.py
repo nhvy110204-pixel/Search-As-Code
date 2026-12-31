@@ -21,6 +21,7 @@ _ALLOWED_PROMPTS = frozenset({
     "finalizer_repair_system.txt",
     "finalizer_system.txt",
     "memory_consolidator_system.txt",
+    "plan_title_system.txt",
     "planner_system.txt",
     "scope_classify_system.txt",
     "verify_facet_system.txt",

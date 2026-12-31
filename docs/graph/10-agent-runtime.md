@@ -12,7 +12,7 @@
 
 | File | Vai trò | Entry quan trọng |
 |---|---|---|
-| `app/services/agent/runtime/loop.py` | **Dispatcher trung tâm**: resolve mode → rẽ nhánh free-loop / search+synthesis / plan-gate / sandbox-gate → memory extraction cuối | `AgentLoopRunner.run`, `_dispatch_run`, `_plan_review_gate`, `_sandbox_approval_gate` |
+| `app/services/agent/runtime/loop.py` | **Dispatcher trung tâm**: resolve mode → rẽ nhánh free-loop / search+synthesis / trình bày plan bền theo phiên / sandbox-gate → memory extraction cuối | `AgentLoopRunner.run`, `_dispatch_run`, `_present_plan_document`, `_sandbox_approval_gate` |
 | `app/services/agent/runtime/loop_context.py` | Host glue: `AgentHost`/`NodeHost` nối steps với loop, lỗi phân loại recoverable/terminal, snapshot draft | `AgentHost`, `RecoverableAgentError`, `TerminalAgentError` |
 | `app/services/agent/runtime/state.py` | Trạng thái một lượt chạy: identity, hội thoại, bằng chứng, synthesis, metrics | `AgentRunState`, `RunIdentity`, `SynthesisState` |
 | `app/services/agent/runtime/free_loop_runner.py` | FREE_LOOP (mode chat): model tự chọn tool vòng lặp với gateway native tools | `run_free_loop` |

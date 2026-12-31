@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 _REQUEST_KEY = "ragflash:interaction:{interaction_id}:request"
 _ANSWER_KEY = "ragflash:interaction:{interaction_id}:answer"
+_RUN_INDEX_KEY = "ragflash:interaction:by-run:{run_id}"
+_SESSION_INDEX_KEY = "ragflash:interaction:by-session:{session_id}"
 
 
 _POLL_INTERVAL_S = 0.2
@@ -253,6 +255,17 @@ class InteractionBroker:
                 ttl_s,
                 json.dumps(request.to_dict(), ensure_ascii=False),
             )
+            redis.setex(
+                _RUN_INDEX_KEY.format(run_id=request.run_id),
+                ttl_s,
+                request.id,
+            )
+            if request.session_id:
+                redis.setex(
+                    _SESSION_INDEX_KEY.format(session_id=request.session_id),
+                    ttl_s,
+                    request.id,
+                )
         except Exception:
             logger.warning(
                 "Could not publish interaction request to Redis interaction_id=%s",
@@ -366,8 +379,48 @@ class InteractionBroker:
                     continue
             await asyncio.sleep(_POLL_INTERVAL_S)
 
+    def get_by_run(self, run_id: str) -> InteractionRequest | None:
+        for pending in self._pending.values():
+            if pending.request.run_id == str(run_id):
+                return pending.request
+        interaction_id = self._read_redis(_RUN_INDEX_KEY.format(run_id=str(run_id)))
+        if not interaction_id:
+            return None
+        return self.get(interaction_id)
+
+    def get_by_session(self, session_id: str) -> InteractionRequest | None:
+        for pending in self._pending.values():
+            if pending.request.session_id == str(session_id):
+                return pending.request
+        interaction_id = self._read_redis(
+            _SESSION_INDEX_KEY.format(session_id=str(session_id))
+        )
+        if not interaction_id:
+            return None
+        return self.get(interaction_id)
+
     def release(self, interaction_id: str) -> None:
-        self._pending.pop(interaction_id, None)
+        pending = self._pending.pop(interaction_id, None)
+        redis = redis_cache_service.redis
+        if redis is None:
+            return
+        try:
+            if pending is not None:
+                run_index_key = _RUN_INDEX_KEY.format(run_id=pending.request.run_id)
+                if redis.get(run_index_key) == interaction_id:
+                    redis.delete(run_index_key)
+                if pending.request.session_id:
+                    session_index_key = _SESSION_INDEX_KEY.format(
+                        session_id=pending.request.session_id
+                    )
+                    if redis.get(session_index_key) == interaction_id:
+                        redis.delete(session_index_key)
+        except Exception:
+            logger.warning(
+                "Could not clear interaction run index interaction_id=%s",
+                interaction_id,
+                exc_info=True,
+            )
 
 
 _default_broker: InteractionBroker | None = None

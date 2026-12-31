@@ -40,29 +40,42 @@ async def search_loop(runner: Any, run_state: AgentRunState, config: Any) -> Non
     values = run_state.values
     runner._emit("agent.plan", {"status": "started"})
     plan_started = time.perf_counter()
+    if runner._is_plan_gated(run_state):
+        existing_doc = values.get("plan_doc_existing") or {}
+        if isinstance(existing_doc, dict) and existing_doc.get("content"):
+            goal = str(existing_doc.get("goal") or values.get("directive") or "")
+            values["plan_goal"] = goal
+            feedback = str(values.get("directive") or "")
+            lang = str(getattr(run_state.identity, "response_language", "") or "")
+            if lang.lower().startswith("en"):
+                values["directive"] = (
+                    f"{goal}\n\n[User revision request: {feedback}]"
+                    f"\n\n[Current plan:\n{existing_doc.get('content')}]"
+                )
+            else:
+                values["directive"] = (
+                    f"{goal}\n\n[Người dùng góp ý sửa kế hoạch: {feedback}]"
+                    f"\n\n[Bản kế hoạch hiện tại:\n{existing_doc.get('content')}]"
+                )
     await runner._step("planner", run_state, config)
 
     if runner._is_plan_gated(run_state):
-        approved = await runner._plan_review_gate(run_state, config)
-        if not approved:
-            runner._emit(
-                "agent.plan",
-                {
-                    "status": "completed",
-                    "content": "Kế hoạch đã dừng ở bước duyệt của bạn.",
-                    "duration_ms": int((time.perf_counter() - plan_started) * 1000),
-                },
-            )
-            return
+        await runner._present_plan_document(run_state, config)
 
     runner._emit(
         "agent.plan",
         {
             "status": "completed",
-            "content": "Đang tìm và đối chiếu tài liệu...",
+            "content": (
+                "Kế hoạch đã sẵn sàng để xem xét."
+                if values.get("plan_presented")
+                else "Đang tìm và đối chiếu tài liệu..."
+            ),
             "duration_ms": int((time.perf_counter() - plan_started) * 1000),
         },
     )
+    if values.get("plan_presented"):
+        return
 
     _snapshot = run_state.mode_snapshot
     if (

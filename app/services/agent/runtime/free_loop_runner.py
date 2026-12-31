@@ -202,7 +202,6 @@ async def run_free_loop(runner: Any, run_state: AgentRunState, config: Any) -> N
         messages.append(
             SystemMessage(content=_free_loop_scope_message(_chat_policy))
         )
-
     _legacy_projected = project_tool_history(
         list(values.get("conversation_history") or []),
         registry=registry,
@@ -282,6 +281,16 @@ async def run_free_loop(runner: Any, run_state: AgentRunState, config: Any) -> N
             run_state.identity.run_id,
         )
     messages.extend(_history_projected)
+    _session_plan_context = str(values.get("session_plan_context") or "").strip()
+    if _session_plan_context:
+        messages.append(
+            SystemMessage(
+                content=(
+                    "Session plan context (the current plan document of this "
+                    f"conversation):\n{_session_plan_context}"
+                )
+            )
+        )
     directive = str(values.get("directive") or run_state.identity.directive or "")
     if directive:
         messages.append(HumanMessage(content=directive))

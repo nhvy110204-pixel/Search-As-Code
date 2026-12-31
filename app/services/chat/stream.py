@@ -78,6 +78,7 @@ from app.services.agent.commands import (
     resolve_command,
     resolve_commands,
 )
+from app.services.agent.modes.plan import build_session_plan_context
 from app.services.agent.modes.router import ModeRouter
 from app.services.agent.runtime.cancellation import (
     CancellationController,
@@ -184,6 +185,34 @@ class ChatStreamService:
         self.validator.validate_message(content)
 
         requested_mode = ModeRouter().resolve_requested(payload.mode)
+
+        _plan_session = self.session_repo.get(payload.session_id)
+        if _plan_session is not None:
+            self.db.expire(_plan_session)
+        _plan_state = ((_plan_session.metadata_ or {}).get("plan") or {}) if _plan_session else {}
+        logger.info(
+            "plan state session_id=%s active=%s pending=%s has_doc=%s",
+            payload.session_id,
+            bool(_plan_state.get("active")) if isinstance(_plan_state, dict) else False,
+            bool(_plan_state.get("pending_execution")) if isinstance(_plan_state, dict) else False,
+            bool(_plan_state.get("doc")) if isinstance(_plan_state, dict) else False,
+        )
+        if not isinstance(_plan_state, dict):
+            _plan_state = {}
+        _plan_doc_existing = _plan_state.get("doc") if _plan_state.get("active") else None
+        _plan_execution_content: str | None = None
+        _plan_active = bool(_plan_state.get("active"))
+        if _plan_state.get("pending_execution") and _plan_state.get("doc") and _plan_session is not None:
+            _plan_execution_content = str(_plan_state["doc"].get("content") or "")
+            requested_mode = "normal"
+            _plan_active = False
+            _plan_doc_existing = None
+        elif _plan_active:
+            requested_mode = "plan"
+
+        _session_plan_context: str | None = None
+        if not _plan_execution_content and not _plan_active:
+            _session_plan_context = build_session_plan_context(_plan_state.get("doc")) or None
 
         idempotent_run = self.idempotency.get_idempotent_run(user.id, payload.client_request_id)
         if idempotent_run:
@@ -442,6 +471,8 @@ class ChatStreamService:
 
         if (
             requested_mode != "chat"
+            and not _plan_active
+            and not _plan_execution_content
             and get_runtime_bool("HISTORY_FOLLOWUP_ENABLED", True)
             and should_classify(content, conversation_history)
         ):
@@ -550,12 +581,12 @@ class ChatStreamService:
         cache_mode = requested_mode or "normal"
         query_hash = (
             None
-            if _followup_mode == "meta" or requested_mode == "chat"
+            if _followup_mode == "meta" or requested_mode == "chat" or _plan_active or _plan_execution_content
             else semantic_query_hash(effective_query, response_language, cache_mode)
         )
         cache_lookup_started = time.perf_counter()
         cached_answer, lock_acquired = None, False
-        if _followup_mode != "meta" and requested_mode != "chat":
+        if _followup_mode != "meta" and requested_mode != "chat" and not _plan_active and not _plan_execution_content:
             try:
                 cached_answer, lock_acquired = await semantic_cache.get_or_lock(
                     effective_query,
@@ -729,6 +760,14 @@ class ChatStreamService:
         except Exception as e:
             logger.warning("Failed to invalidate the chat history cache: %s", e)
 
+        if _plan_execution_content:
+            self.db.expire(chat_session)
+            _meta = dict(chat_session.metadata_ or {})
+            _plan_now = dict(_meta.get("plan") or {})
+            _plan_now["pending_execution"] = False
+            _meta["plan"] = _plan_now
+            chat_session.metadata_ = _meta
+
         run = self._create_stream_run(
             user.id,
             payload.session_id,
@@ -807,6 +846,10 @@ class ChatStreamService:
                 disabled_commands=list(_turn_preferences["disabled_commands"]),
                 citation_mode_default=_turn_preferences["citation_mode_default"],
                 mode=requested_mode,
+                plan_active=_plan_active,
+                plan_doc_existing=_plan_doc_existing,
+                plan_execution_content=_plan_execution_content,
+                session_plan_context=_session_plan_context,
                 followup_mode=_followup_mode,
                 followup_rewritten_query=_followup_rewritten,
                 scope_block_reason=_scope_block_reason,
@@ -1125,6 +1168,11 @@ class ChatStreamService:
                     "completion_tokens": prepared.replay_completion_tokens,
                     "stage_timings_ms": prepared.stage_timings_ms,
                     "is_replay": True,
+                    **(
+                        {"execution_mode": prepared.replay_execution_mode}
+                        if getattr(prepared, "replay_execution_mode", None)
+                        else {}
+                    ),
                 },
             )
             return
@@ -1392,6 +1440,13 @@ class ChatStreamService:
         else:
             directive_text = "Analyze project sources"
 
+        if getattr(prepared, "plan_execution_content", None):
+            directive_text = (
+                "Thực thi kế hoạch đã duyệt sau đây, trả lời kèm trích dẫn:\n\n"
+                f"{prepared.plan_execution_content}\n\n"
+                f"[Yêu cầu hiện tại của người dùng: {directive_text}]"
+            )
+
         _disabled_commands = getattr(prepared, "disabled_commands", None) or []
         _command_definitions = _resolve_turn_commands(
             prepared.commands or ([prepared.command] if prepared.command else []),
@@ -1416,6 +1471,8 @@ class ChatStreamService:
         initial_state = {
             "task_id": str(prepared.sac_task_id or prepared.run_id),
             "directive": directive_text,
+            "plan_active": bool(getattr(prepared, "plan_active", False)),
+            "plan_doc_existing": getattr(prepared, "plan_doc_existing", None),
             "citation_mode": citation_mode,
             "command": _command_definition.id if _command_definition else None,
             "commands": [d.id for d in _command_definitions],
@@ -1427,6 +1484,7 @@ class ChatStreamService:
 
             "chat_mode_policy": getattr(prepared, "chat_mode_policy", None),
             "conversation_history": prepared.conversation_history or [],
+            "session_plan_context": getattr(prepared, "session_plan_context", None) or "",
 
             "history_events": list(getattr(prepared, "history_events", None) or []),
 
@@ -1490,6 +1548,8 @@ class ChatStreamService:
             if (
                 getattr(prepared, "followup_mode", None) == "meta"
                 and getattr(prepared, "mode", None) != "chat"
+                and not getattr(prepared, "plan_active", False)
+                and not getattr(prepared, "plan_execution_content", None)
             ):
                 _meta = await self._run_meta_answer(
                     prepared,
@@ -1974,7 +2034,7 @@ class ChatStreamService:
                             "tps": 0,
                             "produced_files": [],
                             "is_fallback": False,
-                            "execution_mode": "sac",
+                            "execution_mode": "plan_presented" if run_state.values.get("plan_presented") else "sac",
                             "stage_timings_ms": dict(timings.stage_timings_ms),
                         },
                     )
@@ -2378,6 +2438,17 @@ class ChatStreamService:
             messages=[],
             client_request_id=run.client_request_id,
             replay_content=replay_data.get("replay_content"),
+            replay_execution_mode=(
+                "plan_presented"
+                if (
+                    run.session is not None
+                    and isinstance((run.session.metadata_ or {}).get("plan"), dict)
+                    and isinstance(((run.session.metadata_ or {}).get("plan") or {}).get("doc"), dict)
+                    and str((((run.session.metadata_ or {}).get("plan") or {}).get("doc") or {}).get("run_id") or "") == str(run.id)
+                )
+                else None
+            ),
+            replay_citations=replay_data.get("replay_citations") or [],
             replay_prompt_tokens=replay_data.get("replay_prompt_tokens", 0),
             replay_completion_tokens=replay_data.get("replay_completion_tokens", 0),
         )

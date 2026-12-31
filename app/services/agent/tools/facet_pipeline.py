@@ -230,6 +230,7 @@ class FacetPipeline:
 
         command_instruction = str(state.get("command_instruction") or "")
         command_exhaustive = bool(state.get("command_exhaustive"))
+        session_plan_context = str(state.get("session_plan_context") or "")
 
         if not tracker.facets:
             plan = await self._registry.execute("facet.plan", ctx, {"directive": directive})
@@ -469,7 +470,7 @@ class FacetPipeline:
                 compose_calls.append(ToolCallRequest("answer.compose_facet", {
                     "facet": facet.text, "directive": directive,
                     "evidence": per_facet_entries[idx], "response_language": language,
-                    "instruction": command_instruction,
+                    "instruction": command_instruction, "session_plan_context": session_plan_context,
                 }))
         drafts: dict[int, str] = {}
         if compose_calls:
@@ -503,7 +504,7 @@ class FacetPipeline:
                     "answer.compose_facet", ctx,
                     {"facet": facet.text, "directive": directive,
                      "evidence": per_facet_entries[idx], "response_language": language,
-                     "instruction": command_instruction,
+                     "instruction": command_instruction, "session_plan_context": session_plan_context,
                      "feedback": "; ".join(reasons)[:500]},
                 )
                 if retry.content:
@@ -519,7 +520,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
-                         "instruction": command_instruction,
+                         "instruction": command_instruction, "session_plan_context": session_plan_context,
                          "feedback": violations[0].message[:500]},
                     )
                     if retry.content:
@@ -555,7 +556,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
-                         "instruction": command_instruction,
+                         "instruction": command_instruction, "session_plan_context": session_plan_context,
                          "feedback": premise_violations[0].message[:500]},
                     )
                     if retry.content:
@@ -595,7 +596,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
-                         "instruction": command_instruction,
+                         "instruction": command_instruction, "session_plan_context": session_plan_context,
                          "feedback": money_violations[0].message[:500]},
                     )
                     if retry.content:
@@ -631,7 +632,7 @@ class FacetPipeline:
                         "answer.compose_facet", ctx,
                         {"facet": facet.text, "directive": directive,
                          "evidence": per_facet_entries[idx], "response_language": language,
-                         "instruction": command_instruction,
+                         "instruction": command_instruction, "session_plan_context": session_plan_context,
                          "feedback": (f"Các số sau không có trong đoạn trích được trích dẫn: {', '.join(_grounding[:6])}. Chỉ dùng số có trong đoạn trích hoặc trong câu hỏi, hoặc suy ra bằng phép tính ghi rõ các số hạng.")[:500]},
                     )
                     if retry.content:
@@ -830,7 +831,7 @@ class FacetPipeline:
                     "answer.compose_facet", ctx,
                     {"facet": tracker.facets[target_idx].text, "directive": directive,
                      "evidence": per_facet_entries[target_idx], "response_language": language,
-                     "instruction": command_instruction,
+                     "instruction": command_instruction, "session_plan_context": session_plan_context,
                      "feedback": violation.message[:500]},
                 )
                 if retry.content:

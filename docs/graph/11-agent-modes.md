@@ -15,7 +15,7 @@
 | `app/services/agent/modes/contract.py` | Hợp đồng: enum mode/strategy, `BudgetProfile`, định nghĩa tĩnh `ModeDefinition`, ảnh chụp lúc chạy `ModeSnapshot` | `AgentMode`, `LoopStrategy`, `ModeSnapshot.from_definition` |
 | `app/services/agent/modes/registry.py` | Đăng ký 4 mode đang bật; mode lạ fail-closed về NORMAL | `build_default_mode_registry`, `ModeRegistry.get` |
 | `app/services/agent/modes/router.py` | Phân giải ưu tiên state→session→settings→`AGENT_DEFAULT_MODE`; `resolve_requested` validate mode client gửi | `ModeRouter.resolve`, `resolve_requested`, `resolve_for_state` |
-| `app/services/agent/modes/plan.py` | Dựng văn bản kế hoạch (mục tiêu + facets + bước chạy) để plan-gate hiển thị | `build_plan_document` |
+| `app/services/agent/modes/plan.py` | Dựng văn bản kế hoạch (mục tiêu + facets + bước chạy) để runtime trình bày và lưu xuống phiên | `build_plan_document` |
 | `app/services/agent/modes/__init__.py` | Export contract/registry/router | — |
 
 ## 3. Bốn mode hiện hành (registry.py)
@@ -24,7 +24,7 @@
 |---|---|---|---|
 | `normal` ("Tài liệu") | `SIMPLE_PIPELINE` | planner → finalizer → citation_validator → memory_extractor | Grounded QA trên tài liệu, **không chạy code**. Có facet-pipeline bên dưới ([14](14-agent-tools.md)) |
 | `chat` ("Thường") | `FREE_LOOP` | model_loop | Model tự quyết gọi tool hay trả lời; cổng `ask_user`; budget 8 turns/10 tool calls |
-| `plan` ("Plan") | `PLAN_GATED_LOOP` | planner → **plan_gate** → reasoner → executor → ... → memory_extractor | Hiện kế hoạch, chờ duyệt (`approval_gates=("plan_review",)`), từ chối thì dừng |
+| `plan` ("Plan") | `PLAN_GATED_LOOP` | planner → **present plan** → (lượt sau) duyệt → grounded execution | Plan là trạng thái bền theo phiên (metadata `plan`: active/doc/pending_execution): mỗi lượt chat khi plan đang draft là một góp ý sửa plan, lượt kết thúc bằng việc trình bày (không treo broker); `POST /chat-sessions/{id}/plan/approve` mới thực thi. Tắt plan bằng cách đổi mode của phiên (`plan_active`) |
 | `sac` ("SaC") | `AGENT_LOOP` (kế thừa normal + sandbox) | như legacy normal + `sandbox.exec` | Reasoner viết code SDK chạy sandbox ([17](17-guardrails-sandbox.md)); cổng duyệt `sandbox_exec`; fallback `direct_rag_fallback` |
 
 `deep_research` có trong enum `AgentMode` nhưng **chưa đăng ký** trong `build_default_mode_registry` — gửi mode này sẽ fail-closed về `normal`.
@@ -41,6 +41,7 @@
 - Muốn thêm mode: (1) thêm enum nếu cần, (2) đăng ký factory trong `build_default_mode_registry`, (3) thêm vào `AGENT_MODES_ENABLED` (settings) — thiếu bước 3 thì mode không bao giờ dùng được, và `normal` luôn được đăng ký bất kể cấu hình.
 - `tools_used` trong định nghĩa là **khai báo để hiển thị/kiểm chứng**, không tự nó chặn tool: việc chặn thật nằm ở mount/registry của [14](14-agent-tools.md) + strategy dispatch ở [10](10-agent-runtime.md). Đừng tưởng sửa danh sách này là xong gating.
 - Budget của mode (`BudgetProfile`) ghi đè mặc định toàn cục trong lượt đó: đổi budget hiển thị ở đây phải khớp nơi tiêu thụ (`runtime/loop_context`, [14](14-agent-tools.md) `tool_calling`).
+- **Plan bền theo phiên (pattern deepseek):** plan mode là trạng thái ghi trong metadata của phiên (`plan.active`, `plan.doc`, `plan.pending_execution`) — bật/tắt qua `PUT /chat-sessions/{id}` với `plan_active`, duyệt qua `POST /chat-sessions/{id}/plan/approve`. Khi phiên đang active, *mọi* lượt chat đều bị ép về mode `plan` ở prepare ([09](09-chat-sessions-streaming.md)): planner chạy với goal cũ + góp ý của lượt hiện tại gắn vào directive, bản plan mới được lưu xuống metadata (tăng `revision`, giữ `goal`) và lượt kết thúc bằng `execution_mode=plan_presented` — không còn broker chặn lượt. Lượt grounded đầu tiên sau khi duyệt nhận toàn văn plan đã duyệt qua directive đúng một lần (cờ `pending_execution` bị tiêu thụ trong cùng transaction tạo run); các lượt plan/plan-execution không qua semantic cache. Tên plan do node LLM đặt (`agent.plan_title`); bản đầu không có hậu tố phiên bản, từ bản sửa thứ hai mới thêm `v{revision}`, filename slug hoá từ tên đó. Chat chỉ hiện brief ngắn (tiêu đề + mục tiêu + hạng mục chính + câu dẫn tới file), toàn văn chỉ nằm trong tài liệu plan; thẻ settled cuối lượt tự mở tài liệu đó khi người dùng bấm Mở (không auto-open right-panel). Vòng đời plan được ghi vào `session_events` (`plan.presented` kèm toàn văn + `loop.model_request`/`loop.round` cho node đặt tên, `plan.approved`, `plan.mode_changed`) để loop trace và việc khôi phục có nguồn truy vết; `metadata.plan` là projection đọc nhanh, kèm `history` tối đa 20 revision đã sửa. Khi phiên có plan doc, snapshot plan (title/status/revision/goal/toàn văn, cắt ở 8000 ký tự) được prepare dựng một lần và tiêm vào ngữ cảnh của **mọi mode** (free-loop: system message; grounded: finalizer + facet compose) bất kể cờ active — active chỉ quyết định ép plan mode/revision, không quyết định model có thấy plan hay không.
 - Preferences user cũng có thể đặt mode mặc định ([02](02-auth-users-settings.md) `ModePreference`) — validate qua registry này.
 
 ## 6. Liên kết graph
