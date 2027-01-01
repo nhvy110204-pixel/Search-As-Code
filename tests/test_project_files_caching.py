@@ -13,7 +13,7 @@ from app.services.document.document_service import DocumentService
 from app.schemas.dto.document import DocumentCreate, DocumentUpdate
 from app.guardrails.router import check_query_relevance
 from app.services.agent.steps.executor import executor_node
-from app.guardrails.sandbox import SandboxExecutor
+from app.guardrails.sandbox import ExecutionResult, SandboxExecutor
 from app.sdk.low_level.retrieval import retrieve
 
 @pytest.fixture
@@ -208,7 +208,9 @@ def test_document_service_invalidates_cache(mock_redis_service):
 async def test_executor_node_propagates_project_id(mock_validate, mock_executor_class):
     mock_validate.return_value = []
     mock_executor_inst = MagicMock()
-    mock_executor_inst.execute = AsyncMock(return_value=MagicMock())
+    mock_executor_inst.execute = AsyncMock(
+        return_value=ExecutionResult(stdout="hello\n", stderr="", returncode=0)
+    )
     mock_executor_class.return_value = mock_executor_inst
     
     project_id = str(uuid.uuid4())

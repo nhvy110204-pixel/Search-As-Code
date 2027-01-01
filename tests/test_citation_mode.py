@@ -271,6 +271,10 @@ async def test_missing_citation_mode_key_keeps_legacy_verify(monkeypatch):
 
 # --------------------------------------------------- resolution + DTO shape
 def test_resolve_citation_mode_payload_then_settings_default(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.admin.runtime_config_service.get_runtime_str",
+        lambda _key, _default="": settings.CITATION_MODE_DEFAULT,
+    )
     assert _resolve_citation_mode("verified") == "verified"
     assert _resolve_citation_mode("off") == "off"
     monkeypatch.setattr(settings, "CITATION_MODE_DEFAULT", "verified")
@@ -284,6 +288,10 @@ def test_resolve_citation_mode_payload_then_settings_default(monkeypatch):
 
 
 def test_backend_does_not_parse_cite_prefix_from_message_text(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.admin.runtime_config_service.get_runtime_str",
+        lambda _key, _default="": settings.CITATION_MODE_DEFAULT,
+    )
     # Point 1 of the /cite design: the backend only ever reads the
     # structured field. A "/cite" prefix left in the message text (the
     # frontend is responsible for stripping it) must not change the mode.

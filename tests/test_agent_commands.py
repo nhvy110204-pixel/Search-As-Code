@@ -261,6 +261,10 @@ def test_dto_command_pattern():
 def test_resolve_citation_mode_order(monkeypatch):
     explain = resolve_command("explain")
     table = resolve_command("table")
+    monkeypatch.setattr(
+        "app.services.admin.runtime_config_service.get_runtime_str",
+        lambda _key, _default="": settings.CITATION_MODE_DEFAULT,
+    )
     monkeypatch.setattr(settings, "CITATION_MODE_DEFAULT", "off")
     # Explicit field beats the command suggestion.
     assert _resolve_citation_mode("off", explain) == "off"

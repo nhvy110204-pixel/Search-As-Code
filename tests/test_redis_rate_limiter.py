@@ -26,9 +26,9 @@ def test_concurrent_rate_limiting_triggered(mock_redis_service, validator):
     
     user_id = uuid.uuid4()
     
-    # Simulating 3 active concurrent streams (equal to default limit)
+    # Simulating concurrent streams at the plan limit
     mock_redis.zcard.side_effect = [
-        3, # Count for concurrent check
+        LIMITS.concurrent_streams, # Count for concurrent check
         0, # Count for minute check
         0  # Count for daily check
     ]
@@ -105,10 +105,11 @@ def test_free_plan_blocks_second_concurrent_stream(mock_redis_service, validator
     mock_redis_service.redis = mock_redis
 
     user_id = uuid.uuid4()
-    mock_redis.zcard.side_effect = [1, 0, 0]
+    free_plan = get_plan("free")
+    mock_redis.zcard.side_effect = [free_plan.concurrent_streams, 0, 0]
 
     with pytest.raises(HTTPException) as exc_info:
-        validator.enforce_rate_limits(user_id, get_plan("free"))
+        validator.enforce_rate_limits(user_id, free_plan)
 
     assert exc_info.value.status_code == 429
     assert "Too many active chat streams" in exc_info.value.detail

@@ -19,6 +19,7 @@ from app.services.agent.tools.catalog.web import (
     web_fetch_handler,
     web_search_handler,
 )
+from app.config.settings import settings
 from app.services.agent.tools.contract import ToolContext, ToolMode
 
 PUBLIC_IP = "93.184.216.34"  # example.com's well-known public address
@@ -97,6 +98,9 @@ async def test_search_merges_multiple_queries(monkeypatch):
 @pytest.mark.anyio
 async def test_search_without_key_is_not_configured(monkeypatch):
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    monkeypatch.setattr(settings, "TAVILY_API_KEY", "")
+    monkeypatch.setattr(settings, "BRAVE_API_KEY", "")
 
     def handler(request):  # pragma: no cover - must never be called
         raise AssertionError("HTTP must not be called without a key")
