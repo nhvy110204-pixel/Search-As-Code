@@ -25,7 +25,7 @@
 
 | File | Vai trò | Entry quan trọng |
 |---|---|---|
-| `app/services/agent/tools/facet_pipeline.py` | Điều phối facet: chạy từng facet (plan→retrieve→compose→verify), quản ngân sách tool của facet/run, kiểm numeric consistency | `FacetPipeline` |
+| `app/services/agent/tools/facet_pipeline.py` | Điều phối facet: chạy từng facet (plan→retrieve→compose→verify), facet thiếu bằng chứng hoặc coverage yếu (overlap thuật ngữ tốt nhất < 0.5) được bổ sung đúng một lần `retrieval.fanout` với `variants=[facet]` (`base_query` là directive, SDK tự gắn vào từng variant), quản ngân sách tool của facet/run, kiểm numeric consistency | `FacetPipeline` |
 | `app/services/agent/tools/facet_evidence.py` | Chọn/lọc hits làm bằng chứng của facet, đối chiếu evidence registry + citation evidence | `select_evidence_hits`, `resolve_evidence_registry` |
 | `app/services/agent/tools/facet_split.py` | Tách câu hỏi dài thành các facet con (cắt theo câu/đoạn, gộp nhóm) | `split_facets`, `facet_groups_for_split` |
 | `app/services/agent/tools/numeric_consistency.py` | Kiểm nhất quán số học của câu trả lời: tổng ngày, phân bổ, band, tiền | `extract_total_days`, `extract_bands`, `NumericViolation` |

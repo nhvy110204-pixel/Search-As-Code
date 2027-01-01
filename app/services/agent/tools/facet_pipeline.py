@@ -388,7 +388,7 @@ class FacetPipeline:
                 continue
             fanout = await self._registry.execute(
                 "retrieval.fanout", ctx,
-                {"base_query": directive, "variants": list(dict.fromkeys([facet.text, directive]))},
+                {"base_query": directive, "variants": [facet.text]},
             )
             new_hits = [h for h in (fanout.sources or []) if isinstance(h, dict)]
             if not new_hits:
