@@ -58,7 +58,7 @@ Mỗi node còn liệt kê test riêng ở mục cuối của file node đó.
 | `scripts/backfill_memory_payloads.py` | Bù payload/vector memory cũ ([15](15-memory.md)) |
 | `scripts/retention_session_events.py` | Dọn/retention events theo hạn dùng |
 | `scripts/preload_reranker.py` | Tải trước model reranker ([07](07-retrieval-search-citations.md)) |
-| `scripts/graph_docs_check.py` | Kiểm tra bộ docs graph: file nào chưa thuộc node, link hỏng, file sinh (`graph.json`, `reference-*.md`) lỗi thời. Chạy không tham số để kiểm tra; `--write-all` để sinh lại các file đó sau khi đổi code. Đây là chốt chống trôi của graph — chạy trước khi giao việc liên quan cấu trúc/docs; CI (`.github/workflows/ci.yml`) tự chạy script này ở mỗi push/PR vào `main` cùng smoke test có Postgres service + migration, còn full suite chỉ chạy tay bằng `workflow_dispatch` (`continue-on-error` vì còn 31 lỗi tồn đọng đã biết) |
+| `scripts/graph_docs_check.py` | Kiểm tra bộ docs graph: file nào chưa thuộc node, link hỏng, file sinh (`graph.json`, `reference-*.md`) lỗi thời. Chạy không tham số để kiểm tra; `--write-all` để sinh lại các file đó sau khi đổi code. Đây là chốt chống trôi của graph — chạy trước khi giao việc liên quan cấu trúc/docs; CI (`.github/workflows/ci.yml`) tự chạy script này ở mỗi push/PR vào `main` cùng smoke test có Postgres service + migration, còn full suite chỉ chạy tay bằng `workflow_dispatch` và chặn kết quả (không còn `continue-on-error` — suite toàn bộ đã xanh) |
 
 Báo cáo eval nằm ở `backend/eval_reports/`; benchmark ở `benchmarks/sac_benchmark.py` + `benchmarks/questions.json` (kết quả trong `benchmarks/results/`).
 
@@ -88,4 +88,4 @@ Báo cáo eval nằm ở `backend/eval_reports/`; benchmark ở `benchmarks/sac_
 
 ## 7. Test của node này
 
-Chính là liệt kê ở mục 2. Kiểm tra nhanh toàn cục: `.venv/Scripts/python.exe -m pytest -q` (kỳ vọng: còn tồn đọng một số failure ở nhóm native-loop/SAC/SSE đã có trên HEAD trước đợt dọn comment — xem ghi chú trong báo cáo bàn giao).
+Chính là liệt kê ở mục 2. Kiểm tra nhanh toàn cục: `.venv/Scripts/python.exe -m pytest -q` (kỳ vọng xanh toàn bộ; tại thời điểm chốt đợt sửa 8 lỗi tồn đọng: 1256 passed, 6 skipped env-gated có từ trước).

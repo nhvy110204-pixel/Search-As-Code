@@ -90,7 +90,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    continue-on-error: true
     services:
       postgres:
         image: postgres:16-alpine

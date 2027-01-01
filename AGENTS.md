@@ -67,7 +67,7 @@ Trình tự đầy đủ (môi trường `.env`, xác minh `/health`, lỗi thư
 .venv/Scripts/python.exe scripts/graph_docs_check.py --write-all # sinh lại graph.json + các bảng reference sau khi đổi code
 ```
 
-Chạy script kiểm tra trước khi giao việc liên quan tới cấu trúc/docs. Nếu nó FAIL vì file sinh lỗi thời: chạy `--write-all`, không sửa tay các file `reference-*.md`/`graph.json`. CI (`.github/workflows/ci.yml`) tự chạy script này cùng smoke test (kèm Postgres service + migration) ở mỗi push/PR vào `main`; full test suite chỉ chạy tay qua `workflow_dispatch` và không chặn merge.
+Chạy script kiểm tra trước khi giao việc liên quan tới cấu trúc/docs. Nếu nó FAIL vì file sinh lỗi thời: chạy `--write-all`, không sửa tay các file `reference-*.md`/`graph.json`. CI (`.github/workflows/ci.yml`) tự chạy script này cùng smoke test (kèm Postgres service + migration) ở mỗi push/PR vào `main`; full test suite chỉ chạy tay qua `workflow_dispatch` và chặn kết quả (blocking).
 
 Lưu ý: test suite hiện còn tồn đọng một số failure ở nhóm native-loop/SAC/SSE có từ trước (đã kiểm chứng trên code gốc) — đối chiếu với danh sách trong `docs/graph/22-testing-eval-ops.md` trước khi kết luận regression do thay đổi của bạn.
 
