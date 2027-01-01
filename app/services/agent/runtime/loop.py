@@ -376,9 +376,11 @@ class AgentLoopRunner:
             str(existing.get("title_base") or existing.get("title") or "")
         )
         title_telemetry: dict[str, Any] | None = None
+        title_source = "reused"
         if existing_base and existing_base not in ("Kế hoạch thực thi", "Execution plan"):
             base_title = existing_base
         else:
+            title_source = "fallback"
             try:
                 generated = await generate_plan_base_title(
                     goal,
@@ -396,6 +398,8 @@ class AgentLoopRunner:
             base_title = strip_plan_version(str(base_title or "").strip()) or fallback_plan_base_title(
                 goal, language
             )
+            if title_telemetry:
+                title_source = "llm"
         plan_title = f"{base_title} v{revision}" if revision > 1 else base_title
         run_state.values["plan_title"] = plan_title
         run_state.values["plan_goal"] = goal
@@ -487,6 +491,18 @@ class AgentLoopRunner:
                     "tool_calls": [],
                 },
             })
+        _title_stage_payload: dict[str, Any] = {
+            "stage": "plan_title",
+            "kind": "plan_title",
+            "source": title_source,
+        }
+        if title_source == "llm" and title_telemetry:
+            _title_stage_payload["duration_ms"] = int(title_telemetry.get("duration_ms") or 0)
+        _turn_events.append({
+            "event_type": "loop.stage",
+            "schema_version": 2,
+            "payload": _title_stage_payload,
+        })
         _turn_events.append({
             "event_type": "plan.presented",
             "schema_version": 2,

@@ -57,7 +57,48 @@ async def search_loop(runner: Any, run_state: AgentRunState, config: Any) -> Non
                     f"{goal}\n\n[Người dùng góp ý sửa kế hoạch: {feedback}]"
                     f"\n\n[Bản kế hoạch hiện tại:\n{existing_doc.get('content')}]"
                 )
+    _had_seeded_facets = _state_has_seeded_facets(values)
+    _planner_started = time.perf_counter()
     await runner._step("planner", run_state, config)
+    _raw_facets = values.get("facets")
+    _facet_count = 0
+    if isinstance(_raw_facets, list):
+        _facet_count = sum(
+            1
+            for _item in _raw_facets
+            if str((_item.get("text") if isinstance(_item, dict) else _item) or "").strip()
+        )
+    if not _facet_count:
+        _tracker_state = values.get("facet_tracker_state")
+        if isinstance(_tracker_state, dict):
+            _facet_count = sum(
+                1
+                for _row in _tracker_state.get("facets") or []
+                if str((_row.get("text") if isinstance(_row, dict) else _row) or "").strip()
+            )
+    if not _facet_count:
+        _planner_source = "none"
+    elif _had_seeded_facets:
+        _planner_source = "seeded"
+    elif values.get("facet_tracker_state") or values.get("facet_groups"):
+        _planner_source = "deterministic"
+    else:
+        _planner_source = "seeded"
+    _session_events = values.get("session_events")
+    if not isinstance(_session_events, list):
+        _session_events = []
+        values["session_events"] = _session_events
+    _session_events.append({
+        "event_type": "loop.stage",
+        "schema_version": 2,
+        "payload": {
+            "stage": "planner",
+            "kind": "planner",
+            "facets": _facet_count,
+            "source": _planner_source,
+            "duration_ms": int((time.perf_counter() - _planner_started) * 1000),
+        },
+    })
 
     if runner._is_plan_gated(run_state):
         await runner._present_plan_document(run_state, config)

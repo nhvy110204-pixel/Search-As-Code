@@ -424,6 +424,19 @@ async def test_plan_presentation_persists_draft_and_ends_turn(monkeypatch):
     _event_types = [e.get("event_type") for e in result.values.get("session_events") or []]
     assert "loop.model_request" in _event_types and "loop.round" in _event_types
     assert "plan.presented" in _event_types
+    _stage_events = [
+        e for e in result.values.get("session_events") or []
+        if e.get("event_type") == "loop.stage"
+    ]
+    assert [e["payload"]["stage"] for e in _stage_events] == ["planner", "plan_title"]
+    assert all(e.get("schema_version") == 2 for e in _stage_events)
+    _planner_stage = _stage_events[0]["payload"]
+    assert _planner_stage["facets"] == 2
+    assert _planner_stage["source"] == "seeded"
+    assert _planner_stage["duration_ms"] >= 0
+    _title_stage = _stage_events[1]["payload"]
+    assert _title_stage["source"] == "llm"
+    assert _title_stage["duration_ms"] == 3
 
 
 @pytest.mark.anyio
@@ -455,6 +468,17 @@ async def test_plan_presentation_revision_increments_and_keeps_goal(monkeypatch)
     _event_types = [e.get("event_type") for e in result.values.get("session_events") or []]
     assert "plan.presented" in _event_types
     assert "loop.model_request" not in _event_types
+    _stage_events = [
+        e for e in result.values.get("session_events") or []
+        if e.get("event_type") == "loop.stage"
+    ]
+    assert [e["payload"]["stage"] for e in _stage_events] == ["planner", "plan_title"]
+    assert all(e.get("schema_version") == 2 for e in _stage_events)
+    assert _stage_events[0]["payload"]["facets"] == 2
+    assert _stage_events[0]["payload"]["source"] == "seeded"
+    _title_stage = _stage_events[1]["payload"]
+    assert _title_stage["source"] == "reused"
+    assert "duration_ms" not in _title_stage
 
 
 @pytest.mark.anyio
@@ -469,6 +493,17 @@ async def test_plan_title_falls_back_when_llm_fails(monkeypatch):
     _event_types = [e.get("event_type") for e in _result.values.get("session_events") or []]
     assert "plan.presented" in _event_types
     assert "loop.model_request" not in _event_types
+    _stage_events = [
+        e for e in _result.values.get("session_events") or []
+        if e.get("event_type") == "loop.stage"
+    ]
+    assert [e["payload"]["stage"] for e in _stage_events] == ["planner", "plan_title"]
+    assert all(e.get("schema_version") == 2 for e in _stage_events)
+    assert _stage_events[0]["payload"]["facets"] == 2
+    assert _stage_events[0]["payload"]["source"] == "seeded"
+    _title_stage = _stage_events[1]["payload"]
+    assert _title_stage["source"] == "fallback"
+    assert "duration_ms" not in _title_stage
 
 
 def test_build_session_plan_context_guidance():

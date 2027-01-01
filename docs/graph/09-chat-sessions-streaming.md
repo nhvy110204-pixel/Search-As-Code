@@ -14,7 +14,7 @@
 
 | File | Vai trò | Entry quan trọng |
 |---|---|---|
-| `app/api/controllers/chat.py` | `POST /stream`, `POST /interactions/{id}/answer` (ask_user/plan gate callback), `GET /commands`, `GET /chat-sessions/{id}/events`, `POST /cancel` | `stream_chat`, `cancel_chat_stream`, `list_chat_commands` |
+| `app/api/controllers/chat.py` | `POST /stream`, `POST /interactions/{id}/answer` (ask_user/sandbox-approval callback; `plan_review` interactions are legacy — plan approval goes through `POST /chat-sessions/{id}/plan/approve` in `chat_session.py`, not the broker), `GET /commands`, `GET /chat-sessions/{id}/events`, `POST /cancel` | `stream_chat`, `cancel_chat_stream`, `list_chat_commands` |
 | `app/api/controllers/chat_message.py` | CRUD message theo session | `create_chat_message`, `list_chat_messages` |
 | `app/api/controllers/chat_session.py` | CRUD session | `create_chat_session`, `delete_chat_session` |
 | `app/services/chat/chat_session.py` | Service CRUD session | `ChatSessionService` |

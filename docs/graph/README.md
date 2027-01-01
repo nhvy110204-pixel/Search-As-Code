@@ -49,7 +49,7 @@ flowchart TD
     S09 --> N10["10 AgentLoopRunner._dispatch_run"]
     N10 -->|"FREE_LOOP: chat"| FL["free_loop_runner"]
     N10 -->|"search_loop + synthesis_loop"| N13["13 steps / facet pipeline"]
-    N10 -->|"PLAN_GATED_LOOP"| GATE["plan review gate (interaction broker)"]
+    N10 -->|"PLAN_GATED_LOOP"| GATE["planner → present plan document persisted on session + journal events; approval via POST /chat-sessions/{id}/plan/approve"]
     N13 --> N14["14 tools: retrieval / sandbox / compose..."]
     FL --> N14
     N14 -->|"sdk retrieve/fanout"| N16["16 SDK low-level retrieval"]

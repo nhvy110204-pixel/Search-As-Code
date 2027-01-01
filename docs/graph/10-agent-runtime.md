@@ -1,11 +1,11 @@
 # 10 — Agent Runtime (Loop, Cancellation, Bus, Budget, Telemetry)
 
-> Bộ máy chạy agent: nhận `AgentRunState` từ [09](09-chat-sessions-streaming.md), phân nhánh theo loop-strategy của mode ([11](11-agent-modes.md)), phát sự kiện lên stream bus, quản lý huỷ/timeout, tương tác chờ người dùng (ask_user/plan review), ghi telemetry/budget/audit của lượt chạy.
+> Bộ máy chạy agent: nhận `AgentRunState` từ [09](09-chat-sessions-streaming.md), phân nhánh theo loop-strategy của mode ([11](11-agent-modes.md)), phát sự kiện lên stream bus, quản lý huỷ/timeout, tương tác chờ người dùng (ask_user, duyệt sandbox — `plan_review` qua broker là legacy; plan trình bày/duyệt theo flow bền ở mục 3), ghi telemetry/budget/audit của lượt chạy.
 > ← INDEX: [README.md](README.md)
 
 ## 1. Việc của node này
 
-- Node này **làm**: dispatch 3 chiến lược chạy (`FREE_LOOP`, `PLAN_GATED_LOOP`, pipeline thường), cổng duyệt plan và sandbox, điều phối steps ([13](13-agent-steps.md)) và tool host ([14](14-agent-tools.md)), stream bus nội bộ, cancellation theo tổng timeout/rate-limit, ngân sách run theo gói, ghi trace/span + tool-call audit.
+- Node này **làm**: dispatch 3 chiến lược chạy (`FREE_LOOP`, `PLAN_GATED_LOOP`, pipeline thường), trình bày plan bền theo phiên (không treo broker — xem mục 3) và cổng duyệt sandbox, điều phối steps ([13](13-agent-steps.md)) và tool host ([14](14-agent-tools.md)), stream bus nội bộ, cancellation theo tổng timeout/rate-limit, ngân sách run theo gói, ghi trace/span + tool-call audit.
 - Node này **không làm**: nội dung từng step/tool (ở [13](13-agent-steps.md)/[14](14-agent-tools.md)); việc chuẩn bị lượt và persist kết quả (ở [09](09-chat-sessions-streaming.md)).
 
 ## 2. File chính
@@ -23,7 +23,7 @@
 | `app/services/agent/runtime/stream_state.py` | Trạng thái stream trên Redis (đồng bộ đa worker) | `RedisStreamStateManager` |
 | `app/services/agent/runtime/sse_adapter.py` | Dịch event nội bộ → payload SSE đối ngoại (`SACEventAdapter`, sanitize, giữ citation marker) | `SACEventAdapter` |
 | `app/services/agent/runtime/sse_payloads.py` | Dựng payload retrieval/citation công khai từ hits | `retrieval_event_payload`, `public_evidence_citations` |
-| `app/services/agent/runtime/interaction.py` | Broker chờ người dùng trả lời: ask_user, plan review (tạo request, chờ answer qua API [09](09-chat-sessions-streaming.md), pause/resume deadline) | `InteractionBroker`, `get_interaction_broker`, `InteractionKind` |
+| `app/services/agent/runtime/interaction.py` | Broker chờ người dùng trả lời: ask_user, sandbox approval (tạo request, chờ answer qua API [09](09-chat-sessions-streaming.md), pause/resume deadline); kind `plan_review` là legacy — broker không cònขับ flow trình bày/duyệt plan (xem mục 3) | `InteractionBroker`, `get_interaction_broker`, `InteractionKind` |
 | `app/services/agent/runtime/db.py` | **Ranh giới thread DB**: chạy blocking SQLAlchemy trong worker thread, session riêng mỗi task, timeout + metrics — mọi code async chạm DB đều qua đây | `run_db_task` |
 | `app/services/agent/runtime/spill.py` | Spill output lớn xuống đĩa theo run (locator `SpillRef`) để tool đọc theo lát | `SpillStore`, `SpillRef` |
 | `app/services/agent/runtime/telemetry.py` | Ghi trace/span của lượt (DB + Langfuse qua [18](18-observability-audit.md)), sanitize snippet | `TelemetryRecorder`, `SpanRecord` |
@@ -47,14 +47,14 @@ File khởi tạo package: `app/services/agent/runtime/__init__.py`; repository 
 resolve mode snapshot (ModeRouter, nếu AGENT_TOOLS_ENABLED)
 ├─ FREE_LOOP (mode chat)        → run_free_loop (model tự gọi tool) → run.completed
 └─ còn lại:
-   search_loop (grounded: facet pipeline thu bằng chứng qua steps/tools của 13/14)
-   → plan_review_decision != approved (chỉ PLAN_GATED_LOOP) → trả notice, dừng
-   → synthesis_loop (finalizer + citation validator qua NodeHost)
-   → memory_extraction_step (15)
-   → run.completed {validated}
+   search_loop (grounded: planner → facet pipeline thu bằng chứng qua steps/tools của 13/14)
+   ├─ PLAN_GATED_LOOP → _present_plan_document: lưu plan document xuống session + journal events, kết thúc lượt (không treo broker)
+   └─ synthesis_loop (finalizer + citation validator qua NodeHost)
+      → memory_extraction_step (15)
+      → run.completed {validated}
 ```
 
-- Plan gate: `PLAN_GATED_LOOP` phát `build_plan_document` ([11](11-agent-modes.md) `plan.py`) qua `InteractionBroker`, chờ người duyệt ở API ([09](09-chat-sessions-streaming.md) `answer_chat_interaction`); không duyệt → dừng tại notice.
+- Plan presentation (persistent flow, không qua broker): `PLAN_GATED_LOOP` chạy planner trong `search_loop`, rồi `_present_plan_document` dựng `build_plan_document` ([11](11-agent-modes.md) `plan.py`), lưu plan document xuống metadata của phiên (revision/goal/title) và ghi journal `session_events` — gồm `loop.stage` cho planner (`facets`/`source`) và cho node đặt tên (`stage=plan_title`, `source=llm|reused|fallback`; `loop.model_request`/`loop.round` chỉ khi title thật sự gọi LLM) trước `plan.presented` kèm toàn văn. Lượt kết thúc tại brief ngắn (`plan_presented`); người dùng duyệt bằng `POST /chat-sessions/{id}/plan/approve` (ở [09](09-chat-sessions-streaming.md) `chat_session.py`) để lượt grounded kế tiếp thực thi. Kind tương tác `plan_review` của `InteractionBroker` là legacy, không còn được flow này dùng.
 - Sandbox gate: mode có `approval_gates` chứa `sandbox_exec` (mode `sac`) phải được duyệt trước khi chạy code trong [17](17-guardrails-sandbox.md).
 
 ## 4. Hợp đồng sự kiện

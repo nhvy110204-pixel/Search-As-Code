@@ -69,7 +69,7 @@ Chi tiết ở [11](11-agent-modes.md) và dispatch ở [10](10-agent-runtime.md
 1. Nếu id mới: thêm vào enum `AgentMode` (`modes/contract.py`); strategy mới thì thêm `LoopStrategy`.
 2. Viết factory trả `ModeDefinition` (stages/tools_used/loop_strategy/BudgetProfile/approval_gates/memory_profile/fallback_route) trong `modes/registry.py`, đăng ký trong `build_default_mode_registry`.
 3. Thêm id vào `AGENT_MODES_ENABLED` (settings) — thiếu bước này mode không bao giờ instantiate (`normal` là ngoại lệ luôn được đăng ký).
-4. Nếu strategy mới: thêm nhánh dispatch trong `AgentLoopRunner._dispatch_run` (`runtime/loop.py`); cổng duyệt dùng `InteractionBroker` sẵn có (như plan gate).
+4. Nếu strategy mới: thêm nhánh dispatch trong `AgentLoopRunner._dispatch_run` (`runtime/loop.py`); cổng duyệt tương tác chờ người dùng (ask_user/sandbox) dùng `InteractionBroker` sẵn có — phê duyệt plan không qua broker mà theo flow bền của plan mode ([11](11-agent-modes.md), `POST /chat-sessions/{id}/plan/approve`).
 5. Nhớ: `tools_used` chỉ là khai báo — gating thật nằm ở mount ([14](14-agent-tools.md)) và strategy dispatch. Mode do client gửi sẽ fail-closed nếu không qua được ba lớp trên.
 
 Verify: `tests/test_agent_mode_wiring.py`, `tests/test_agent_plan_mode.py`.
