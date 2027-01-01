@@ -18,6 +18,7 @@ import pytest
 from app.config.settings import settings
 from app.core.llm.adapters.anthropic import AnthropicAdapter
 from app.core.llm.adapters.google import GoogleAdapter
+from app.core.llm.retry import RetryPolicy
 from app.core.llm.types import LLMError, LLMFailureCode, LLMResult, LLMRouteConfig, PreparedLLMCall
 from app.core.llm.watchdog import watch_stream
 from app.services.chat.direct_rag_fallback import _translate_retrieval_query
@@ -173,7 +174,12 @@ async def test_complete_total_budget_cuts_the_retry_backoff(monkeypatch):
     monkeypatch.setattr(settings, "LLM_RETRY_BASE_DELAY_SECONDS", 30.0)
     monkeypatch.setattr(settings, "LLM_RETRY_MAX_DELAY_SECONDS", 30.0)
     adapter = _RetryableFailureAdapter()
-    gateway = LLMGateway(adapter=adapter)
+    gateway = LLMGateway(
+        adapter=adapter,
+        retry_policy=RetryPolicy(
+            max_attempts=3, base_delay_s=30.0, max_delay_s=30.0, jitter=False
+        ),
+    )
     started = time.perf_counter()
     with pytest.raises(LLMError) as excinfo:
         await gateway.complete(
