@@ -16,12 +16,7 @@ from app.schemas.dto.chat_message import ChatMessageCreate
 from app.schemas.dto.source import EvidenceRecord
 from app.services.agent.memory_stamps import sanitize_stamp_label
 from app.services.chat.checkpoint_store import (
-    apply_checkpoint_row,
-    checkpoint_table_enabled,
-    legacy_checkpoint_payload,
     read_compaction_checkpoint,
-    table_checkpoint_payload,
-    write_checkpoint_to_table,
     write_compaction_checkpoint,
 )
 from app.services.chat.compaction_window import (
@@ -458,28 +453,6 @@ class ChatStreamPreparer:
 
     def _checkpoint_session_factory(self):
         return getattr(self, "checkpoint_session_factory", None) or SessionLocal
-
-    @staticmethod
-    def _checkpoint_table_enabled() -> bool:
-        return checkpoint_table_enabled()
-
-    @staticmethod
-    def _legacy_checkpoint_payload(db, session_id: uuid.UUID, version: str) -> dict[str, Any] | None:
-        return legacy_checkpoint_payload(db, session_id, version)
-
-    @staticmethod
-    def _table_checkpoint_payload(row, version: str) -> dict[str, Any] | None:
-        return table_checkpoint_payload(row, version)
-
-    @staticmethod
-    def _apply_checkpoint_row(db, session_id: uuid.UUID, version: str, payload: dict[str, Any]) -> None:
-        apply_checkpoint_row(db, session_id, version, payload)
-
-    @classmethod
-    def _write_checkpoint_to_table(
-        cls, db, session_id: uuid.UUID, version: str, payload: dict[str, Any]
-    ) -> None:
-        write_checkpoint_to_table(db, session_id, version, payload)
 
     def _read_compaction_checkpoint(
         self, session_id: uuid.UUID, version: str

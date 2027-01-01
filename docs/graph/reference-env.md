@@ -1,4 +1,4 @@
-# Reference — Biến cấu hình (Settings, 224 trường)
+# Reference — Biến cấu hình (Settings, 223 trường)
 
 > LƯU Ý: File này được SINH TỰ ĐỘNG bởi `scripts/graph_docs_check.py --write-all`. Đừng sửa tay — sửa code nguồn rồi chạy lại lệnh trên. Kiểm tra độ tươi: `python scripts/graph_docs_check.py`.
 
@@ -155,7 +155,6 @@ Nguồn: `app/config/settings.py` (lớp `Settings`). Field nào nằm trong run
 | `HISTORY_COMPACTION_TIMEOUT_SECONDS` | float | 30.0 |
 | `HISTORY_COMPACTION_MAX_OUTPUT_TOKENS` | int | 1800 |
 | `HISTORY_COMPACTION_OVERFLOW_RECOVERY_ENABLED` | bool | True |
-| `HISTORY_CHECKPOINT_TABLE_ENABLED` | bool | False |
 | `SESSION_EVENT_REALTIME_ENABLED` | bool | True |
 | `SESSION_EVENT_COLD_AFTER_DAYS` | int | 90 |
 | `SESSION_EVENT_PAYLOAD_RETENTION_DAYS` | int | 180 |

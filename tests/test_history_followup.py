@@ -357,20 +357,21 @@ def _checkpoint_preparer(store: _CheckpointStore | None = None, request_db=None)
     return preparer, factory
 
 
-def test_compaction_checkpoint_roundtrip_on_session_metadata(monkeypatch):
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", False)
+def test_compaction_checkpoint_roundtrip_on_table(monkeypatch):
     store = _CheckpointStore()
     preparer, _factory = _checkpoint_preparer(store)
     sid = uuid.uuid4()
+    covered_id = uuid.uuid4()
     store.session_row(sid).metadata_ = {"other": 1}
     preparer._write_compaction_checkpoint(
-        sid, "v1", {"summary": "S", "covered_through_id": "m1", "covered_count": 3}
+        sid, "v1", {"summary": "S", "covered_through_id": str(covered_id), "covered_count": 3}
     )
-    assert store.session_row(sid).metadata_["other"] == 1
+    assert store.session_row(sid).metadata_ == {"other": 1}
+    assert store.checkpoints[sid].summary == "S"
     got = preparer._read_compaction_checkpoint(sid, "v1")
     assert got is not None
     assert got["summary"] == "S"
-    assert got["covered_through_id"] == "m1"
+    assert got["covered_through_id"] == str(covered_id)
     assert preparer._read_compaction_checkpoint(sid, "v999") is None
 
 
@@ -378,7 +379,6 @@ def test_llm_compaction_caches_and_folds_in(monkeypatch):
     monkeypatch.setattr(settings, "HISTORY_SUMMARY_TRIGGER_TOKENS", 50)
     monkeypatch.setattr(settings, "CHAT_HISTORY_MAX_CHARS", 4000)
     monkeypatch.setattr(settings, "HISTORY_COMPACTION_LLM_ENABLED", True)
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", False)
 
     older1 = _fake_message("user", "First question about travel allowance [1]. " + "filler " * 120)
     older2 = _fake_message("assistant", "First answer about allowance [1]. " + "filler " * 120)
@@ -458,7 +458,6 @@ def test_llm_compaction_failure_falls_back_to_extractive(monkeypatch):
 
 def test_checkpoint_io_never_touches_request_db(monkeypatch):
     monkeypatch.setattr(settings, "HISTORY_COMPACTION_LLM_ENABLED", True)
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", False)
 
     class _ExplodingRequestDb:
         def __init__(self):
@@ -516,8 +515,7 @@ def test_checkpoint_io_never_touches_request_db(monkeypatch):
     assert store.closes == store.opens
 
 
-def test_checkpoint_table_roundtrip_when_enabled(monkeypatch):
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", True)
+def test_checkpoint_table_roundtrip(monkeypatch):
     store = _CheckpointStore()
     preparer, _factory = _checkpoint_preparer(store)
     sid = uuid.uuid4()
@@ -548,8 +546,7 @@ def test_checkpoint_table_roundtrip_when_enabled(monkeypatch):
     }
 
 
-def test_checkpoint_table_migrate_on_read_from_legacy(monkeypatch):
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", True)
+def test_checkpoint_legacy_metadata_is_ignored(monkeypatch):
     store = _CheckpointStore()
     preparer, _factory = _checkpoint_preparer(store)
     sid = uuid.uuid4()
@@ -563,32 +560,15 @@ def test_checkpoint_table_migrate_on_read_from_legacy(monkeypatch):
         }
     }
 
-    got = preparer._read_compaction_checkpoint(sid, "v1")
-    assert got is not None
-    assert got["summary"] == "Legacy summary"
-    assert got["covered_through_id"] == str(covered_id)
-
-    row = store.checkpoints[sid]
-    assert row.summary == "Legacy summary"
-    assert str(row.covered_through_id) == str(covered_id)
-    assert row.covered_count == 2
-    assert row.version == "v1"
+    assert preparer._read_compaction_checkpoint(sid, "v1") is None
+    assert sid not in store.checkpoints
 
 
-def test_checkpoint_version_mismatch_in_both_stores_is_miss(monkeypatch):
-    monkeypatch.setattr(settings, "HISTORY_CHECKPOINT_TABLE_ENABLED", True)
+def test_checkpoint_version_mismatch_is_miss(monkeypatch):
     store = _CheckpointStore()
     preparer, _factory = _checkpoint_preparer(store)
     sid = uuid.uuid4()
     covered_id = uuid.uuid4()
-    store.session_row(sid).metadata_ = {
-        "history_compaction": {
-            "summary": "Legacy summary",
-            "covered_through_id": str(covered_id),
-            "covered_count": 2,
-            "version": "vOld",
-        }
-    }
     store.checkpoints[sid] = ChatHistoryCheckpoint(
         session_id=sid,
         summary="Table summary",
