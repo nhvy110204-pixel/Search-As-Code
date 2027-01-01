@@ -172,6 +172,23 @@ class InteractionBroker:
         self._pending: dict[str, _Pending] = {}
 
         self._answered_questions: dict[str, dict[str, str]] = {}
+        self._redis_down_client_id: int | None = None
+        self._redis_down_until = 0.0
+
+    def _redis(self) -> Any:
+        client = redis_cache_service.redis
+        if client is None:
+            return None
+        if (
+            id(client) == self._redis_down_client_id
+            and time.monotonic() < self._redis_down_until
+        ):
+            return None
+        return client
+
+    def _mark_redis_down(self, client: Any) -> None:
+        self._redis_down_client_id = id(client)
+        self._redis_down_until = time.monotonic() + 30.0
 
     def find_answered_question(self, run_id: str, question: str) -> str | None:
         per_run = self._answered_questions.get(str(run_id or ""))
@@ -232,7 +249,7 @@ class InteractionBroker:
             options=options if options else (first["options"] if first else ()),
             plan_content=plan_content,
             questions=normalized_questions,
-            expires_at=time.time() + max(1, int(ttl_s)),
+            expires_at=time.time() + max(0.0, float(ttl_s)),
         )
         self._pending[request.id] = _Pending(request=request)
 
@@ -246,7 +263,7 @@ class InteractionBroker:
         return request
 
     def _write_request(self, request: InteractionRequest, ttl_s: int) -> None:
-        redis = redis_cache_service.redis
+        redis = self._redis()
         if redis is None:
             return
         try:
@@ -267,6 +284,7 @@ class InteractionBroker:
                     request.id,
                 )
         except Exception:
+            self._mark_redis_down(redis)
             logger.warning(
                 "Could not publish interaction request to Redis interaction_id=%s",
                 request.id,
@@ -290,12 +308,13 @@ class InteractionBroker:
             return None
 
     def _read_redis(self, key: str) -> str | None:
-        redis = redis_cache_service.redis
+        redis = self._redis()
         if redis is None:
             return None
         try:
             return redis.get(key)
         except Exception:
+            self._mark_redis_down(redis)
             logger.warning("Could not read interaction key %s", key, exc_info=True)
             return None
 
@@ -315,7 +334,7 @@ class InteractionBroker:
                     pending.request.run_id, pending.request.question, answer.answer
                 )
 
-        redis = redis_cache_service.redis
+        redis = self._redis()
         if redis is not None:
             try:
                 stored = redis.set(
@@ -327,6 +346,7 @@ class InteractionBroker:
                 if not stored and pending is None:
                     return False
             except Exception:
+                self._mark_redis_down(redis)
                 logger.warning(
                     "Could not publish interaction answer to Redis interaction_id=%s",
                     interaction_id,
@@ -356,6 +376,8 @@ class InteractionBroker:
                     logger.debug("is_cancelled probe failed", exc_info=True)
             if pending is not None and pending.answer is not None:
                 return pending.answer
+            if time.monotonic() >= deadline:
+                return None
             remote = self._read_redis(_ANSWER_KEY.format(interaction_id=request.id))
             if remote:
                 try:
@@ -401,7 +423,7 @@ class InteractionBroker:
 
     def release(self, interaction_id: str) -> None:
         pending = self._pending.pop(interaction_id, None)
-        redis = redis_cache_service.redis
+        redis = self._redis()
         if redis is None:
             return
         try:
@@ -416,6 +438,7 @@ class InteractionBroker:
                     if redis.get(session_index_key) == interaction_id:
                         redis.delete(session_index_key)
         except Exception:
+            self._mark_redis_down(redis)
             logger.warning(
                 "Could not clear interaction run index interaction_id=%s",
                 interaction_id,

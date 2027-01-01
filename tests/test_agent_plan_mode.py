@@ -695,6 +695,7 @@ async def test_ask_user_batch_questions_reach_the_event_with_expiry(monkeypatch)
     )
 
     monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05, raising=False)
+    monkeypatch.setattr("app.services.core.redis_service.redis_cache_service.redis", None)
     ctx = _tool_ctx()
     emitted: list[tuple[str, dict]] = []
     ctx.extras["emit_event"] = lambda event_type, payload: emitted.append(
@@ -934,6 +935,7 @@ async def test_ask_user_reaches_the_bus_from_a_tool_calling_turn(monkeypatch):
 
     monkeypatch.setattr(settings, "AGENT_ASK_USER_ENABLED", True, raising=False)
     monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5.0, raising=False)
+    monkeypatch.setattr("app.services.core.redis_service.redis_cache_service.redis", None)
 
     broker = get_interaction_broker()
     created: list[InteractionRequest] = []
