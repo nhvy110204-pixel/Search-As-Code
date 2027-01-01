@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import pytest
 
-from app.services.chat.event_projector import project_event_messages
+from app.services.chat.event_projector import project_messages_from_events
 from app.services.chat.session_events import (
     LoopEventBuffer, missing_session_events, settle_open_tool_calls,
 )
@@ -54,16 +54,20 @@ def test_reconciliation_preserves_repeated_events():
     assert missing_session_events(existing, [one, one]) == [one]
 
 
-def test_projection_requires_complete_branch_and_uses_branch_order():
+def test_projection_uses_branch_order_and_skips_missing_ids():
     rows = [
         SimpleNamespace(**event("message.assistant", message_id="a", content="Answer")),
         SimpleNamespace(**event("message.user", message_id="u", content="Question")),
     ]
-    assert project_event_messages(rows, ["u", "a"]) == [
-        {"role": "user", "content": "Question"},
-        {"role": "assistant", "content": "Answer"},
+    projected = project_messages_from_events(rows, branch_message_ids=["u", "a"])
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Question"),
+        ("AIMessage", "Answer"),
     ]
-    assert project_event_messages(rows, ["u", "missing"]) is None
+    partial = project_messages_from_events(rows, branch_message_ids=["u", "missing"])
+    assert [(type(m).__name__, m.content) for m in partial] == [
+        ("HumanMessage", "Question"),
+    ]
 
 
 @pytest.mark.anyio

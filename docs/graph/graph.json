@@ -377,7 +377,7 @@
   },
   {
    "from": "09",
-   "imports": 21,
+   "imports": 20,
    "to": "18"
   },
   {
@@ -1147,7 +1147,6 @@
   "app/services/chat/event_loader.py": "09",
   "app/services/chat/event_projection.py": "09",
   "app/services/chat/event_projector.py": "09",
-  "app/services/chat/event_shadow_compare.py": "09",
   "app/services/chat/followup.py": "09",
   "app/services/chat/idempotency.py": "09",
   "app/services/chat/outcome.py": "09",
@@ -1447,7 +1446,6 @@
     "app/services/chat/event_loader.py",
     "app/services/chat/event_projection.py",
     "app/services/chat/event_projector.py",
-    "app/services/chat/event_shadow_compare.py",
     "app/services/chat/followup.py",
     "app/services/chat/idempotency.py",
     "app/services/chat/outcome.py",

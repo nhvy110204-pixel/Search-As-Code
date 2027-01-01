@@ -1,11 +1,10 @@
-"""Phase A: session-event projector, shadow-compare, cutover, backfill.
+"""Session-event projector (sole history path) + backfill.
 
-Covers docs/normal-free-loop-pattern.md §6 phase A: the event-log
-projector must reproduce the legacy ``project_tool_history`` output for
-the same conversation, the comparison helper must classify each kind of
-drift, the free loop must shadow-compare without changing its messages
-(off by cutover flag), cut over only when enabled (with legacy
-fallback), and the backfill script must be idempotent + dry-runnable.
+Covers the event-log projector as the only history-building path for
+the free loop: rebuilding conversations (including tool pairs) from
+events, branch ordering/filtering, content-less stub fill-in,
+partial/undeterminable branch semantics, and the backfill script
+being idempotent + dry-runnable.
 """
 from __future__ import annotations
 
@@ -17,22 +16,12 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from app.config.settings import settings as app_settings
-from app.observability.metrics import SESSION_EVENT_PROJECTOR_SHADOW_TOTAL
-from app.services.agent.tools.tool_calling import project_tool_history
-from app.services.chat.event_projector import (
-    compare_projected_messages,
-    project_messages_from_events,
-)
+from app.services.chat.event_projector import project_messages_from_events
 from app.shared.enums import MessageRole, MessageStatus
 
 
 def _ev(seq, event_type, **payload):
     return {"event_type": event_type, "payload": payload, "seq": seq}
-
-
-def _shadow_count(result: str) -> float:
-    return SESSION_EVENT_PROJECTOR_SHADOW_TOTAL.labels(result=result)._value.get()
 
 
 # --------------------------------------------------------------- projector
@@ -86,11 +75,10 @@ _EVENTS = [
 ]
 
 
-def test_projector_from_events_matches_legacy_projector():
+def test_projector_from_events_rebuilds_conversation():
     from test_chat_free_loop import _make_registry
 
     registry, _ = _make_registry()
-    legacy = project_tool_history(_HISTORY, registry=registry, native_supported=True)
     # Events deliberately handed over out of order: seq sorting applies.
     projected = project_messages_from_events(
         list(reversed(_EVENTS)), registry=registry, native_supported=True
@@ -102,9 +90,9 @@ def test_projector_from_events_matches_legacy_projector():
         "HumanMessage", "AIMessage", "ToolMessage",
         "HumanMessage", "AIMessage", "ToolMessage",
     ]
-    comparison = compare_projected_messages(legacy, projected)
-    assert comparison["matched"] is True, comparison
-    assert comparison["old_length"] == comparison["new_length"] == 8
+    assert [m.content for m in projected if isinstance(m, HumanMessage)] == [
+        "Q1", "Q2", "Q3",
+    ]
 
     assistants = [m for m in projected if isinstance(m, AIMessage)]
     assert assistants[1].tool_calls == [
@@ -117,7 +105,7 @@ def test_projector_from_events_matches_legacy_projector():
     ]
 
 
-def test_projector_non_native_drops_tool_pairs_like_legacy():
+def test_projector_non_native_drops_tool_pairs():
     projected = project_messages_from_events(_EVENTS, native_supported=False)
     assert not any(isinstance(m, ToolMessage) for m in projected)
     assert [m.content for m in projected if isinstance(m, AIMessage)] == [
@@ -193,58 +181,63 @@ def test_projector_places_checkpoint_event_in_relative_position():
     assert projected[1].content == "[compacted earlier conversation]"
 
 
-# --------------------------------------------------------------- compare
+# --------------------------------------------------------------- projector semantics
 
-def test_compare_matched_ignores_whitespace_noise():
-    old = [HumanMessage(content="hi   there"), AIMessage(content="ans\n")]
-    new = [HumanMessage(content="hi there"), AIMessage(content=" ans ")]
-    result = compare_projected_messages(old, new)
-    assert result["matched"] is True
-    assert result["differences"] == []
-
-
-def test_compare_classifies_each_difference_kind():
-    old = [HumanMessage(content="hi"), AIMessage(content="ans")]
-
-    missing = compare_projected_messages(old, old[:1])
-    assert missing["matched"] is False
-    assert missing["differences"] == [
-        {"index": 1, "kind": "missing_message", "detail": "only in legacy projection role=assistant"}
+def test_projector_later_content_event_fills_contentless_stub():
+    events = [
+        _ev(1, "message.user", message_id="u1", content="Q1"),
+        _ev(2, "message.assistant", message_id="a1"),
+        _ev(3, "message.user", message_id="u2", content="Q2"),
+        _ev(4, "message.assistant", message_id="a2", content="A2"),
+        _ev(5, "message.assistant", message_id="a1", content="A1 backfilled"),
     ]
-    assert missing["old_length"] == 2 and missing["new_length"] == 1
+    projected = project_messages_from_events(events)
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", "A1 backfilled"),
+        ("HumanMessage", "Q2"),
+        ("AIMessage", "A2"),
+    ]
 
-    extra = compare_projected_messages(old, [*old, HumanMessage(content="x")])
-    assert extra["differences"][0]["kind"] == "extra_message"
-    assert extra["differences"][0]["index"] == 2
 
-    role = compare_projected_messages(old, [AIMessage(content="hi"), AIMessage(content="ans")])
-    assert role["differences"][0]["kind"] == "role_mismatch"
-    assert "legacy=user" in role["differences"][0]["detail"]
-
-    content = compare_projected_messages(old, [HumanMessage(content="hi"), AIMessage(content="khác hẳn")])
-    assert [d["kind"] for d in content["differences"]] == ["content_mismatch"]
-    # Detail carries lengths only, never message content.
-    assert "khác hẳn" not in content["differences"][0]["detail"]
-
-    old_tool = AIMessage(
-        content="ans",
-        tool_calls=[{"name": "retrieval_query", "args": {"query": "x"}, "id": "c1", "type": "tool_call"}],
+def test_projector_partial_branch_keeps_present_messages():
+    events = [
+        _ev(1, "message.user", message_id="u1", content="Q1"),
+        _ev(2, "message.assistant", message_id="a1", content="A1"),
+    ]
+    projected = project_messages_from_events(
+        events, branch_message_ids=["u1", "missing", "a1"]
     )
-    new_tool = AIMessage(
-        content="ans",
-        tool_calls=[{"name": "retrieval_query", "args": {"query": "y"}, "id": "c1", "type": "tool_call"}],
-    )
-    tool = compare_projected_messages([old_tool], [new_tool])
-    assert [d["kind"] for d in tool["differences"]] == ["tool_mismatch"]
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", "A1"),
+    ]
 
 
-def test_compare_tail_limit_uses_newest_messages():
-    old = [HumanMessage(content=f"m{i}") for i in range(5)]
-    new = [HumanMessage(content=f"m{i}") for i in range(5)]
-    new[0] = HumanMessage(content="diverged early")
-    result = compare_projected_messages(old, new, max_messages=2)
-    assert result["matched"] is True
-    assert result["old_length"] == result["new_length"] == 2
+def test_projector_empty_branch_derives_chain_from_parents():
+    events = [
+        _ev(1, "message.assistant", message_id="a1", parent_message_id="u1", content="A1"),
+        _ev(2, "message.user", message_id="u1", parent_message_id=None, content="Q1"),
+    ]
+    projected = project_messages_from_events(events, branch_message_ids=[])
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", "A1"),
+    ]
+
+
+def test_projector_contentless_node_renders_empty_not_dropping_history():
+    events = [
+        _ev(1, "message.user", message_id="u1", content="Q1"),
+        _ev(2, "message.assistant", message_id="a1"),
+        _ev(3, "message.user", message_id="u2", content="Q2"),
+    ]
+    projected = project_messages_from_events(events)
+    assert [(type(m).__name__, m.content) for m in projected] == [
+        ("HumanMessage", "Q1"),
+        ("AIMessage", ""),
+        ("HumanMessage", "Q2"),
+    ]
 
 
 # --------------------------------------------------------------- outcome coverage
@@ -283,9 +276,9 @@ def test_outcome_settles_open_tool_call_with_synthetic_result(monkeypatch):
     assert assistant_rows[0].payload["content"] == "Đáp án dở dang"
 
 
-# --------------------------------------------------------------- free-loop shadow/cutover
+# --------------------------------------------------------------- free-loop projector path
 
-async def _run_turn_with_events(conversation_history, history_events):
+async def _run_turn_with_events(conversation_history, history_events, branch_message_ids=None):
     from test_chat_free_loop import (
         _CountingHost, _ScriptedGateway, _make_registry, _native_resolver, _run, _run_state,
     )
@@ -295,74 +288,65 @@ async def _run_turn_with_events(conversation_history, history_events):
     host = _CountingHost(registry, _native_resolver(gateway))
     run_state = _run_state(conversation_history=conversation_history)
     run_state.values["history_events"] = history_events
+    if branch_message_ids is not None:
+        run_state.values["branch_message_ids"] = branch_message_ids
     await _run(host, run_state)
     first_round = gateway.captured_messages[0]
     return gateway, run_state, first_round
 
 
 @pytest.mark.anyio
-async def test_free_loop_shadow_compare_runs_without_changing_messages(monkeypatch):
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_ENABLED", False)
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True)
+async def test_free_loop_history_comes_from_event_projection():
     history = [
         {"role": "user", "content": "Q1"},
-        {"role": "assistant", "content": "A1"},
-    ]
-    events = [
-        _ev(1, "message.user", message_id="u1", content="Q1"),
-        _ev(2, "message.assistant", message_id="a1", content="A1"),
-    ]
-    before = _shadow_count("match")
-    gateway, run_state, first_round = await _run_turn_with_events(history, events)
-
-    assert _shadow_count("match") == before + 1
-    assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["A1"]
-    assert run_state.values["final_answer"] == "Đã trả lời."
-
-
-@pytest.mark.anyio
-async def test_free_loop_shadow_disabled_skips_compare_entirely(monkeypatch):
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_ENABLED", False)
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", False)
-    history = [
-        {"role": "user", "content": "Q1"},
-        {"role": "assistant", "content": "A1"},
-    ]
-    events = [_ev(1, "message.assistant", message_id="a1", content="khác")]
-    before_match, before_mismatch = _shadow_count("match"), _shadow_count("mismatch")
-
-    _gateway, _state, first_round = await _run_turn_with_events(history, events)
-
-    assert _shadow_count("match") == before_match
-    assert _shadow_count("mismatch") == before_mismatch
-    assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["A1"]
-
-
-@pytest.mark.anyio
-async def test_free_loop_cutover_uses_log_projection_only_when_enabled(monkeypatch):
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", False)
-    history = [
-        {"role": "user", "content": "Q1"},
-        {"role": "assistant", "content": "bản cũ"},
+        {"role": "assistant", "content": "bản cũ trong conversation_history"},
     ]
     events = [
         _ev(1, "message.user", message_id="u1", content="Q1"),
         _ev(2, "message.assistant", message_id="a1", content="bản từ log"),
     ]
+    gateway, run_state, first_round = await _run_turn_with_events(
+        history, events, branch_message_ids=["u1", "a1"]
+    )
 
-    # Flag off: legacy projection, event content must not leak in.
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_ENABLED", False)
-    _gw, _st, first_round = await _run_turn_with_events(history, events)
-    assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["bản cũ"]
-
-    # Flag on + events present: the log projection is used.
-    monkeypatch.setattr(app_settings, "HISTORY_EVENT_PROJECTOR_ENABLED", True)
-    _gw, _st, first_round = await _run_turn_with_events(history, events)
     assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["bản từ log"]
+    assert run_state.values["final_answer"] == "Đã trả lời."
 
-    # Flag on + no events: fall back to the legacy projection.
-    _gw, _st, first_round = await _run_turn_with_events(history, [])
-    assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["bản cũ"]
+
+@pytest.mark.anyio
+async def test_free_loop_without_events_has_no_history_messages():
+    history = [
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "content": "A1"},
+    ]
+    _gateway, run_state, first_round = await _run_turn_with_events(history, [])
+
+    assert [m.content for m in first_round if isinstance(m, AIMessage)] == []
+    assert [m.content for m in first_round if isinstance(m, HumanMessage)] == [
+        "Quy định nghỉ phép là gì?"
+    ]
+    assert run_state.values["final_answer"] == "Đã trả lời."
+
+
+@pytest.mark.anyio
+async def test_free_loop_branch_undeterminable_derives_chain_from_events():
+    history = [
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "content": "bản cũ"},
+    ]
+    events = [
+        _ev(1, "message.assistant", message_id="a1", parent_message_id="u1", content="A1 từ log"),
+        _ev(2, "message.user", message_id="u1", parent_message_id=None, content="Q1"),
+    ]
+    _gateway, _state, first_round = await _run_turn_with_events(
+        history, events, branch_message_ids=[]
+    )
+
+    assert [m.content for m in first_round if isinstance(m, HumanMessage)] == [
+        "Q1",
+        "Quy định nghỉ phép là gì?",
+    ]
+    assert [m.content for m in first_round if isinstance(m, AIMessage)] == ["A1 từ log"]
 
 
 # --------------------------------------------------------------- backfill

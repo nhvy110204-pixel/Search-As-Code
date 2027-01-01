@@ -50,8 +50,7 @@
 | `app/services/chat/session_events.py` | Ghi/đọc `session_events` (sanitize payload, settle tool-call treo, dedupe theo fingerprint) | `append_session_events`, `RealtimeSessionEvents` |
 | `app/services/chat/event_loader.py` | Nạp events + archive khi mở session | `load_recent_session_events` |
 | `app/services/chat/event_projection.py` | **Project events → messages** để dựng lại UI hội thoại (kể cả tool calls) | `project_messages_from_events` |
-| `app/services/chat/event_projector.py` | Facade projector (loader + projection + shadow compare) | — |
-| `app/services/chat/event_shadow_compare.py` | Đối chiếu projector với messages gốc (shadow mode trước khi tin projector) | `shadow_compare_projected` |
+| `app/services/chat/event_projector.py` | Facade projector (loader + projection) — đường dựng lịch sử duy nhất của free-loop | — |
 | `app/services/chat/session_event_lifecycle.py` | Archive lạnh/purge events cũ xuống `LocalArchiveStorage`, backfill stub | `load_archived_session_events`, `serialize_events` |
 | `app/services/chat/session_event_service.py` | API service liệt kê events cho owner | `list_session_events_for_owner` |
 | `app/services/chat/followup.py` | Phân loại câu hỏi nối tiếp dựa lịch sử (dùng prompt `.txt`) | `classify_followup`, `FollowupDecision` |
@@ -92,7 +91,7 @@ Compaction: khi lịch sử vượt `compaction_trigger_tokens`, `ContextCompact
 - **Journal là nguồn sự thật**: `session_events` (DB) quyết định UI sau restart/reconnect; buffer in-process (`StreamRegistry`) chỉ là lớp đệm có giới hạn — cursor nằm sau điểm trim phải rơi xuống DB, đừng coi mất event in-process là mất dữ liệu.
 - **Chống gửi trùng (idempotency)** nằm ở đầu flow và gắn với `mode` đã resolve: đổi thứ tự resolve mode sẽ vỡ cả idempotency lẫn cache.
 - **Reap run stale**: run `STARTED/STREAMING` không heartbeat quá ngưỡng được coi là worker chết → ghi terminal FAILED để client replay được thay vì kẹt 409 mãi.
-- Projector là đường dựng hội thoại mới; `event_shadow_compare` tồn tại để so với messages cũ trước khi chuyển hẳn — sửa shape event phải sửa cả projection + shadow.
+- **Projector là đường dựng lịch sử duy nhất của free-loop**: `stream.py` luôn nạp `history_events` cho mode chat và free-loop runner chỉ dùng `project_messages_from_events` (không còn legacy `project_tool_history`, shadow-compare hay flag `HISTORY_EVENT_PROJECTOR_*`); sửa shape event phải sửa cả projection. Luật projector khi branch không xác định được (branch rỗng/không có ids): suy chuỗi từ `parent_message_id` trong events; branch có một phần id thiếu trong events thì bỏ qua id thiếu, giữ thứ tự các id còn lại; node thiếu content (vd stub `message.assistant` ghi trước khi có text) được điền từ event cùng `message_id` có content ở sau, nếu không render content rỗng — không bao giờ làm mất toàn bộ lịch sử vì một node hỏng. Preparer vẫn tải branch rows từ `chat_messages` để xác định branch ids + ngữ cảnh grounded/compaction, nhưng free-loop không còn project từ các rows đó. Session cũ chưa có events phải chạy `scripts/backfill_session_events.py` (idempotent, có `--dry-run`) trước khi cut-over, nếu không lượt chat đầu tiên sau cut-over sẽ thấy lịch sử trống.
 - Semantic cache **không** cache câu trả lời từ chối/bị scope-gate chặn (`should_cache_answer`), và cache bị xoá khi tài liệu liên quan bị xoá ([03](03-projects-documents.md)).
 
 ## 5. Liên kết graph

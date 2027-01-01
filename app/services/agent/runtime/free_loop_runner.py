@@ -43,7 +43,6 @@ from app.services.agent.tools.tool_calling import (
     _wire_name,
     gateway_supports_native_tool_calling,
     parse_json_action,
-    project_tool_history,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,84 +201,29 @@ async def run_free_loop(runner: Any, run_state: AgentRunState, config: Any) -> N
         messages.append(
             SystemMessage(content=_free_loop_scope_message(_chat_policy))
         )
-    _legacy_projected = project_tool_history(
-        list(values.get("conversation_history") or []),
-        registry=registry,
-        native_supported=native_supported,
-    )
-    _history_projected: list[Any] = _legacy_projected
     _history_events = list(values.get("history_events") or [])
-    _projector_enabled = runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", True)
-    _shadow_enabled = runtime_bool("HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True)
     _branch_ids_provided = "branch_message_ids" in values
     _branch_message_ids: list[str] = [
         str(mid) for mid in (values.get("branch_message_ids") or []) if mid
     ]
-    if _history_events and (_shadow_enabled or _projector_enabled):
-        try:
-            from app.services.chat.event_projector import shadow_compare_projected
+    try:
+        from app.services.chat.event_projection import project_messages_from_events
 
-            try:
-                _compare_limit = int(
-                    getattr(loop_settings, "CHAT_HISTORY_LIMIT", 30) or 30
-                )
-            except (TypeError, ValueError):
-                _compare_limit = 30
-            _shadow = shadow_compare_projected(
-                _legacy_projected,
-                _history_events,
-                registry=registry,
-                native_supported=native_supported,
-                max_messages=_compare_limit or None,
-                branch_message_ids=(
-                    _branch_message_ids if _branch_ids_provided else None
-                ),
-            )
-            _event_projected = _shadow.get("projected_messages") or []
-            if _shadow_enabled and not _shadow.get("matched"):
-                logger.warning(
-                    "history event projector shadow mismatch run_id=%s "
-                    "kinds=%s old_len=%s new_len=%s build_ms=%.1f cutover=%s",
-                    run_state.identity.run_id,
-                    [d.get("kind") for d in (_shadow.get("differences") or [])[:3]],
-                    _shadow.get("old_length"),
-                    _shadow.get("new_length"),
-                    float(_shadow.get("build_seconds") or 0.0) * 1000,
-                    bool(_projector_enabled),
-                )
-            if _projector_enabled:
-                if _branch_ids_provided and not _branch_message_ids:
-                    logger.warning(
-                        "history event projector branch undeterminable; "
-                        "falling back to legacy projection run_id=%s",
-                        run_state.identity.run_id,
-                    )
-                    _history_projected = _legacy_projected
-                elif _event_projected:
-                    _history_projected = list(_event_projected)
-                    logger.info(
-                        "history event projector cutover using log projection run_id=%s messages=%s",
-                        run_state.identity.run_id,
-                        len(_history_projected),
-                    )
-                else:
-                    logger.warning(
-                        "history event projector produced no messages; falling back to legacy projection run_id=%s",
-                        run_state.identity.run_id,
-                    )
-                    _history_projected = _legacy_projected
-        except Exception as exc:
-            logger.warning(
-                "history event projector failed; falling back to legacy projection run_id=%s error_type=%s",
-                run_state.identity.run_id,
-                type(exc).__name__,
-            )
-            _history_projected = _legacy_projected
-    elif _projector_enabled and not _history_events and _legacy_projected:
-        logger.warning(
-            "history event projector enabled but no session events; falling back to legacy projection run_id=%s",
-            run_state.identity.run_id,
+        _history_projected = project_messages_from_events(
+            _history_events,
+            registry=registry,
+            native_supported=native_supported,
+            branch_message_ids=(
+                _branch_message_ids if _branch_ids_provided else None
+            ),
         )
+    except Exception as exc:
+        logger.warning(
+            "history event projection failed run_id=%s error_type=%s",
+            run_state.identity.run_id,
+            type(exc).__name__,
+        )
+        _history_projected = []
     messages.extend(_history_projected)
     _session_plan_context = str(values.get("session_plan_context") or "").strip()
     if _session_plan_context:

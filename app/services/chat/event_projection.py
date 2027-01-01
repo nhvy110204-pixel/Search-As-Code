@@ -27,25 +27,6 @@ PROJECTOR_EVENT_TYPES = (
 _SYNTHETIC_TOOL_STATUSES = frozenset({"ABORTED_BEFORE_DISPATCH", "TOOL_OUTCOME_UNKNOWN"})
 
 
-def project_event_messages(events: list[Any], branch_ids: list[str]) -> list[dict[str, str]] | None:
-    by_id: dict[str, dict[str, str]] = {}
-    for event in events:
-        payload = event.payload or {}
-        if event.event_type == "message.user":
-            role = "user"
-        elif event.event_type == "message.assistant":
-            role = "assistant"
-        else:
-            continue
-        message_id = str(payload.get("message_id") or "")
-        content = payload.get("content")
-        if message_id and isinstance(content, str) and not payload.get("truncated"):
-            by_id[message_id] = {"role": role, "content": content}
-    if any(message_id not in by_id for message_id in branch_ids):
-        return None
-    return [by_id[message_id] for message_id in branch_ids]
-
-
 def _event_fields(event: Any) -> tuple[str, dict[str, Any], Any]:
     if isinstance(event, dict):
         return (
@@ -145,7 +126,7 @@ def project_messages_from_events(
                 seen_branch.add(text_id)
                 branch.append(text_id)
         if not branch:
-            return []
+            branch = None
 
     nodes_by_id: dict[str, dict[str, Any]] = {}
     nodes: list[dict[str, Any]] = []
@@ -156,13 +137,21 @@ def project_messages_from_events(
         if payload.get("archived") or payload.get("purged"):
             continue
         message_id = str(payload.get("message_id") or "")
-        if not message_id or message_id in nodes_by_id:
+        if not message_id:
+            continue
+        raw_content = payload.get("content")
+        if message_id in nodes_by_id:
+            existing = nodes_by_id[message_id]
+            if not existing["has_content"] and isinstance(raw_content, str):
+                existing["content"] = raw_content
+                existing["has_content"] = True
+                if not existing["run_id"] and record["run_id"]:
+                    existing["run_id"] = record["run_id"]
             continue
         parent_raw = (
             payload.get("parent_message_id")
             or payload.get("parent_id")
         )
-        raw_content = payload.get("content")
         node = {
             "message_id": message_id,
             "role": "user" if record["event_type"] == "message.user" else "assistant",
@@ -185,8 +174,6 @@ def project_messages_from_events(
         ordered: list[dict[str, Any]] = [
             nodes_by_id[mid] for mid in branch if mid in nodes_by_id
         ]
-        if len(ordered) != len(branch):
-            return []
     else:
         children: dict[str, list[dict[str, Any]]] = {}
         roots: list[dict[str, Any]] = []
@@ -343,9 +330,6 @@ def project_messages_from_events(
     if covered_cutoff >= 0:
         ordered = ordered[covered_cutoff + 1:]
         ordered_ids = {node["message_id"] for node in ordered}
-
-    if any(not node.get("has_content") for node in ordered):
-        return []
 
     checkpoints_at: dict[int, list[str]] = {}
     for insert_at, text in checkpoint_blocks:

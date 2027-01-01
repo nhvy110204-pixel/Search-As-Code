@@ -122,18 +122,6 @@ CHAT_PIPELINE_STAGE_DURATION_SECONDS = Histogram(
 )
 
 
-SESSION_EVENT_PROJECTOR_SHADOW_TOTAL = Counter(
-    "session_event_projector_shadow_total",
-    "Session event projector shadow comparisons by result",
-    ["result"],
-)
-
-SESSION_EVENT_PROJECTOR_BUILD_SECONDS = Histogram(
-    "session_event_projector_build_seconds",
-    "Seconds to build projected messages from session events (shadow-compare)",
-    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, float("inf")),
-)
-
 HISTORY_COMPACTION_TOTAL = Counter(
     "history_compaction_total",
     "History compaction outcomes by implementation and result",
@@ -431,14 +419,6 @@ def record_chat_pipeline_stage(stage: str, duration_seconds: float) -> None:
     CHAT_PIPELINE_STAGE_DURATION_SECONDS.labels(stage=stage).observe(
         max(duration_seconds, 0.0)
     )
-
-
-def record_session_event_projector_shadow(result: str, build_seconds: float | None = None) -> None:
-    if result not in ("match", "mismatch"):
-        result = "mismatch"
-    SESSION_EVENT_PROJECTOR_SHADOW_TOTAL.labels(result=result).inc()
-    if build_seconds is not None:
-        SESSION_EVENT_PROJECTOR_BUILD_SECONDS.observe(max(float(build_seconds), 0.0))
 
 
 def track_upload_status(status: str):

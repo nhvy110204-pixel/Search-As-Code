@@ -224,10 +224,6 @@ class Settings(BaseSettings):
     SESSION_EVENT_ARCHIVE_ENABLED: bool = True
     SESSION_EVENT_ARCHIVE_ROOT: str = str(BASE_DIR / "storage" / "session-event-archives")
 
-    HISTORY_EVENT_PROJECTOR_ENABLED: bool = True
-
-    HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED: bool = True
-
     MEMORY_L1_MAX_TOKENS: int = 800
     MEMORY_L2_MAX_TOKENS: int = 1200
     MEMORY_L3_MAX_TOKENS: int = 1200

@@ -1,4 +1,4 @@
-# Reference — Biến cấu hình (Settings, 226 trường)
+# Reference — Biến cấu hình (Settings, 224 trường)
 
 > LƯU Ý: File này được SINH TỰ ĐỘNG bởi `scripts/graph_docs_check.py --write-all`. Đừng sửa tay — sửa code nguồn rồi chạy lại lệnh trên. Kiểm tra độ tươi: `python scripts/graph_docs_check.py`.
 
@@ -161,8 +161,6 @@ Nguồn: `app/config/settings.py` (lớp `Settings`). Field nào nằm trong run
 | `SESSION_EVENT_PAYLOAD_RETENTION_DAYS` | int | 180 |
 | `SESSION_EVENT_ARCHIVE_ENABLED` | bool | True |
 | `SESSION_EVENT_ARCHIVE_ROOT` | str | str(BASE_DIR / 'storage' / 'session-event-archives') |
-| `HISTORY_EVENT_PROJECTOR_ENABLED` | bool | True |
-| `HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED` | bool | True |
 | `MEMORY_L1_MAX_TOKENS` | int | 800 |
 | `MEMORY_L2_MAX_TOKENS` | int | 1200 |
 | `MEMORY_L3_MAX_TOKENS` | int | 1200 |

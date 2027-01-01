@@ -434,17 +434,14 @@ class ChatStreamService:
             _history_checkpoint = dict(_candidate_checkpoint)
         if requested_mode == "chat":
             if payload.parent_id is not None and conversation_history and not _branch_message_ids:
-                logger.warning(
+                logger.info(
                     "History branch ids undeterminable for projector session_id=%s; "
-                    "legacy projection will be used",
+                    "projector will derive the chain from event parent links",
                     payload.session_id,
                 )
 
         _history_events: list[dict[str, Any]] = []
-        if requested_mode == "chat" and (
-            get_runtime_bool("HISTORY_EVENT_PROJECTOR_ENABLED", True)
-            or get_runtime_bool("HISTORY_EVENT_PROJECTOR_SHADOW_ENABLED", True)
-        ):
+        if requested_mode == "chat":
             try:
                 from app.services.chat.event_projector import load_recent_session_events
 
@@ -455,7 +452,7 @@ class ChatStreamService:
 
                 _history_events = load_recent_session_events(
                     self.db, payload.session_id, limit=_event_limit,
-                    branch_message_ids=list(_branch_message_ids),
+                    branch_message_ids=list(_branch_message_ids) or None,
                 )
             except Exception:
                 logger.warning(

@@ -12,7 +12,7 @@
 
 | File | Vai trò | Entry quan trọng |
 |---|---|---|
-| `app/observability/metrics.py` | Prometheus registry + ASGI middleware đo HTTP; các hàm ghi metrics nghiệp vụ (chat stream, SAC task, pipeline stage, projector shadow...) | `init_metrics`, `ASGIMetricsMiddleware`, `record_chat_stream_started`, `record_sac_sdk_call` |
+| `app/observability/metrics.py` | Prometheus registry + ASGI middleware đo HTTP; các hàm ghi metrics nghiệp vụ (chat stream, SAC task, pipeline stage...) | `init_metrics`, `ASGIMetricsMiddleware`, `record_chat_stream_started`, `record_sac_sdk_call` |
 | `app/observability/tracing.py` | OpenTelemetry: init exporter OTLP, tạo span theo task, truyền trace-context | `init_tracing`, `trace_task_span`, `extract_trace_context` |
 | `app/observability/stage_timing.py` | Đo thời gian từng giai đoạn của lượt chat (`ChatStageTimings`) | `observe_async_stage`, `observe_chat_stage` |
 | `app/services/chat/stage_timing.py` | Shim re-export từ `observability/stage_timing.py` (giữ đường import cũ của services/chat) | — |

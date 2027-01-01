@@ -107,7 +107,7 @@ Nguồn: liệt kê `tests/test_*.py` + dòng đầu docstring của module. Án
 | `test_sdk.py` | sdk | — |
 | `test_semantic_cache.py` | semantic | — |
 | `test_session_event_lifecycle.py` | session | Session event lifecycle: backfill task logic, cold archive, purge. |
-| `test_session_event_projector.py` | session | Phase A: session-event projector, shadow-compare, cutover, backfill. |
+| `test_session_event_projector.py` | session | Session-event projector (sole history path) + backfill. |
 | `test_session_events.py` | session | Session event log v1 (shadow): append helper, outcome settle wiring, |
 | `test_session_events_v2.py` | session | — |
 | `test_sse_adapter.py` | sse | Phase 3 contract tests: SACEventAdapter mirrors the golden SSE payloads. |

@@ -24,7 +24,7 @@ from app.services.agent.runtime.state import AgentRunState, RunIdentity
 from app.services.agent.runtime.stream_bus import StreamBus
 from app.services.agent.tools.contract import ToolDefinition, ToolMode, ToolResult
 from app.services.agent.tools.registry import AgentToolRegistry
-from app.services.agent.tools.tool_calling import project_tool_history
+from app.services.chat.event_projection import project_messages_from_events
 from app.services.chat.preparer import ChatStreamPreparer
 from app.services.chat.outcome import ChatStreamOutcomeHandler
 from app.shared.enums import MessageRole
@@ -250,6 +250,78 @@ def _legacy_resolver(gateway):
     return _resolve
 
 
+def _events_from_history(history):
+    events = []
+    branch = []
+    seq = 0
+    prev_id = None
+    for entry in history or []:
+        if not isinstance(entry, dict):
+            continue
+        role = str(entry.get("role") or "").strip().lower()
+        content = entry.get("content") or ""
+        if role == "system":
+            seq += 1
+            events.append({
+                "event_type": "message.system",
+                "payload": {"content": content},
+                "seq": seq,
+            })
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        mid = str(entry.get("message_id") or uuid.uuid4())
+        branch.append(mid)
+        if role == "assistant":
+            for record in entry.get("tool_records") or []:
+                if not isinstance(record, dict):
+                    continue
+                seq += 1
+                events.append({
+                    "event_type": "tool.call",
+                    "payload": {
+                        "call_id": str(record.get("call_id") or ""),
+                        "name": str(record.get("name") or ""),
+                        "args": record.get("args") if isinstance(record.get("args"), dict) else {},
+                    },
+                    "seq": seq,
+                })
+                seq += 1
+                events.append({
+                    "event_type": "tool.result",
+                    "payload": {
+                        "call_id": str(record.get("call_id") or ""),
+                        "name": str(record.get("name") or ""),
+                        "status": str(record.get("status") or "completed"),
+                        "result_summary": str(record.get("result_summary") or ""),
+                    },
+                    "seq": seq,
+                })
+            seq += 1
+            events.append({
+                "event_type": "message.assistant",
+                "payload": {
+                    "message_id": mid,
+                    "parent_message_id": prev_id,
+                    "content": content,
+                },
+                "seq": seq,
+            })
+        else:
+            seq += 1
+            events.append({
+                "event_type": "message.user",
+                "payload": {
+                    "message_id": mid,
+                    "parent_message_id": prev_id,
+                    "content": content,
+                },
+                "seq": seq,
+            })
+        prev_id = mid
+    return events, branch
+
+
 def _run_state(*, conversation_history=None, snapshot=None, chat_mode_policy=None):
     run_id = uuid.uuid4()
     identity = RunIdentity(
@@ -260,6 +332,7 @@ def _run_state(*, conversation_history=None, snapshot=None, chat_mode_policy=Non
         response_language="vi",
         directive="Quy định nghỉ phép là gì?",
     )
+    _history_events, _branch_ids = _events_from_history(conversation_history or [])
     values = {
         "task_id": str(run_id),
         "directive": identity.directive,
@@ -267,6 +340,8 @@ def _run_state(*, conversation_history=None, snapshot=None, chat_mode_policy=Non
         "project_id": str(identity.project_id),
         "messages": [],
         "conversation_history": conversation_history or [],
+        "history_events": _history_events,
+        "branch_message_ids": _branch_ids,
         "history_evidence": [],
         "history_reuse_approved": False,
         "turns": [],
@@ -620,7 +695,10 @@ def test_projector_rebuilds_tool_pairs_for_native_route_only():
         },
     ]
 
-    native = project_tool_history(history, registry=registry, native_supported=True)
+    _events, _branch = _events_from_history(history)
+    native = project_messages_from_events(
+        _events, registry=registry, native_supported=True, branch_message_ids=_branch
+    )
     ai = [m for m in native if isinstance(m, AIMessage)]
     tools = [m for m in native if isinstance(m, ToolMessage)]
     assert len(ai) == 1 and ai[0].content == "Đáp án trước"
@@ -631,7 +709,9 @@ def test_projector_rebuilds_tool_pairs_for_native_route_only():
     assert tools[0].content == "hit-result"
     assert native.index(tools[0]) == native.index(ai[0]) + 1
 
-    legacy = project_tool_history(history, registry=registry, native_supported=False)
+    legacy = project_messages_from_events(
+        _events, registry=registry, native_supported=False, branch_message_ids=_branch
+    )
     assert not any(isinstance(m, ToolMessage) for m in legacy)
     assert [m.content for m in legacy if isinstance(m, AIMessage)] == ["Đáp án trước"]
 
@@ -1127,8 +1207,9 @@ def test_preparer_anchor_spliced_chronologically_for_chat_only():
 
     # Projector rebuilds the anchor's tool pair like an ordinary entry.
     registry, _ = _make_registry()
-    projected = project_tool_history(
-        history_on, registry=registry, native_supported=True
+    _events, _branch = _events_from_history(history_on)
+    projected = project_messages_from_events(
+        _events, registry=registry, native_supported=True, branch_message_ids=_branch
     )
     ai_msgs = [m for m in projected if isinstance(m, AIMessage)]
     anchor_ai = ai_msgs[1]  # A1, anchor, A3
