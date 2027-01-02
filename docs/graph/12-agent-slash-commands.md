@@ -21,11 +21,11 @@
 
 | Id | available | applicable_modes | Tác dụng khi chọn |
 |---|---|---|---|
-| `explain` | ✅ | normal, plan | Instruction giải thích có cấu trúc + `citation_mode=verified` |
-| `compare` | ✅ | normal, plan | Instruction so sánh bảng, trích dẫn từng hàng; `verified` |
-| `find` | ✅ | normal, plan | Liệt kê toàn bộ điều khoản liên quan; `verified` + `exhaustive=True` |
-| `table` | ✅ | mọi mode (`None`) | Instruction trả lời dạng bảng; citation mặc định |
-| `compact` | ✅ | normal, chat, plan | Instruction rỗng — tín hiệu nén lịch sử ([09](09-chat-sessions-streaming.md) compaction) rồi trả lời tiếp |
+| `explain` | ✅ | normal | Instruction giải thích có cấu trúc + `citation_mode=verified` |
+| `compare` | ✅ | normal | Instruction so sánh bảng, trích dẫn từng hàng; `verified` |
+| `find` | ✅ | normal | Liệt kê toàn bộ điều khoản liên quan; `verified` + `exhaustive=True` |
+| `table` | ✅ | normal, chat | Instruction trả lời dạng bảng; citation mặc định |
+| `compact` | ✅ | normal, chat, plan | Instruction rỗng — tín hiệu nén lịch sử ([09](09-chat-sessions-streaming.md) compaction) rồi trả lời tiếp. Đây là lệnh QA-like duy nhất còn hiện trong Plan mode: explain/compare/find/table ẩn ở Plan vì instruction của chúng chỉ có hiệu lực ở lượt trả lời grounded, mà lượt trình bày plan kết thúc ở planner.
 | `sac` | ✅ | rỗng `()` (không áp dụng theo mode hiện tại) | Đề xuất `mode="sac"` |
 | `plan` | ✅ | normal, chat, sac | Đề xuất `mode="plan"` |
 | `goal`, `browser`, `debug`, `terminal` | ❌ beta | — | Hiển thị ở mục "unavailable", chọn vào sẽ bị `resolve_commands` lọc bỏ |

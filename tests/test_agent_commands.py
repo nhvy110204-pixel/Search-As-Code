@@ -236,8 +236,8 @@ def test_list_commands_shape():
         assert entry["available"] is False
         assert "beta" in entry["detail"].lower()
     by_id = {c["id"]: c for c in payload["commands"]}
-    assert by_id["explain"]["applicable_modes"] == ["normal", "plan"]
-    assert by_id["table"]["applicable_modes"] is None
+    assert by_id["explain"]["applicable_modes"] == ["normal"]
+    assert by_id["table"]["applicable_modes"] == ["normal", "chat"]
     assert by_id["sac"]["applicable_modes"] == []
     assert by_id["plan"]["applicable_modes"] == ["normal", "chat", "sac"]
 
@@ -455,8 +455,8 @@ def test_resolve_commands_filters_by_mode():
     assert [d.id for d in resolve_commands(["explain", "find", "table", "plan", "sac"], "chat")] == ["table", "plan"]
     # Tài liệu (normal): verified commands run; /sac never resolves by slash.
     assert [d.id for d in resolve_commands(["explain", "table", "plan", "sac"], "normal")] == ["explain", "table", "plan"]
-    # Already in Plan: /plan itself drops, verified commands stay.
-    assert [d.id for d in resolve_commands(["explain", "plan"], "plan")] == ["explain"]
+    # Already in Plan: QA instruction commands and /plan itself drop.
+    assert [d.id for d in resolve_commands(["explain", "table", "plan"], "plan")] == []
     # Legacy callers without a mode keep unfiltered behaviour (incl. sac).
     assert [d.id for d in resolve_commands(["sac", "explain"])] == ["explain", "sac"]
 

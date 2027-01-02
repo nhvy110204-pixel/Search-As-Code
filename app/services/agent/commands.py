@@ -30,7 +30,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
             "Mỗi ý một câu kèm trích dẫn."
         ),
         citation_mode="verified",
-        applicable_modes=("normal", "plan"),
+        applicable_modes=("normal",),
     ),
     "compare": CommandDefinition(
         id="compare",
@@ -43,7 +43,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
             "trích dẫn của cả hai văn bản đã nêu."
         ),
         citation_mode="verified",
-        applicable_modes=("normal", "plan"),
+        applicable_modes=("normal",),
     ),
     "find": CommandDefinition(
         id="find",
@@ -56,7 +56,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
         ),
         citation_mode="verified",
         exhaustive=True,
-        applicable_modes=("normal", "plan"),
+        applicable_modes=("normal",),
     ),
     "table": CommandDefinition(
         id="table",
@@ -68,6 +68,7 @@ COMMAND_REGISTRY: dict[str, CommandDefinition] = {
             "xuôi ngoài bảng."
         ),
         citation_mode=None,
+        applicable_modes=("normal", "chat"),
     ),
     "compact": CommandDefinition(
         id="compact",
