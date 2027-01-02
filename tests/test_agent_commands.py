@@ -34,6 +34,7 @@ from app.services.agent.tools.catalog import build_default_registry
 from app.services.agent.tools import facet_pipeline as facet_pipeline_module
 from app.services.agent.tools.facet_pipeline import FacetPipeline
 from app.services.chat.stream import _resolve_citation_mode
+from app.services.chat.stream_preflight import resolve_turn_mode, scope_gate_applies
 from tests.test_citation_mode import (
     CORRECT_MONEY_DRAFT,
     SALARY_DIRECTIVE,
@@ -277,6 +278,49 @@ def test_resolve_citation_mode_order(monkeypatch):
     monkeypatch.setattr(settings, "CITATION_MODE_DEFAULT", "verified")
     assert _resolve_citation_mode(None, table) == "verified"
     assert _resolve_citation_mode(None, "banana") == "verified"
+
+
+def test_resolve_turn_mode_command_plan_creates_plan_and_gates():
+    resolved = resolve_turn_mode("normal", "plan", {})
+    assert resolved["effective_mode"] == "plan"
+    assert resolved["doc_existing"] is None
+    assert resolved["plan_active"] is False
+    assert scope_gate_applies(
+        resolved["effective_mode"], resolved["doc_existing"], resolved["execution_content"]
+    ) is True
+
+
+def test_resolve_turn_mode_existing_doc_revision_via_command_is_not_gated():
+    doc = {"revision": 1, "content": "old plan", "status": "draft"}
+    resolved = resolve_turn_mode("normal", "plan", {"doc": doc, "active": False})
+    assert resolved["effective_mode"] == "plan"
+    assert resolved["doc_existing"] is doc
+    assert scope_gate_applies(
+        resolved["effective_mode"], resolved["doc_existing"], resolved["execution_content"]
+    ) is False
+
+
+def test_resolve_turn_mode_precedence_matrix():
+    doc = {"revision": 1, "content": "approved body", "status": "approved"}
+    pending = resolve_turn_mode(
+        "chat", "plan", {"doc": doc, "active": False, "pending_execution": True}
+    )
+    assert pending["effective_mode"] == "normal"
+    assert pending["execution_content"] == "approved body"
+    assert pending["doc_existing"] is None
+    assert scope_gate_applies("normal", None, "approved body") is False
+
+    active = resolve_turn_mode("chat", None, {"doc": doc, "active": True})
+    assert active["effective_mode"] == "plan"
+    assert active["doc_existing"] is doc
+    assert scope_gate_applies("plan", doc, None) is False
+
+    assert resolve_turn_mode("chat", None, {})["effective_mode"] == "chat"
+    assert scope_gate_applies("chat", None, None) is True
+    assert resolve_turn_mode("normal", None, {})["effective_mode"] == "normal"
+    assert scope_gate_applies("normal", None, None) is False
+    assert resolve_turn_mode("sac", "plan", {})["effective_mode"] == "plan"
+    assert resolve_turn_mode(None, None, {})["effective_mode"] is None
 
 
 # ------------------------------------------------- pipeline: instruction

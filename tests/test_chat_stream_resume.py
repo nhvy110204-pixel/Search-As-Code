@@ -118,6 +118,54 @@ async def test_prepare_stream_resumes_streaming_run_in_registry():
     assert prepared.assistant_message_id == running.assistant_message_id
 
 
+@pytest.mark.anyio
+async def test_prepare_stream_validates_idempotency_against_effective_command_mode():
+    service = _service()
+    user_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    attachment = StreamAttachment(
+        run_id=str(run_id),
+        assistant_message_id=str(uuid.uuid4()),
+        user_id=str(user_id),
+        client_request_id="req-cmd-plan-1",
+    )
+    running = SimpleNamespace(
+        id=run_id,
+        status=ChatStreamStatus.STREAMING,
+        user_message_id=uuid.uuid4(),
+        assistant_message_id=uuid.UUID(attachment.assistant_message_id),
+    )
+    captured: dict = {}
+
+    def _validate(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    service.idempotency = SimpleNamespace(
+        get_idempotent_run=lambda uid, cid: running,
+        validate_idempotent_payload=_validate,
+    )
+    registry = get_stream_registry()
+    registry.register(attachment)
+    try:
+        prepared = await service.prepare_stream(
+            ChatStreamRequest(
+                session_id=uuid.uuid4(),
+                message="lập kế hoạch nghỉ phép",
+                mode="chat",
+                commands=["plan"],
+                client_request_id="req-cmd-plan-1",
+                resume_after_event_id=3,
+            ),
+            SimpleNamespace(id=user_id),
+        )
+    finally:
+        registry.remove(attachment.run_id, attachment)
+
+    assert captured["kwargs"]["mode"] == "plan"
+    assert prepared.resume_attachment is attachment
+
+
 def _run_row(run_id, status, updated_at, assistant_id=None):
     return SimpleNamespace(
         id=run_id,

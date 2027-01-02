@@ -34,13 +34,16 @@
 
 ```
 payload.commands = ["explain", "find"]        ([09] ChatStreamRequest)
-→ stream_preflight._resolve_turn_commands(commands, mode_id)
-→ resolve_commands: chỉ giữ lệnh available + applicable với mode hiện tại
-→ merge_command_instructions  → nối vào instruction của lượt
+→ prepare_stream resolve MỘT LẦN từ sớm (trước idempotency/scope gate/cache):
+  _resolve_turn_commands(commands, disabled_commands của user, picker mode)
+→ resolve_commands: chỉ giữ lệnh available + applicable với picker mode
+→ merge_command_instructions  → nối vào instruction của lượt (cả grounded lẫn free-loop)
 → merge_command_citation_mode → verified thắng off; không ai đặt → None (mặc định của mode)
 → merge_command_exhaustive    → any(True) = True
-→ merge_command_mode          → mode đề xuất đầu tiên → đưa cho ModeRouter ([11]) quyết định cuối
+→ merge_command_mode          → mode đề xuất đầu tiên → tính effective mode ([11])
 ```
+
+Phía FE, tập lệnh **gửi được** = available ∧ applicable với effective mode phía client (`resolveEffectiveModeId`): client strip các prefix `/<id>` khớp tập này (tối đa 3) và gửi `commands[]`; prefix còn lại giữ nguyên văn. Backend resolve lại theo picker mode — hai lớp đều đọc cùng registry này qua `GET /commands`. Nhờ đó `/plan` gõ tay hay chọn từ popup đều hoạt động từ picker `normal`/`chat`/`sac`; beta và `/sac` luôn giữ nguyên văn.
 
 `command_applicable(def, None)` trả `True` — khi chưa biết mode (lúc list cho FE) mọi lệnh đều hiện theo `applicable_modes` khai báo.
 

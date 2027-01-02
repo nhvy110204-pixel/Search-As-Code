@@ -186,6 +186,10 @@ async def run_free_loop(runner: Any, run_state: AgentRunState, config: Any) -> N
             f"Mounted tool names: {mounted}"
         )
 
+    _command_instruction = str(values.get("command_instruction") or "").strip()
+    if _command_instruction:
+        instruction += f"\n\nCommand instruction (from the user's slash command; follow it): {_command_instruction}"
+
     system_base = ""
     for msg in values.get("messages") or []:
         if isinstance(msg, SystemMessage):

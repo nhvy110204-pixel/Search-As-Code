@@ -70,14 +70,17 @@ Models: `app/models/chat_session.py` (`chat_sessions`), `app/models/chat_message
 POST /chat/stream
 1. validate (validators) → resolve mode TRƯỚC TIÊN (ModeRouter.resolve_requested):
    id của mode thuộc fingerprint idempotency + scope cache nên phải canonical hoá đầu tiên,
-   mode lạ/disabled → bỏ qua, fail-closed về default ([11](11-agent-modes.md))
+   mode lạ/disabled → bỏ qua, fail-closed về default ([11](11-agent-modes.md)).
+   Ngay sau đó resolve slash commands MỘT lần (preferences + registry lọc theo picker mode)
+   và tính effective mode ([11](11-agent-modes.md)) — dùng cho idempotency, scope gate,
+   followup, semantic cache và run metadata bên dưới
 2. idempotency: client_request_id đã có run?
    - đang chạy trong process → reattach + replay phần client thiếu (cursor sau trim → rơi xuống journal DB)
    - đang chạy ở worker khác/quá buffer → poll durable journal
    - run stale không còn ai giữ → reap (terminal event FAILED) rồi xử lý tiếp
    - terminal → replay journal nguyên văn (giữ đúng steps + lỗi cuối) / legacy replay / 409
-3. preflight: slash commands ([12](12-agent-slash-commands.md)) → citation/exhaustive/mode merge;
-   meta-answer nếu câu hỏi hỏi về chính hội thoại; scope gate loại câu ngoài phạm vi
+3. preflight: áp các lệnh đã resolve ở bước 1 ([12](12-agent-slash-commands.md)) → citation/exhaustive merge;
+   meta-answer nếu câu hỏi hỏi về chính hội thoại; scope gate (theo effective mode) loại câu ngoài phạm vi
 4. preparer dựng ngữ cảnh: lịch sử (+ checkpoint nén nếu có), memory recall ([15](15-memory.md)), stamp
 5. semantic cache trúng → trả ngay (không chạy agent); miss → stream_runner tạo AgentLoopRunner ([10](10-agent-runtime.md))
 6. events phát SSE đồng thời ghi journal session_events; outcome kết lượt (message, run terminal, usage)

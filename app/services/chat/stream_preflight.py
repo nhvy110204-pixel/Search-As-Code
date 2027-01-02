@@ -63,6 +63,49 @@ def _resolve_citation_mode(requested: str | None, command=None, user_default=Non
     return "verified" if default.strip().lower() == "verified" else "off"
 
 
+def resolve_turn_mode(
+    picker_mode: str | None,
+    resolved_command_mode: str | None,
+    plan_state: Any,
+) -> dict[str, Any]:
+    state = plan_state if isinstance(plan_state, dict) else {}
+    doc = state.get("doc") if isinstance(state.get("doc"), dict) else None
+    if state.get("pending_execution") and doc:
+        return {
+            "effective_mode": "normal",
+            "plan_active": False,
+            "execution_content": str(doc.get("content") or ""),
+            "doc_existing": None,
+        }
+    if state.get("active"):
+        return {
+            "effective_mode": "plan",
+            "plan_active": True,
+            "execution_content": None,
+            "doc_existing": doc,
+        }
+    return {
+        "effective_mode": resolved_command_mode or picker_mode,
+        "plan_active": False,
+        "execution_content": None,
+        "doc_existing": doc if resolved_command_mode == "plan" else None,
+    }
+
+
+def scope_gate_applies(
+    effective_mode: str | None,
+    doc_existing: Any,
+    execution_content: str | None,
+) -> bool:
+    if effective_mode == "chat":
+        return True
+    return (
+        effective_mode == "plan"
+        and not doc_existing
+        and not execution_content
+    )
+
+
 def _history_evidence_hits(history: list[dict[str, Any]]) -> list[Any]:
     latest_assistant = next(
         (

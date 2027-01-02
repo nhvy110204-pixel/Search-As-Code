@@ -107,7 +107,9 @@ from app.services.chat.stream_preflight import (
     _resolve_citation_mode,
     _resolve_turn_commands,
     _user_turn_preferences,
+    resolve_turn_mode,
     run_meta_answer,
+    scope_gate_applies,
 )
 from app.services.chat.stream_resume import (
     consume_attachment,
@@ -243,16 +245,32 @@ class ChatStreamService:
                     self.db.rollback()
                 except Exception:
                     pass
-        _plan_doc_existing = _plan_state.get("doc") if _plan_state.get("active") else None
-        _plan_execution_content: str | None = None
-        _plan_active = bool(_plan_state.get("active"))
-        if _plan_state.get("pending_execution") and _plan_state.get("doc") and _plan_session is not None:
-            _plan_execution_content = str(_plan_state["doc"].get("content") or "")
-            requested_mode = "normal"
-            _plan_active = False
+        _turn_preferences = _user_turn_preferences(user)
+        _requested_command_ids = payload.commands or (
+            [payload.command] if payload.command else []
+        )
+        _picker_mode = requested_mode
+        _command_definitions = _resolve_turn_commands(
+            _requested_command_ids,
+            _turn_preferences["disabled_commands"],
+            _picker_mode
+            or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
+        )
+        _command_definition = _command_definitions[0] if _command_definitions else None
+        _command_mode = merge_command_mode(_command_definitions)
+        _resolved_command_mode = (
+            ModeRouter().resolve_requested(_command_mode) if _command_mode else None
+        )
+        _turn_mode = resolve_turn_mode(
+            _picker_mode, _resolved_command_mode, _plan_state
+        )
+        requested_mode = _turn_mode["effective_mode"]
+        _plan_active = bool(_turn_mode["plan_active"])
+        _plan_execution_content = _turn_mode["execution_content"]
+        _plan_doc_existing = _turn_mode["doc_existing"]
+        if _plan_execution_content is not None and _plan_session is None:
+            _plan_execution_content = None
             _plan_doc_existing = None
-        elif _plan_active:
-            requested_mode = "plan"
 
         _session_plan_context: str | None = None
         if not _plan_execution_content and not _plan_active:
@@ -434,19 +452,7 @@ class ChatStreamService:
                 timeout_value=float(getattr(settings, "HISTORY_COMPACTION_TIMEOUT_SECONDS", 30.0) or 30.0),
             )
 
-        _early_preferences = _user_turn_preferences(user)
-        _early_command_ids = payload.commands or (
-            [payload.command] if payload.command else []
-        )
-        _manual_compact = any(
-            d.id == "compact"
-            for d in _resolve_turn_commands(
-                _early_command_ids,
-                _early_preferences["disabled_commands"],
-                requested_mode
-                or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
-            )
-        )
+        _manual_compact = any(d.id == "compact" for d in _command_definitions)
 
         messages, conversation_history = await self.preparer.build_conversation_context_async(
             payload.session_id,
@@ -511,7 +517,7 @@ class ChatStreamService:
         effective_query = content
 
         if (
-            requested_mode != "chat"
+            requested_mode not in ("chat", "plan")
             and not _plan_active
             and not _plan_execution_content
             and get_runtime_bool("HISTORY_FOLLOWUP_ENABLED", True)
@@ -556,10 +562,8 @@ class ChatStreamService:
         _scope_block_reason: str | None = None
         _scope_event: dict[str, Any] | None = None
         _chat_mode_policy: str | None = None
-        if requested_mode == "chat" or (
-            requested_mode == "plan"
-            and not _plan_doc_existing
-            and not _plan_execution_content
+        if scope_gate_applies(
+            requested_mode, _plan_doc_existing, _plan_execution_content
         ):
             from app.services.chat.scope_gate import gate_for_turn, resolve_chat_mode_policy
 
@@ -626,12 +630,12 @@ class ChatStreamService:
         cache_mode = requested_mode or "normal"
         query_hash = (
             None
-            if _followup_mode == "meta" or requested_mode == "chat" or _plan_active or _plan_execution_content
+            if _followup_mode == "meta" or requested_mode in ("chat", "plan") or _plan_active or _plan_execution_content
             else semantic_query_hash(effective_query, response_language, cache_mode)
         )
         cache_lookup_started = time.perf_counter()
         cached_answer, lock_acquired = None, False
-        if _followup_mode != "meta" and requested_mode != "chat" and not _plan_active and not _plan_execution_content:
+        if _followup_mode != "meta" and requested_mode not in ("chat", "plan") and not _plan_active and not _plan_execution_content:
             try:
                 cached_answer, lock_acquired = await semantic_cache.get_or_lock(
                     effective_query,
@@ -862,24 +866,6 @@ class ChatStreamService:
             user.id,
             payload.client_request_id,
         )
-
-        _turn_preferences = _user_turn_preferences(user)
-        _requested_command_ids = payload.commands or (
-            [payload.command] if payload.command else []
-        )
-        _command_definitions = _resolve_turn_commands(
-            _requested_command_ids,
-            _turn_preferences["disabled_commands"],
-            requested_mode or str(getattr(settings, "AGENT_DEFAULT_MODE", "normal") or "normal"),
-        )
-        _command_definition = _command_definitions[0] if _command_definitions else None
-
-        _command_mode = merge_command_mode(_command_definitions)
-        if _command_mode:
-            requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
-            if requested_mode not in ("chat", "plan") and _followup_mode == "scope_blocked":
-                _followup_mode = None
-                _scope_block_reason = None
 
         return self._attach_prepare_timings(
             PreparedChatStream(
