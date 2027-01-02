@@ -68,7 +68,14 @@ def parse_scope_response(raw: str | None) -> str | None:
     return scope if scope in {"in", "out", "meta"} else None
 
 
-def scope_refusal_text(policy: str) -> str:
+def scope_refusal_text(policy: str, mode_id: str = "chat") -> str:
+    if mode_id == "plan":
+        return (
+            "Yêu cầu này nằm ngoài phạm vi của project nên mình chưa tạo kế hoạch trong project này được. "
+            "Bạn có thể thử lại với mục tiêu gắn với tài liệu của project, "
+            "dùng mode Tài liệu để tra cứu và trích dẫn tài liệu, "
+            "hoặc mở project phù hợp hơn với chủ đề của kế hoạch."
+        )
     if policy == "off":
         return (
             "Mode Thường hiện đang tắt cho project này nên mình chưa xử lý yêu cầu này được. "

@@ -556,7 +556,11 @@ class ChatStreamService:
         _scope_block_reason: str | None = None
         _scope_event: dict[str, Any] | None = None
         _chat_mode_policy: str | None = None
-        if requested_mode == "chat":
+        if requested_mode == "chat" or (
+            requested_mode == "plan"
+            and not _plan_doc_existing
+            and not _plan_execution_content
+        ):
             from app.services.chat.scope_gate import gate_for_turn, resolve_chat_mode_policy
 
             _chat_mode_policy = resolve_chat_mode_policy(project)
@@ -873,7 +877,7 @@ class ChatStreamService:
         _command_mode = merge_command_mode(_command_definitions)
         if _command_mode:
             requested_mode = ModeRouter().resolve_requested(_command_mode) or requested_mode
-            if requested_mode != "chat" and _followup_mode == "scope_blocked":
+            if requested_mode not in ("chat", "plan") and _followup_mode == "scope_blocked":
                 _followup_mode = None
                 _scope_block_reason = None
 
@@ -912,7 +916,7 @@ class ChatStreamService:
                 followup_rewritten_query=_followup_rewritten,
                 scope_block_reason=_scope_block_reason,
                 chat_mode_policy=_chat_mode_policy,
-                scope_decision=_scope_event if requested_mode == "chat" else None,
+                scope_decision=_scope_event if requested_mode in ("chat", "plan") else None,
                 history_events=_history_events if requested_mode == "chat" else [],
                 branch_message_ids=(
                     list(_branch_message_ids) if requested_mode == "chat" else []
@@ -1672,12 +1676,13 @@ class ChatStreamService:
 
             if (
                 getattr(prepared, "followup_mode", None) == "scope_blocked"
-                and getattr(prepared, "mode", None) == "chat"
+                and getattr(prepared, "mode", None) in ("chat", "plan")
             ):
                 from app.services.chat.scope_gate import scope_refusal_text
 
                 _refusal_text = scope_refusal_text(
-                    getattr(prepared, "chat_mode_policy", None) or "doc_creative"
+                    getattr(prepared, "chat_mode_policy", None) or "doc_creative",
+                    mode_id=str(getattr(prepared, "mode", None) or "chat"),
                 )
                 settled = True
                 with timings.measure("scope_refusal_persistence"):
