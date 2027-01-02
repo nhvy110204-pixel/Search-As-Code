@@ -33,7 +33,12 @@ from app.services.agent.modes.contract import (
     ModeDefinition,
     ModeSnapshot,
 )
-from app.services.agent.modes.plan import build_plan_document
+from app.services.agent.modes.plan import (
+    build_plan_document,
+    fold_plan_events,
+    reconcile_plan_state,
+    resolve_plan_facets,
+)
 from app.services.agent.modes.registry import (
     ModeRegistry,
     build_default_mode_registry,
@@ -421,6 +426,8 @@ async def test_plan_presentation_persists_draft_and_ends_turn(monkeypatch):
     assert "khung bên phải" not in result.values["final_answer"]
     assert "Truy xuất" in doc["content"] and "Truy xuất" not in result.values["final_answer"]
     assert doc["history"] == []
+    assert doc["facets"] == ["SSE", "WebSocket"]
+    assert host.calls.get("memory_extractor") == 1
     _event_types = [e.get("event_type") for e in result.values.get("session_events") or []]
     assert "loop.model_request" in _event_types and "loop.round" in _event_types
     assert "plan.presented" in _event_types
@@ -523,6 +530,201 @@ def test_build_session_plan_context_guidance():
     assert "approved; executing it is allowed" in approved
     assert build_session_plan_context(None) == ""
     assert build_session_plan_context({"content": ""}) == ""
+
+
+def _pev(seq, event_type, **payload):
+    return {"event_type": event_type, "payload": payload, "seq": seq}
+
+
+def _presented(seq, revision, content="### Kế hoạch X", **extra):
+    return _pev(
+        seq,
+        "plan.presented",
+        revision=revision,
+        title=f"Kế hoạch X v{revision}" if revision > 1 else "Kế hoạch X",
+        title_base="Kế hoạch X",
+        filename=f"ke-hoach-x-v{revision}.md" if revision > 1 else "ke-hoach-x.md",
+        goal="Mục tiêu X",
+        content=content,
+        run_id="run-1",
+        **extra,
+    )
+
+
+def test_fold_presented_approved_execution_lifecycle():
+    folded = fold_plan_events([
+        _presented(1, 1),
+        _pev(2, "plan.approved", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md", goal="Mục tiêu X", run_id="run-1"),
+        _pev(3, "plan.execution_started", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md"),
+    ])
+    assert folded["doc"]["revision"] == 1
+    assert folded["doc"]["status"] == "approved"
+    assert folded["doc"]["content"] == "### Kế hoạch X"
+    assert folded["active"] is False
+    assert folded["pending_execution"] is False
+
+
+def test_fold_presented_sets_draft_and_active():
+    folded = fold_plan_events([_presented(1, 1, facets=["SSE"])])
+    assert folded["doc"]["status"] == "draft"
+    assert folded["doc"]["facets"] == ["SSE"]
+    assert folded["active"] is True
+    assert folded["pending_execution"] is False
+
+
+def test_fold_mode_changed_toggles_active_only():
+    folded = fold_plan_events([
+        _presented(1, 1),
+        _pev(2, "plan.mode_changed", active=False, revision=1, title="Kế hoạch X"),
+    ])
+    assert folded["active"] is False
+    assert folded["doc"]["status"] == "draft"
+    folded = fold_plan_events([
+        _pev(1, "plan.mode_changed", active=False, revision=1, title="Kế hoạch X"),
+        _pev(2, "plan.mode_changed", active=True, revision=1, title="Kế hoạch X"),
+    ])
+    assert folded == {"doc": None, "active": True, "pending_execution": False}
+
+
+def test_fold_skips_contentless_presented():
+    folded = fold_plan_events([
+        _presented(1, 1, content=""),
+        _presented(2, 2),
+    ])
+    assert folded["doc"]["revision"] == 2
+    assert folded["active"] is True
+    only_stub = fold_plan_events([_presented(1, 1, content="")])
+    assert only_stub == {"doc": None, "active": False, "pending_execution": False}
+
+
+def test_fold_out_of_order_and_stale_revision_events():
+    folded = fold_plan_events([
+        _presented(2, 2, content="rev2"),
+        _presented(1, 1, content="rev1"),
+        _pev(3, "plan.approved", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md", goal="Mục tiêu X", run_id="run-1"),
+    ])
+    assert folded["doc"]["revision"] == 2
+    assert folded["doc"]["content"] == "rev2"
+    assert folded["doc"]["status"] == "draft"
+    assert folded["pending_execution"] is False
+    assert [h["revision"] for h in folded["doc"]["history"]] == [1]
+
+
+def test_fold_approved_without_doc_builds_stub():
+    folded = fold_plan_events([
+        _pev(1, "plan.approved", revision=3, title="Kế hoạch X", filename="ke-hoach-x-v3.md", goal="G", run_id="r9"),
+    ])
+    assert folded["doc"]["status"] == "approved"
+    assert folded["doc"]["content"] == ""
+    assert folded["pending_execution"] is True
+    assert folded["active"] is False
+
+
+def test_reconcile_journal_ahead_adopts_folded():
+    meta = {
+        "doc": {"revision": 1, "title": "Kế hoạch X", "content": "old", "status": "draft"},
+        "active": True,
+        "pending_execution": False,
+    }
+    result = reconcile_plan_state(meta, [_presented(1, 1, content="old"), _presented(2, 2, content="new")])
+    assert result["doc"]["revision"] == 2
+    assert result["doc"]["content"] == "new"
+    assert result["active"] is True
+
+
+def test_reconcile_metadata_ahead_keeps_metadata():
+    meta_doc = {"revision": 3, "title": "Kế hoạch X", "content": "meta rev3", "status": "draft"}
+    meta = {"doc": meta_doc, "active": True, "pending_execution": False}
+    result = reconcile_plan_state(meta, [_presented(1, 2, content="journal rev2")])
+    assert result["doc"] is meta_doc
+    assert result["active"] is True
+
+
+def test_reconcile_same_revision_applies_journal_flags():
+    meta = {
+        "doc": {"revision": 1, "title": "Kế hoạch X", "content": "body", "status": "draft"},
+        "active": True,
+        "pending_execution": False,
+    }
+    approved = reconcile_plan_state(meta, [
+        _presented(1, 1, content="body"),
+        _pev(2, "plan.approved", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md", goal="Mục tiêu X", run_id="run-1"),
+    ])
+    assert approved["doc"]["status"] == "approved"
+    assert approved["doc"]["content"] == "body"
+    assert approved["active"] is False
+    assert approved["pending_execution"] is True
+
+    executed = reconcile_plan_state(meta, [
+        _presented(1, 1, content="body"),
+        _pev(2, "plan.approved", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md", goal="Mục tiêu X", run_id="run-1"),
+        _pev(3, "plan.execution_started", revision=1, title="Kế hoạch X", filename="ke-hoach-x.md"),
+    ])
+    assert executed["pending_execution"] is False
+    assert executed["doc"]["status"] == "approved"
+
+
+def test_reconcile_same_revision_without_flag_events_keeps_metadata():
+    meta = {
+        "doc": {"revision": 1, "title": "Kế hoạch X", "content": "body", "status": "approved"},
+        "active": False,
+        "pending_execution": True,
+    }
+    result = reconcile_plan_state(meta, [_presented(1, 1, content="body")])
+    assert result["doc"]["status"] == "approved"
+    assert result["active"] is False
+    assert result["pending_execution"] is True
+
+
+def test_reconcile_contentless_fold_keeps_metadata_doc():
+    meta_doc = {"revision": 1, "title": "Kế hoạch X", "content": "meta body", "status": "draft"}
+    meta = {"doc": meta_doc, "active": True, "pending_execution": False}
+    result = reconcile_plan_state(meta, [_presented(1, 2, content="")])
+    assert result["doc"] is meta_doc
+
+
+def test_reconcile_adopts_folded_when_metadata_missing():
+    result = reconcile_plan_state({}, [_presented(1, 1, content="from journal")])
+    assert result["doc"]["content"] == "from journal"
+    assert result["active"] is True
+
+
+def test_resolve_plan_facets_falls_back_to_cleaned_existing():
+    state = {"facets": ["**Truy xuất** — tra cứu tài liệu"]}
+    existing = {"facets": ["SSE", "**Đối chiếu** — kiểm chứng", "WebSocket"]}
+    assert resolve_plan_facets(state, existing) == ["SSE", "WebSocket"]
+    assert resolve_plan_facets({"facets": ["SSE"]}, existing) == ["SSE"]
+    assert resolve_plan_facets({}, None) == []
+
+
+@pytest.mark.anyio
+async def test_plan_revision_falls_back_to_previous_facets(monkeypatch):
+    _first, _events, captured_first = await _run_plan_presentation_turn(
+        monkeypatch, _PlanGateHost()
+    )
+    first_doc = captured_first["args"][1]
+    assert first_doc["facets"] == ["SSE", "WebSocket"]
+
+    host = _PlanGateHost(
+        facets=["**Truy xuất** — tra cứu tài liệu", "**Soạn câu trả lời** — tổng hợp"]
+    )
+    result, _events2, captured = await _run_plan_presentation_turn(
+        monkeypatch,
+        host,
+        existing_doc=first_doc,
+        directive="Bỏ WebSocket, chỉ tập trung SSE",
+    )
+
+    doc = captured["args"][1]
+    assert doc["revision"] == 2
+    assert doc["facets"] == ["SSE", "WebSocket"]
+    assert "- SSE" in doc["content"] and "- WebSocket" in doc["content"]
+    assert "SSE; WebSocket" in result.values["final_answer"]
+    assert host.calls.get("memory_extractor") == 1
+    directive = result.values["directive"]
+    assert "[Người dùng góp ý sửa kế hoạch: Bỏ WebSocket, chỉ tập trung SSE]" in directive
+    assert first_doc["content"] not in directive
+    assert "[Bản kế hoạch hiện tại:" not in directive
 
 
 @pytest.mark.anyio

@@ -242,6 +242,22 @@ def _facet_texts(state: dict[str, Any]) -> list[str]:
     return texts[:_MAX_FACETS]
 
 
+def resolve_plan_facets(state: dict[str, Any], existing_doc: Any) -> list[str]:
+    facets = _facet_texts(state)
+    if facets:
+        return facets
+    if isinstance(existing_doc, dict):
+        raw_existing = existing_doc.get("facets")
+        if isinstance(raw_existing, list):
+            fallback: list[str] = []
+            for item in raw_existing:
+                cleaned = _clean_facet_text(item)
+                if cleaned:
+                    fallback.append(cleaned)
+            return fallback[:_MAX_FACETS]
+    return []
+
+
 def build_plan_document(state: dict[str, Any], *, language: str = "vi") -> str:
     directive = _goal_text(state)
     facets = _facet_texts(state)
@@ -304,13 +320,195 @@ def build_plan_chat_brief(
     return "\n".join(lines)
 
 
+PLAN_EVENT_TYPES = (
+    "plan.presented",
+    "plan.approved",
+    "plan.mode_changed",
+    "plan.execution_started",
+)
+
+
+def _ordered_plan_events(events: Any) -> list[tuple[str, dict[str, Any], Any]]:
+    decoded: list[tuple[int, str, dict[str, Any], Any]] = []
+    for position, event in enumerate(events or []):
+        if isinstance(event, dict):
+            event_type = str(event.get("event_type") or "")
+            payload = event.get("payload") or {}
+            seq = event.get("seq")
+        else:
+            event_type = str(getattr(event, "event_type", "") or "")
+            payload = getattr(event, "payload", None) or {}
+            seq = getattr(event, "seq", None)
+        if not isinstance(payload, dict):
+            payload = {}
+        sort_seq = seq if isinstance(seq, (int, float)) and not isinstance(seq, bool) else float("inf")
+        decoded.append((position, event_type, payload, sort_seq))
+    decoded.sort(key=lambda item: (item[3], item[0]))
+    return [(event_type, payload, sort_seq) for _pos, event_type, payload, sort_seq in decoded]
+
+
+def _plan_revision_of(doc: Any) -> int:
+    if not isinstance(doc, dict):
+        return 0
+    try:
+        return int(doc.get("revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _plan_payload_revision(payload: dict[str, Any]) -> int | None:
+    try:
+        value = int(payload.get("revision"))
+    except (TypeError, ValueError):
+        return None
+    return value
+
+
+def fold_plan_events(events: Any) -> dict[str, Any]:
+    state: dict[str, Any] = {"doc": None, "active": False, "pending_execution": False}
+    history: list[dict[str, Any]] = []
+    for event_type, payload, _seq in _ordered_plan_events(events):
+        if event_type == "plan.presented":
+            content = payload.get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            revision = _plan_payload_revision(payload)
+            current = state["doc"]
+            current_revision = _plan_revision_of(current)
+            if current is not None and revision is not None and revision < current_revision:
+                continue
+            if (
+                current is not None
+                and revision is not None
+                and revision > current_revision
+                and current.get("content")
+            ):
+                prior_entry = {
+                    "revision": current.get("revision"),
+                    "title": current.get("title"),
+                    "title_base": current.get("title_base"),
+                    "filename": current.get("filename"),
+                    "goal": current.get("goal"),
+                    "content": current.get("content"),
+                    "status": current.get("status"),
+                    "updated_at": current.get("updated_at"),
+                }
+                if not any(item.get("revision") == prior_entry["revision"] for item in history):
+                    history.append(prior_entry)
+                history = history[-20:]
+            payload_facets = payload.get("facets")
+            if isinstance(payload_facets, list):
+                facets = [f for f in payload_facets if isinstance(f, str) and f.strip()]
+            elif current is not None and revision is not None and revision == current_revision:
+                facets = current.get("facets") if isinstance(current.get("facets"), list) else []
+            else:
+                facets = []
+            title = str(payload.get("title") or "")
+            state["doc"] = {
+                "revision": revision if revision is not None else current_revision,
+                "title": title,
+                "title_base": str(payload.get("title_base") or strip_plan_version(title)),
+                "filename": str(payload.get("filename") or ""),
+                "goal": str(payload.get("goal") or ""),
+                "content": content,
+                "status": "draft",
+                "run_id": payload.get("run_id"),
+                "facets": facets,
+                "history": list(history),
+            }
+            state["active"] = True
+            state["pending_execution"] = False
+        elif event_type == "plan.approved":
+            revision = _plan_payload_revision(payload)
+            current = state["doc"]
+            if (
+                current is not None
+                and revision is not None
+                and revision < _plan_revision_of(current)
+            ):
+                continue
+            if current is None:
+                state["doc"] = {
+                    "revision": revision if revision is not None else 0,
+                    "title": str(payload.get("title") or ""),
+                    "title_base": strip_plan_version(str(payload.get("title") or "")),
+                    "filename": str(payload.get("filename") or ""),
+                    "goal": str(payload.get("goal") or ""),
+                    "content": "",
+                    "status": "approved",
+                    "run_id": payload.get("run_id"),
+                    "facets": [],
+                    "history": list(history),
+                }
+            else:
+                state["doc"] = {**current, "status": "approved"}
+            state["active"] = False
+            state["pending_execution"] = True
+        elif event_type == "plan.mode_changed":
+            if "active" in payload:
+                state["active"] = bool(payload.get("active"))
+        elif event_type == "plan.execution_started":
+            state["pending_execution"] = False
+    return state
+
+
+def reconcile_plan_state(metadata_state: Any, events: Any) -> dict[str, Any]:
+    meta = metadata_state if isinstance(metadata_state, dict) else {}
+    meta_doc = meta.get("doc") if isinstance(meta.get("doc"), dict) else None
+    folded = fold_plan_events(events)
+    fold_doc = folded.get("doc") if isinstance(folded.get("doc"), dict) else None
+    meta_revision = _plan_revision_of(meta_doc)
+    fold_revision = _plan_revision_of(fold_doc)
+    if fold_doc is not None and fold_doc.get("content") and fold_revision > meta_revision:
+        return {
+            "doc": fold_doc,
+            "active": bool(folded.get("active")),
+            "pending_execution": bool(folded.get("pending_execution")),
+        }
+    if meta_revision > fold_revision:
+        return {
+            "doc": meta_doc,
+            "active": bool(meta.get("active")),
+            "pending_execution": bool(meta.get("pending_execution")),
+        }
+    if meta_doc is None and fold_doc is not None and fold_doc.get("content"):
+        return {
+            "doc": fold_doc,
+            "active": bool(folded.get("active")),
+            "pending_execution": bool(folded.get("pending_execution")),
+        }
+    result: dict[str, Any] = {
+        "doc": meta_doc,
+        "active": bool(meta.get("active")),
+        "pending_execution": bool(meta.get("pending_execution")),
+    }
+    for event_type, payload, _seq in _ordered_plan_events(events):
+        revision = _plan_payload_revision(payload)
+        if revision is not None and revision != meta_revision:
+            continue
+        if event_type == "plan.approved":
+            if isinstance(result.get("doc"), dict):
+                result["doc"] = {**result["doc"], "status": "approved"}
+            result["active"] = False
+            result["pending_execution"] = True
+        elif event_type == "plan.execution_started":
+            result["pending_execution"] = False
+        elif event_type == "plan.mode_changed" and "active" in payload:
+            result["active"] = bool(payload.get("active"))
+    return result
+
+
 __all__ = [
+    "PLAN_EVENT_TYPES",
     "build_plan_chat_brief",
     "build_session_plan_context",
     "build_plan_document",
     "clean_plan_base_title",
     "fallback_plan_base_title",
+    "fold_plan_events",
     "generate_plan_base_title",
+    "reconcile_plan_state",
+    "resolve_plan_facets",
     "slugify_plan_title",
     "strip_plan_version",
 ]

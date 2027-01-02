@@ -48,13 +48,13 @@ resolve mode snapshot (ModeRouter, nếu AGENT_TOOLS_ENABLED)
 ├─ FREE_LOOP (mode chat)        → run_free_loop (model tự gọi tool) → run.completed
 └─ còn lại:
    search_loop (grounded: planner → facet pipeline thu bằng chứng qua steps/tools của 13/14)
-   ├─ PLAN_GATED_LOOP → _present_plan_document: lưu plan document xuống session + journal events, kết thúc lượt (không treo broker)
+   ├─ PLAN_GATED_LOOP → _present_plan_document: lưu plan document xuống session + journal events → memory extraction (turn summary từ goal + brief) → run.completed (không treo broker)
    └─ synthesis_loop (finalizer + citation validator qua NodeHost)
       → memory_extraction_step (15)
       → run.completed {validated}
 ```
 
-- Plan presentation (persistent flow, không qua broker): `PLAN_GATED_LOOP` chạy planner trong `search_loop`, rồi `_present_plan_document` dựng `build_plan_document` ([11](11-agent-modes.md) `plan.py`), lưu plan document xuống metadata của phiên (revision/goal/title) và ghi journal `session_events` — gồm `loop.stage` cho planner (`facets`/`source`) và cho node đặt tên (`stage=plan_title`, `source=llm|reused|fallback`; `loop.model_request`/`loop.round` chỉ khi title thật sự gọi LLM) trước `plan.presented` kèm toàn văn. Lượt kết thúc tại brief ngắn (`plan_presented`); người dùng duyệt bằng `POST /chat-sessions/{id}/plan/approve` (ở [09](09-chat-sessions-streaming.md) `chat_session.py`) để lượt grounded kế tiếp thực thi. Kind tương tác `plan_review` của `InteractionBroker` là legacy, không còn được flow này dùng.
+- Plan presentation (persistent flow, không qua broker): `PLAN_GATED_LOOP` chạy planner trong `search_loop`, rồi `_present_plan_document` dựng `build_plan_document` ([11](11-agent-modes.md) `plan.py`), lưu plan document xuống metadata của phiên (revision/goal/title) và ghi journal `session_events` — gồm `loop.stage` cho planner (`facets`/`source`) và cho node đặt tên (`stage=plan_title`, `source=llm|reused|fallback`; `loop.model_request`/`loop.round` chỉ khi title thật sự gọi LLM) trước `plan.presented` kèm toàn văn. Lượt kết thúc tại brief ngắn (`plan_presented`) sau khi chạy memory extraction như đường thường (một turn-summary thật từ goal + brief vì lượt plan không có search turns); người dùng duyệt bằng `POST /chat-sessions/{id}/plan/approve` (ở [09](09-chat-sessions-streaming.md) `chat_session.py`) để lượt grounded kế tiếp thực thi. Kind tương tác `plan_review` của `InteractionBroker` là legacy, không còn được flow này dùng.
 - Sandbox gate: mode có `approval_gates` chứa `sandbox_exec` (mode `sac`) phải được duyệt trước khi chạy code trong [17](17-guardrails-sandbox.md).
 
 ## 4. Hợp đồng sự kiện

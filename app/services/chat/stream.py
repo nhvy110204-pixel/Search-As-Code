@@ -78,7 +78,11 @@ from app.services.agent.commands import (
     resolve_command,
     resolve_commands,
 )
-from app.services.agent.modes.plan import build_session_plan_context
+from app.services.agent.modes.plan import (
+    PLAN_EVENT_TYPES,
+    build_session_plan_context,
+    reconcile_plan_state,
+)
 from app.services.agent.modes.router import ModeRouter
 from app.services.agent.runtime.cancellation import (
     CancellationController,
@@ -199,6 +203,46 @@ class ChatStreamService:
         )
         if not isinstance(_plan_state, dict):
             _plan_state = {}
+        if _plan_session is not None:
+            try:
+                from app.repositories.session_event import SessionEventRepository
+
+                _plan_rows = SessionEventRepository(self.db).list_recent_projector_events(
+                    payload.session_id, event_types=PLAN_EVENT_TYPES, limit=50
+                )
+                _reconciled_plan = reconcile_plan_state(_plan_state, _plan_rows)
+                _normalized_before = {
+                    "doc": _plan_state.get("doc"),
+                    "active": bool(_plan_state.get("active")),
+                    "pending_execution": bool(_plan_state.get("pending_execution")),
+                }
+                if _reconciled_plan != _normalized_before:
+                    _plan_state = _reconciled_plan
+                    try:
+                        _meta_now = dict(_plan_session.metadata_ or {})
+                        _meta_now["plan"] = _reconciled_plan
+                        _plan_session.metadata_ = _meta_now
+                        self.db.commit()
+                    except Exception:
+                        logger.warning(
+                            "Failed to persist reconciled plan state session_id=%s",
+                            payload.session_id,
+                            exc_info=True,
+                        )
+                        try:
+                            self.db.rollback()
+                        except Exception:
+                            pass
+            except Exception:
+                logger.warning(
+                    "Plan journal reconcile failed session_id=%s",
+                    payload.session_id,
+                    exc_info=True,
+                )
+                try:
+                    self.db.rollback()
+                except Exception:
+                    pass
         _plan_doc_existing = _plan_state.get("doc") if _plan_state.get("active") else None
         _plan_execution_content: str | None = None
         _plan_active = bool(_plan_state.get("active"))
@@ -764,6 +808,23 @@ class ChatStreamService:
             _plan_now["pending_execution"] = False
             _meta["plan"] = _plan_now
             chat_session.metadata_ = _meta
+            _exec_doc = _plan_now.get("doc") if isinstance(_plan_now.get("doc"), dict) else {}
+            from app.services.chat.session_events import append_session_events
+
+            append_session_events(
+                self.db,
+                session_id=payload.session_id,
+                run_id=None,
+                events=[{
+                    "event_type": "plan.execution_started",
+                    "schema_version": 2,
+                    "payload": {
+                        "revision": _exec_doc.get("revision"),
+                        "title": _exec_doc.get("title"),
+                        "filename": _exec_doc.get("filename"),
+                    },
+                }],
+            )
 
         run = self._create_stream_run(
             user.id,

@@ -50,12 +50,10 @@ async def search_loop(runner: Any, run_state: AgentRunState, config: Any) -> Non
             if lang.lower().startswith("en"):
                 values["directive"] = (
                     f"{goal}\n\n[User revision request: {feedback}]"
-                    f"\n\n[Current plan:\n{existing_doc.get('content')}]"
                 )
             else:
                 values["directive"] = (
                     f"{goal}\n\n[Người dùng góp ý sửa kế hoạch: {feedback}]"
-                    f"\n\n[Bản kế hoạch hiện tại:\n{existing_doc.get('content')}]"
                 )
     _had_seeded_facets = _state_has_seeded_facets(values)
     _planner_started = time.perf_counter()

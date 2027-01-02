@@ -29,6 +29,7 @@ from app.services.agent.modes.plan import (
     build_plan_document,
     fallback_plan_base_title,
     generate_plan_base_title,
+    resolve_plan_facets,
     slugify_plan_title,
     strip_plan_version,
 )
@@ -292,6 +293,17 @@ class AgentLoopRunner:
             run_state.sync_from_values()
             if run_state.synthesis.final_answer:
                 self._emit("message.delta", {"content": run_state.synthesis.final_answer})
+            if not run_state.values.get("turn_summaries"):
+                run_state.values["turn_summaries"] = [{
+                    "turn": int(run_state.values.get("current_turn") or 0),
+                    "action": str(
+                        run_state.values.get("plan_goal")
+                        or run_state.identity.directive
+                        or ""
+                    ),
+                    "outcome": run_state.synthesis.final_answer or "",
+                }]
+            await self._memory_extraction_step(run_state, config)
             self._emit(
                 "run.completed",
                 {"status": "completed", "validated": False},
@@ -403,6 +415,9 @@ class AgentLoopRunner:
         plan_title = f"{base_title} v{revision}" if revision > 1 else base_title
         run_state.values["plan_title"] = plan_title
         run_state.values["plan_goal"] = goal
+        _plan_facets = resolve_plan_facets(run_state.values, existing)
+        if _plan_facets:
+            run_state.values["facets"] = _plan_facets
         plan_content = build_plan_document(run_state.values, language=language)
         history: list[dict[str, Any]] = []
         prior_history = existing.get("history")
@@ -436,6 +451,7 @@ class AgentLoopRunner:
             "run_id": str(identity.run_id),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "history": history,
+            "facets": _plan_facets,
         }
 
         def _persist(session, session_id_str: str, doc_obj: dict) -> None:
@@ -513,6 +529,7 @@ class AgentLoopRunner:
                 "filename": doc["filename"],
                 "goal": goal,
                 "content": plan_content,
+                "facets": _plan_facets,
                 "run_id": str(identity.run_id),
             },
         })
